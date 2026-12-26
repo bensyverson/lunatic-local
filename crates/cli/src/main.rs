@@ -1422,13 +1422,23 @@ fn main() -> Result<()> {
             let instruct = flag_str("--instruct");
             let ref_audio_path = flag_str("--ref-audio");
             let quant_opt = flag_str("--quant");
-            let max_tokens: usize = parse_flag(flag_str("--max-tokens"), "--max-tokens", 320)?;
+            let max_tokens_opt: Option<usize> = flag_str("--max-tokens")
+                .map(|s| s.parse::<usize>().map_err(|_| anyhow::anyhow!("invalid value '{s}' for --max-tokens")))
+                .transpose()?;
             let chunk_frames: usize = parse_flag(flag_str("--chunk-frames"), "--chunk-frames", 4)?;
             let seed: u64 = parse_flag(flag_str("--seed"), "--seed", 42)?;
             let temperature: f32 = parse_flag(flag_str("--temp"), "--temp", 0.6)?;
             let top_k: usize = parse_flag(flag_str("--top-k"), "--top-k", 25)?;
             let top_p: f32 = parse_flag(flag_str("--top-p"), "--top-p", 0.9)?;
             let rep_penalty: f32 = parse_flag(flag_str("--rep-penalty"), "--rep-penalty", 1.5)?;
+            let tone = flag_str("--tone");
+            let schedule = flag_str("--schedule");
+            let steps: Option<usize> = flag_str("--steps")
+                .map(|s| s.parse::<usize>().map_err(|_| anyhow::anyhow!("invalid value '{s}' for --steps")))
+                .transpose()?;
+            let best_of: Option<usize> = flag_str("--best-of")
+                .map(|s| s.parse::<usize>().map_err(|_| anyhow::anyhow!("invalid value '{s}' for --best-of")))
+                .transpose()?;
             let dev_raw = flag_str("--device");
             let use_cpu = args.iter().any(|a| a == "--cpu")
                 || dev_raw.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("cpu"));
@@ -1446,13 +1456,28 @@ fn main() -> Result<()> {
                 .as_deref()
                 .map(|p| std::fs::read(p).with_context(|| format!("read ref-audio {p}")))
                 .transpose()?;
+            let caramel = engine.info().family == lunatic_tts::ModelFamily::Caramel2;
+            if !caramel {
+                for (flag, set) in [
+                    ("--tone", tone.is_some()),
+                    ("--schedule", schedule.is_some()),
+                    ("--steps", steps.is_some()),
+                    ("--best-of", best_of.is_some()),
+                ] {
+                    anyhow::ensure!(!set, "flag '{flag}' is only supported by Caramel-2 models");
+                }
+            }
             if args.iter().any(|a| a == "--stdin-jsonl") {
                 let defaults = JsonlDefaults {
                     language: &lang,
                     voice: voice.as_deref(),
                     instruct: instruct.as_deref(),
+                    tone: tone.as_deref(),
+                    steps,
+                    best_of,
+                    schedule: schedule.as_deref(),
                     ref_wav: ref_wav_bytes.as_deref(),
-                    max_tokens,
+                    max_tokens: max_tokens_opt,
                     chunk_frames,
                     seed,
                     temperature,
@@ -1471,6 +1496,7 @@ fn main() -> Result<()> {
                     }
                     None => None,
                 };
+                let max_tokens = if caramel { max_tokens_opt.unwrap_or(0) } else { max_tokens_opt.unwrap_or(320) };
                 let (pcm, tm) = engine.synthesize(
                     text,
                     &lunatic_tts::SynthesizeOptions {
@@ -1478,6 +1504,10 @@ fn main() -> Result<()> {
                         voice: voice.as_deref(),
                         speaker: spk.as_ref(),
                         instruct: instruct.as_deref(),
+                        tone: if caramel { tone.as_deref().or(instruct.as_deref()) } else { None },
+                        steps: if caramel { Some(steps.unwrap_or(16)) } else { None },
+                        best_of: if caramel { Some(best_of.unwrap_or(4)) } else { None },
+                        schedule: if caramel { Some(schedule.as_deref().unwrap_or("cosine125_180")) } else { None },
                         max_tokens,
                         temperature,
                         top_k,
@@ -1500,7 +1530,7 @@ fn main() -> Result<()> {
                     tm.frames,
                     pcm.len(),
                 );
-                let wav = lunatic_tts::encode_wav_pcm16_24k(&pcm);
+                let wav = lunatic_tts::encode_wav_pcm16(&pcm, engine.info().sample_rate);
                 std::fs::write(&out_path, &wav).with_context(|| format!("write {out_path}"))?;
                 eprintln!(
                     "synthesized {:.2}s ({} frames) in {:.1} ms (ttfa={:.1}ms rtf={:.3} {:.2}x RT stop={}) -> {out_path}",
