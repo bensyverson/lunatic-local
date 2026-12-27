@@ -11,6 +11,8 @@ pub use model::safetensors;
 pub mod toy_ckpt;
 
 #[cfg(feature = "cuda")]
+pub mod caramel;
+#[cfg(feature = "cuda")]
 pub mod cohere_asr;
 #[cfg(feature = "cuda")]
 pub mod dflash;
@@ -86,6 +88,8 @@ pub mod voice_id;
 #[cfg(feature = "cuda")]
 pub mod whisper;
 
+#[cfg(feature = "cuda")]
+pub use caramel::CaramelCuda;
 #[cfg(feature = "cuda")]
 pub use cohere_asr::CohereAsrCuda;
 #[cfg(feature = "cuda")]
