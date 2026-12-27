@@ -1614,7 +1614,7 @@ impl Qwen4Gpu {
                 Part { lane: running[j], first: first - width, width, tree: &trees[j] }
             })
             .collect();
-        self.pass_for_lanes(gpu, &parts)?;
+        self.pass_for_lanes(gpu, &parts, false)?;
 
         // Follow the target through each lane's drafts.
         let vocab = self.cfg.vocab_size as usize;
@@ -1989,7 +1989,8 @@ impl Qwen4Gpu {
     }
 
     /// Verify the trees of `parts` in one pass. Leaves every row's logits and argmax in `i_logits` and `i_argmax`.
-    fn pass_for_lanes(&mut self, gpu: &Gpu, parts: &[Part]) -> Result<()> {
+    /// When `full_logits` is true, forces full exact logits (`most = 0`) even when the split ranked LM head is active.
+    fn pass_for_lanes(&mut self, gpu: &Gpu, parts: &[Part], full_logits: bool) -> Result<()> {
         let t0 = Instant::now();
         let total: usize = parts.iter().map(|p| p.width).sum();
         let short_limit = self.cfg.idx_top_k / self.cfg.idx_kpool.max(1) * 4;
@@ -2047,6 +2048,25 @@ impl Qwen4Gpu {
 
         let l = self.lanes.as_ref().unwrap();
         gpu.write_buf(&self.keep[l.rows.used], bytemuck::cast_slice(&[used, 0, 0, 0]))?;
+        if let Some(i_cfg) = self.i_lm_cfg {
+            let most = if full_logits {
+                0u32
+            } else {
+                let mut max_k = 1u32;
+                for p in parts {
+                    if let Some((ref sc, _)) = l.lanes[p.lane].as_ref().unwrap().sample {
+                        if sc.temp > 0.0 {
+                            max_k = if sc.top_k == 0 || sc.top_k > 32 { 0 } else { max_k.max(sc.top_k) };
+                            if max_k == 0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                max_k
+            };
+            gpu.write_buf(&self.keep[i_cfg], bytemuck::cast_slice(&[most, 0u32, 0u32, 0u32]))?;
+        }
         let pass = &l.passes[total / 4 - 1];
         let recs: Vec<&Recording> = parts.iter().zip(&kinds).map(|(p, key)| &l.recordings[p.lane][key]).collect();
         let mut runs = Vec::new();
@@ -2102,7 +2122,7 @@ impl Qwen4Gpu {
                 Part { lane, first: first - width, width, tree }
             })
             .collect();
-        self.pass_for_lanes(gpu, &parts)?;
+        self.pass_for_lanes(gpu, &parts, true)?;
         let vocab = self.cfg.vocab_size as usize;
         let mut out = Vec::new();
         for p in &parts {

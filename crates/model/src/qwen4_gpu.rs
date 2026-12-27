@@ -3976,16 +3976,9 @@ impl Qwen4Gpu {
                 }
                 append_hc_mix(&mut steps, &mut pipes, m, i_res_hc, i_out_hc_norm, &w_out_hc_down, &w_out_hc_up, false, norm_done, true)?;
                 if split_lm.is_some() {
-                    // Use unsplit `w_output` (`pipe_dense_verify_nax`) for multi-lane passes until `qwen4_lanes.rs`
-                    // passes per-round `max_top_k` into a dedicated `i_lanes_lm_cfg` (static `most = 64` across
-                    // 12..16 multi-lane rows causes too many tiles to run Pass 1 + Pass 2).
-                    let (plm, pushlm, glm, glmy) = w_output.pipe_m(gpu, &keep, &mut pipes, m, i_cur, i_cur_q8, i_cur_sa, i_logits, qctx)?;
-                    steps.push(q4_step(plm, pushlm, glm, glmy, true));
-                    let d = &keep[i_dummy];
-                    let p_am1 = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_SOFTCAP_ARGMAX, &keep[i_logits], &keep[i_am_vals], d, &keep[i_am_idxs], d, d)?);
-                    let p_am2 = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_ARGMAX_REDUCE, &keep[i_am_vals], d, d, &keep[i_am_idxs], &keep[i_argmax], d)?);
-                    steps.push(q4_step(p_am1, ink_op_push(OP_SOFTCAP_ARGMAX, vocab as u32, 0, vocab as u32, 0, 0, 0.0, 0.0), 64, m, true));
-                    steps.push(q4_step(p_am2, ink_op_push(OP_ARGMAX_REDUCE, 64, 0, 0, 0, 0, 0.0, 0.0), 1, m, true));
+                    // Dynamic `i_lm_cfg` lets `pass_for_lanes` choose exact `most` per round (`1` greedy,
+                    // `max(top_k)` for `<=32`, `0` full exact for wider/unbounded `top_k` or `lanes_verify`).
+                    append_split_lm(&mut steps, &mut pipes, m, Some(i_argmax), true, None, true)?;
                 } else {
                     append_lm_argmax(&mut steps, &mut pipes, m, i_argmax, true)?;
                 }
