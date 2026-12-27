@@ -1891,6 +1891,14 @@ impl Qwen4Prefill {
         self.lane_write.is_some()
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn clear_lane_write(&mut self) {
+        self.lane_write = None;
+        if self.cached_mode == 5 {
+            self.cached_cmd = None;
+        }
+    }
+
     /// Record (with 1-entry cache) and submit a 1-pass segmented cold-lane prefill that writes each segment's
     /// final recurrent states directly into its assigned lane's backing buffers (`frame[7] & 0x8000_0000 != 0`).
     #[cfg(target_os = "macos")]

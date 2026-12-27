@@ -642,6 +642,9 @@ impl Qwen4Gpu {
 
     /// Free what lanes hold and never offer them again: `max_lanes` is 0 from here on. For after `lanes_prepare` failed.
     pub fn give_up_lanes(&mut self) {
+        if let Some(pf) = &mut self.prefill {
+            pf.clear_lane_write();
+        }
         self.lanes = None;
     }
 
@@ -836,13 +839,13 @@ impl Qwen4Gpu {
             && self.banked()
             && self.moe_streamer.is_none();
         if can_try_seg && reqs.len() >= 2 {
-            let (seg_cap, seg_table_off, max_union_groups) = {
+            let (seg_cap, seg_table_off, sparse_q_sub, max_union_groups, allow_sparse, top_blk) = {
                 let pf = self.prefill.as_ref().unwrap();
                 let mut cap = pf.chunk_cap().min(pf.n_cap()).min(512).min(self.ctx_rows().min(self.ctx as usize));
                 if let Some(ref df2) = self.dflash2 {
                     cap = cap.min(df2.max_commit);
                 }
-                (cap, pf.seg_table_off(), pf.max_union_groups())
+                (cap, pf.seg_table_off(), pf.sparse_q_sub(), pf.max_union_groups(), pf.allow_sparse(), pf.top_blk())
             };
             let max_pool = (self.ctx as usize) / 4;
             let free_lanes: Vec<usize> = {
@@ -858,7 +861,7 @@ impl Qwen4Gpu {
             let free_banks = (0..self.attn_banks.len()).filter(|&bi| !self.pinned_bank(bi)).count();
             let max_segs = free_lanes.len().min(free_banks).min(MAX_LANES);
             let mut seg_indices: Vec<usize> = Vec::with_capacity(max_segs);
-            let (mut sum_n, mut sum_groups, mut sum_pools) = (0usize, 0usize, 0usize);
+            let (mut sum_n, mut max_len, mut sum_groups, mut sum_pools) = (0usize, 0usize, 0usize, 0usize);
             for (idx, req) in reqs.iter().enumerate() {
                 if seg_indices.len() >= max_segs {
                     break;
@@ -881,11 +884,15 @@ impl Qwen4Gpu {
                 }
                 let grp = len.div_ceil(4);
                 let pcount = len >> 2;
-                if sum_n + len > seg_cap || sum_groups + grp > max_union_groups || sum_pools + pcount > max_pool {
+                let new_max_len = max_len.max(len);
+                let new_sp = allow_sparse && new_max_len > top_blk * 4 + 2;
+                let n_limit = if new_sp { seg_cap.min(sparse_q_sub) } else { seg_cap };
+                if sum_n + len > n_limit || sum_groups + grp > max_union_groups || sum_pools + pcount > max_pool {
                     continue;
                 }
                 seg_indices.push(idx);
                 sum_n += len;
+                max_len = new_max_len;
                 sum_groups += grp;
                 sum_pools += pcount;
             }
@@ -952,11 +959,12 @@ impl Qwen4Gpu {
                         } else {
                             Vec::new()
                         };
+                        let ple_hist_len = self.cfg.ple_ngram_size.saturating_sub(1) as usize;
                         for (local_j, &tok) in prompt.iter().enumerate() {
                             let gtok = cur_off + local_j;
                             packed_toks.push(tok);
                             if self.ple_table.is_some() {
-                                let hs = tmp_hist.len().saturating_sub(2);
+                                let hs = tmp_hist.len().saturating_sub(ple_hist_len);
                                 ple_rows.extend_from_slice(&self.cfg.ple_row_indices(tok, &tmp_hist[hs..]));
                                 tmp_hist.push(tok);
                             }
@@ -2065,7 +2073,7 @@ impl Qwen4Gpu {
                 }
                 max_k
             };
-            gpu.write_buf(&self.keep[i_cfg], bytemuck::cast_slice(&[most, 0u32, 0u32, 0u32]))?;
+            gpu.write_buf(&self.keep[i_cfg], bytemuck::cast_slice(&[most, used, 0u32, 0u32]))?;
         }
         let pass = &l.passes[total / 4 - 1];
         let recs: Vec<&Recording> = parts.iter().zip(&kinds).map(|(p, key)| &l.recordings[p.lane][key]).collect();

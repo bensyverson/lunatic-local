@@ -439,8 +439,10 @@ kernel void main0(
     const uint n_tiles = (pc.n_rows + COLS - 1u) / COLS;
     const uint y       = lane_row(lane);
     const uint k0      = lane_k(lane);
-    const uint most    = DYNAMIC_CFG ? atomic_load_explicit(&cfg_stats[0], memory_order_relaxed) : pc.most;
-    const bool track   = (pc.flags & 1u) != 0u;
+    const uint raw_most = DYNAMIC_CFG ? atomic_load_explicit(&cfg_stats[0], memory_order_relaxed) : pc.most;
+    const uint most     = (raw_most > RANKED_MAX_K) ? 0u : raw_most;
+    const uint row_mask = DYNAMIC_CFG ? atomic_load_explicit(&cfg_stats[1], memory_order_relaxed) : 0u;
+    const bool track    = (pc.flags & 1u) != 0u;
 
     if (track && tid == 0u) {
         atomic_fetch_add_explicit(&cfg_stats[3], 1u, memory_order_relaxed);
@@ -480,7 +482,7 @@ kernel void main0(
                 float v = 0.0f;
                 #pragma unroll
                 for (uint s = 0u; s < SPLITS; ++s) { v += parts[s][tl * COLS + lane]; }
-                if (col_valid) {
+                if (col_valid && (row_mask == 0u || ((row_mask >> t) & 1u) != 0u)) {
                     const float bound = fma(col_norm, ranked[t].norm, v);
                     const uint fl = atomic_load_explicit(&ranked[t].floor, memory_order_relaxed);
                     reaches |= (logit_key(bound) >= fl);
@@ -565,7 +567,7 @@ kernel void main0(
                 out_am[at] = best;
                 reinterpret_cast<device uint*>(out_am)[M * n_tiles + at] = (best_row == 0xFFFFFFFFu) ? 0u : best_row;
             }
-            if (most > 0u) {
+            if (most > 0u && (row_mask == 0u || ((row_mask >> t) & 1u) != 0u)) {
                 const uint key = simd_max(col_valid ? logit_key(v) : kNoKey);
                 if (key != kNoKey) {
                     rank_tile(ranked[t], most, key, lane);

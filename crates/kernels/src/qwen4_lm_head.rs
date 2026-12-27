@@ -18,7 +18,7 @@ pub const LM_HEAD_W0_BLK_BYTES: u64 = 640;
 pub const LM_HEAD_RANKED_MAX_K: u32 = 64;
 /// `sizeof(RankedRow)` in `qwen4_lm_head_nax.metal`: `floor (4) + norm (4) + pad (8) + best[64] (256) = 272 B`.
 pub const LM_HEAD_RANKED_ROW_BYTES: u64 = 272;
-/// `cfg_stats` buffer: `[most, flags, tiles_survived, tiles_total]`.
+/// `cfg_stats` buffer: `[most, row_mask (0 = all active), tiles_survived, tiles_total]`.
 pub const LM_HEAD_CFG_STATS_BYTES: u64 = 16;
 
 #[repr(C)]

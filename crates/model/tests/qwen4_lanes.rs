@@ -1703,5 +1703,76 @@ fn segmented_cold_lane_admit_matches_single_and_handles_identicals_and_cancel() 
         }
         assert_eq!((out[l0].len(), out[l2].len()), (16, 16));
     }
+
+    // 4. Active running lane (lane 0 busy & decoded several rounds) + arriving 2-prompt cold batch
+    //    (`free_lanes = [1, 2]`), followed by read-only `eval_logits_batch` (verifies zero `fr[7]` bit-31
+    //    `seg_write` leakage into read-only segmented evaluation, order invariance = 0.0, and prefix immutability).
+    {
+        let mut eng_ref = s.engine(1024, true, 4, 3)?;
+        let a0_ref = eng_ref.lane_admit(&s.gpu, Some(&s.toy.sc), &request(&p103, 24), &mut |_| Ok(true))?;
+        let Admission::Lane(l0_ref) = a0_ref.outcome else { panic!("expected lane 0 ref") };
+        let mut out_ref = vec![Vec::new(); 3];
+        out_ref[l0_ref].push(a0_ref.first.unwrap());
+        while eng_ref.running_lanes() > 0 {
+            s.rounds(&mut eng_ref, 40, &mut out_ref)?;
+        }
+
+        let mut eng = s.engine(1024, true, 4, 3)?;
+        let a0 = eng.lane_admit(&s.gpu, Some(&s.toy.sc), &request(&p103, 24), &mut |_| Ok(true))?;
+        let Admission::Lane(l0) = a0.outcome else { panic!("expected lane 0") };
+        assert_eq!(l0, 0);
+        let mut out = vec![Vec::new(); 3];
+        out[l0].push(a0.first.unwrap());
+        // Advance lane 0 for 2 rounds so it has live recurrent/KV state and pending commits.
+        for _ in 0..2 {
+            s.rounds(&mut eng, 1, &mut out)?;
+        }
+        assert!(out[l0].len() > 1 && eng.running_lanes() == 1);
+
+        // Now admit a 2-prompt cold batch while lane 0 is active -> must land in lanes 1 & 2 in 1 segmented pass!
+        let reqs = [request(&p63, 18), request(&p72, 18)];
+        let outs = eng.lanes_admit_batch(&s.gpu, Some(&s.toy.sc), &reqs, &[None, None], &mut |_, _, _, _| true);
+        assert_eq!(eng.lane_totals().seg_admit_passes, 1);
+        assert_eq!(eng.lane_totals().seg_admit_lanes, 2);
+        let l1 = match outs[0].as_ref().unwrap().outcome { Admission::Lane(l) => l, o => panic!("{o:?}") };
+        let l2 = match outs[1].as_ref().unwrap().outcome { Admission::Lane(l) => l, o => panic!("{o:?}") };
+        assert_eq!((l1, l2), (1, 2), "cold batch while lane 0 busy must use free_lanes [1, 2]");
+        out[l1].push(outs[0].as_ref().unwrap().first.unwrap());
+        out[l2].push(outs[1].as_ref().unwrap().first.unwrap());
+
+        while eng.running_lanes() > 0 {
+            s.rounds(&mut eng, 40, &mut out)?;
+        }
+        assert_eq!(out[l0], out_ref[l0_ref], "active lane 0 corrupted by arriving segmented cold batch");
+        assert_eq!((out[l1].len(), out[l2].len()), (18, 18));
+
+        // Immediately run read-only `eval_logits_batch` after `lanes_admit_batch` (`seg_write` bit 31 was set in `i_pf_frame[7]`):
+        // verify sequential parity, exact order invariance (0.0), and prefix immutability in both dense & sparse regimes!
+        for &(label, prefix, s1, s2) in &[
+            ("dense", p48.as_slice(), &p77[..15], &p64[..11]),
+            ("sparse", p72.as_slice(), &p77[..19], &p64[..11]),
+        ] {
+            let (bat_fwd, _) = eng.eval_logits_batch(&s.gpu, prefix, &[s1, s2])?;
+            let (bat_rev, _) = eng.eval_logits_batch(&s.gpu, prefix, &[s2, s1])?;
+            let max_order_diff = bat_fwd[0]
+                .iter()
+                .zip(&bat_rev[1])
+                .chain(bat_fwd[1].iter().zip(&bat_rev[0]))
+                .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert_eq!(
+                max_order_diff, 0.0,
+                "eval_logits_batch ({label}) order invariance broken after seg_write (max_diff={max_order_diff})"
+            );
+            let (seq1, _) = eng.eval_logits(&s.gpu, &[prefix, s1].concat())?;
+            let (seq2, _) = eng.eval_logits(&s.gpu, &[prefix, s2].concat())?;
+            for (i, (got, want)) in [(0, (&bat_fwd[0], &seq1)), (1, (&bat_fwd[1], &seq2))] {
+                let md = got.iter().zip(want.iter()).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                assert!(
+                    md < 1e-3,
+                    "eval_logits_batch ({label}) vs sequential parity broken on suffix {i} after seg_write (max_diff={md})"
+                );
+            }
+        }
+    }
     Ok(())
 }

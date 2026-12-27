@@ -654,3 +654,172 @@ fn isolated_lm_head_bench_248k() -> Result<()> {
     }
     Ok(())
 }
+
+/// Verifies:
+/// 1. Non-power-of-2 multi-lane widths (`M = 12, 20, 24, 28`) match CPU/full exactness.
+/// 2. `cfg_stats[1]` active-row bitmask prevents unused zero padding rows (e.g. `p.tree.tokens.len() < p.width`
+///    in `pass_for_lanes`) from destroying Pass-1 tile rejection (`rej == 0%` without mask vs `> 90%` with mask).
+/// 3. Passing `most > LM_HEAD_RANKED_MAX_K` (`80`) safely falls back to exact full-vocab logits without OOB writes
+///    into adjacent `RankedRow` entries.
+#[test]
+fn multilane_widths_row_mask_and_most_oob_guard() -> Result<()> {
+    let Some(gpu) = try_gpu() else {
+        eprintln!("SKIPPING: no M5+ NAX GPU");
+        return Ok(());
+    };
+    let vocab = 8192usize;
+    let k = 2048usize;
+    let nb = k / 32;
+    let mut rng = Rng(0x2026_1227_BEEF);
+
+    let mut codes = vec![0i8; vocab * k];
+    let mut params = vec![0u16; vocab * nb];
+    for c in &mut codes {
+        *c = ((rng.next() % 161) as i32 - 80) as i8;
+    }
+    for p in &mut params {
+        *p = f16::from_f32(0.00055).to_bits();
+    }
+    let mut x_f32 = vec![0.0f32; 28 * k];
+    for v in &mut x_f32 {
+        *v = rng.f32_sym(1.7);
+    }
+    // Zero out row 11 to simulate an unused padding row in a 12-row multi-lane pass (`p.tree.tokens.len() < p.width`).
+    x_f32[11 * k..12 * k].fill(0.0);
+    let (act_q8, act_sa) = quantize_act_q8(&x_f32, 28, k);
+    for t in 0..28 {
+        if t == 11 {
+            continue;
+        }
+        for rank in 0..20 {
+            let r = (rank * 173 + t * 7 + 5) % 256;
+            let d = 0.00075 * (1.0 - rank as f32 * 0.025);
+            for b in 0..nb {
+                params[r * nb + b] = f16::from_f32(d).to_bits();
+                for e in 0..32 {
+                    codes[r * k + b * 32 + e] = act_q8[t * k + b * 32 + e];
+                }
+            }
+        }
+    }
+
+    let b_codes = upload(&gpu, &codes);
+    let b_params = upload(&gpu, &params);
+    let (b_w0, b_norms) = repack_split_q8_gpu(&gpu, &b_codes, &b_params, vocab as u32, k as u32)?;
+    let b_act_q8 = upload(&gpu, &act_q8);
+    let b_act_sa = upload(&gpu, &act_sa);
+    let cpu_ref = cpu_q8_matmul(&codes, &params, &act_q8, &act_sa, vocab, k, 28);
+
+    // 1. Non-power-of-2 multi-lane widths M = 12, 20, 24, 28 (`PASS_WIDTHS`).
+    for &m in &[12u32, 20, 24, 28] {
+        let (am_f, lg_f, _, _) = run_split_lm(
+            &gpu, &b_w0, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa,
+            vocab as u32, k as u32, m, 4, 0, true, true,
+        )?;
+        let mut max_diff = 0.0f32;
+        for i in 0..(m as usize * vocab) {
+            max_diff = max_diff.max((lg_f[i] - cpu_ref[i]).abs());
+        }
+        assert!(max_diff < 1e-4, "M={m} full diff={max_diff}");
+        let (am_r, lg_r, _, _) = run_split_lm(
+            &gpu, &b_w0, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa,
+            vocab as u32, k as u32, m, 4, 20, true, true,
+        )?;
+        assert_eq!(am_r, am_f, "M={m} ranked argmax mismatch");
+        for t in 0..m as usize {
+            assert_eq!(
+                top_k_sorted(&lg_r[t * vocab..(t + 1) * vocab], 20),
+                top_k_sorted(&lg_f[t * vocab..(t + 1) * vocab], 20),
+                "M={m} t={t} top-20 mismatch"
+            );
+        }
+    }
+
+    // 2. Unused zero padding row (row 11) on 65,536-vocab (2,048 tiles, well past first GPU wave):
+    //    - Unmasked (`row_mask = 0`): zero row 11 poisons Pass-1 rejection -> 0.0% rejected (2048/2048 survive!).
+    //    - Masked (`row_mask = 0x7FF`): zero row 11 is skipped -> >80% rejected and active rows 0..11 match exact argmax!
+    {
+        let v_big = 65_536usize;
+        let m = 12u32;
+        let nt = n_tiles(v_big as u32);
+        // Repeat the 8192-row random pool to 65,536 rows (peaked rows stay in tiles 0..8).
+        let mut codes_big = vec![0i8; v_big * k];
+        let mut params_big = vec![0u16; v_big * nb];
+        for r in 0..v_big {
+            let src = if r < vocab { r } else { 256 + (r % (vocab - 256)) };
+            codes_big[r * k..(r + 1) * k].copy_from_slice(&codes[src * k..(src + 1) * k]);
+            params_big[r * nb..(r + 1) * nb].copy_from_slice(&params[src * nb..(src + 1) * nb]);
+        }
+        let b_cb = upload(&gpu, &codes_big);
+        let b_pb = upload(&gpu, &params_big);
+        let (b_w0b, b_nb) = repack_split_q8_gpu(&gpu, &b_cb, &b_pb, v_big as u32, k as u32)?;
+        let ranked = gpu.alloc(ranked_rows_bytes(m))?;
+        let sum_a = gpu.alloc(sum_a_bytes(m, k as u32))?;
+        let out_logits = gpu.alloc((u64::from(m) * v_big as u64 * 4).max(4))?;
+        let out_am = gpu.alloc(tile_am_bytes(m, v_big as u32))?;
+        let out_argmax = gpu.alloc((u64::from(m) * 4).max(4))?;
+        let dummy = gpu.alloc(16)?;
+        let cfg_stats = upload(&gpu, &[1u32, 0u32, 0u32, 0u32]);
+        let p_prep = pipe_rank_rows(&gpu, &b_act_q8, &b_act_sa, &ranked, &sum_a, &cfg_stats)?;
+        let p_lm = pipe_lm_head_split_nax(
+            &gpu, m, 4, true, true, &b_w0b, &b_cb, &b_pb, &b_nb,
+            &b_act_q8, &b_act_sa, &sum_a, &ranked, &out_logits, &out_am, &cfg_stats,
+        )?;
+        let p_red = pipe_ink_op_spec(&gpu, OP_ARGMAX_REDUCE, &out_am, &dummy, &dummy, &out_am, &out_argmax, &dummy)?;
+        let pc_prep = PcLmPrep { m, n_blocks: nb as u32, pad0: 0, pad1: 0 };
+        let pc_lm = PcLmSplit { n_rows: v_big as u32, n_blocks: nb as u32, most: 0, flags: 1 };
+        let push_red = ink_op_push(OP_ARGMAX_REDUCE, nt, m * nt, 0, 0, 0, 0.0, 0.0);
+        let items = [
+            Item::Dispatch2(&p_prep, bytemuck::bytes_of(&pc_prep), m, 1, false),
+            Item::Dispatch2(&p_lm, bytemuck::bytes_of(&pc_lm), nt, 1, true),
+            Item::Dispatch2(&p_red, &push_red, 1, m, true),
+        ];
+
+        // Unmasked: zero row 11 forces all tiles to survive Pass 1.
+        gpu.write_buf(&cfg_stats, bytemuck::cast_slice(&[1u32, 0u32, 0u32, 0u32]))?;
+        gpu.run_items(&items, 1)?;
+        let st_unmasked = read::<u32>(&gpu, &cfg_stats, 4);
+        assert_eq!(st_unmasked[2], st_unmasked[3], "unmasked zero row should keep 100% of tiles");
+
+        // Masked (`row_mask = 0x7FF`): zero row 11 is skipped -> high tile rejection + exact active argmax!
+        let row_mask = (1u32 << 11) - 1;
+        gpu.write_buf(&cfg_stats, bytemuck::cast_slice(&[1u32, row_mask, 0u32, 0u32]))?;
+        gpu.run_items(&items, 1)?;
+        let st = read::<u32>(&gpu, &cfg_stats, 4);
+        let rej = 1.0 - (st[2] as f64 / st[3].max(1) as f64);
+        eprintln!(
+            "V={v_big} M=12 (row 11 zero): unmasked={}/{} (0.0% rej), row_mask=0x{row_mask:x} -> {}/{} ({:.1}% rej)",
+            st_unmasked[2], st_unmasked[3], st[2], st[3], rej * 100.0
+        );
+        assert!(
+            rej > 0.80,
+            "unused zero row poisoned Pass-1 tile rejection despite row_mask: survived={}/{} (rej={:.1}%)",
+            st[2], st[3], rej * 100.0
+        );
+        let got_am = read::<u32>(&gpu, &out_argmax, m as usize);
+        for t in 0..11 {
+            let want = top_k_sorted(&cpu_ref[t * vocab..(t + 1) * vocab], 1)[0].0;
+            assert_eq!(got_am[t], want, "masked row_mask argmax mismatch on active row {t}");
+        }
+    }
+
+    // 3. `most > LM_HEAD_RANKED_MAX_K` (`most = 80`): must fall back cleanly to exact full-vocab logits without OOB!
+    {
+        let m = 4u32;
+        let (am_80, lg_80, survived, total) = run_split_lm(
+            &gpu, &b_w0, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa,
+            vocab as u32, k as u32, m, 4, 80, true, true,
+        )?;
+        assert_eq!(survived, total, "most=80 (>64) should run full exact pass on all tiles");
+        let mut max_diff = 0.0f32;
+        for i in 0..(m as usize * vocab) {
+            max_diff = max_diff.max((lg_80[i] - cpu_ref[i]).abs());
+        }
+        assert!(max_diff < 1e-4, "most=80 full fallback diff={max_diff}");
+        for t in 0..m as usize {
+            let want = top_k_sorted(&cpu_ref[t * vocab..(t + 1) * vocab], 1)[0].0;
+            assert_eq!(am_80[t], want, "most=80 argmax mismatch on row {t}");
+        }
+    }
+    Ok(())
+}

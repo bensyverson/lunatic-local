@@ -3643,7 +3643,13 @@ impl Qwen4Gpu {
         let build_out_head = |m: u32, first_bar: bool, pipes: &mut Vec<Pipe>| -> Result<Vec<Q4Step>> {
             let mut oh_steps = Vec::new();
             append_hc_mix(&mut oh_steps, pipes, m, i_res_hc, i_out_hc_norm, &w_out_hc_down, &w_out_hc_up, false, false, first_bar)?;
-            append_lm_argmax(&mut oh_steps, pipes, m, i_argmax, false)?;
+            if split_lm.is_some() {
+                // `cmd_out_head` / `cmd_out_head_m8` are greedy-argmax-only; pin static `most = 1` with zero logit writes
+                // so stale `i_lm_cfg` from prior `step_logits` / sampled passes never forces full Pass-2 reads here.
+                append_split_lm(&mut oh_steps, pipes, m, Some(i_argmax), false, Some(1u32), true)?;
+            } else {
+                append_lm_argmax(&mut oh_steps, pipes, m, i_argmax, false)?;
+            }
             Ok(oh_steps)
         };
 
