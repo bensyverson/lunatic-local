@@ -305,6 +305,24 @@ pub fn load_speaker_engine(dir: &Path, device: Option<&str>) -> Result<SpeakerEm
     }
 }
 
+/// Per-stage GPU timing breakdown for `perf_voice_id --profile` (CUDA backend only).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VoiceIdStageProfile {
+    pub frames: usize,
+    pub h2d_ms: f64,
+    pub fbank_ms: f64,
+    pub block0_ms: f64,
+    pub se_tdnn1_ms: f64,
+    pub res2net_ms: f64,
+    pub se_tdnn2_ms: f64,
+    pub se_gate_ms: f64,
+    pub mfa_ms: f64,
+    pub asp_ms: f64,
+    pub fc_fin_ms: f64,
+    pub d2h_ms: f64,
+    pub total_ms: f64,
+}
+
 enum Embedder {
     Cpu(EcapaTdnn),
     #[cfg(feature = "cuda")]
@@ -440,10 +458,14 @@ impl SpeakerEmbeddingEngine {
                 "audio contains non-finite samples",
             ));
         }
-        let pcm_16k = if sample_rate == TARGET_SAMPLE_RATE {
-            pcm.to_vec()
+        let pcm_16k: std::borrow::Cow<'_, [f32]> = if sample_rate == TARGET_SAMPLE_RATE {
+            std::borrow::Cow::Borrowed(pcm)
         } else {
-            model::qwen3_tts_audio::resample_poly_f32(pcm, sample_rate, TARGET_SAMPLE_RATE)
+            std::borrow::Cow::Owned(model::qwen3_tts_audio::resample_poly_f32(
+                pcm,
+                sample_rate,
+                TARGET_SAMPLE_RATE,
+            ))
         };
         if pcm_16k.is_empty() {
             return Err(VoiceIdError::new(
@@ -472,6 +494,35 @@ impl SpeakerEmbeddingEngine {
             Embedder::Vk(b) => b.0.embed_16k(&b.1, pcm_16k),
         };
         r.map_err(|e| VoiceIdError::new(VoiceIdErrorCode::InvalidAudio, format!("{e:#}")))
+    }
+
+    /// Profile one 16 kHz mono clip per stage on CUDA (returns `Ok(None)` on CPU).
+    pub fn profile_16k(&self, pcm_16k: &[f32]) -> Result<Option<VoiceIdStageProfile>> {
+        match &self.embedder {
+            #[cfg(feature = "cuda")]
+            Embedder::Cuda(e) => {
+                let p = e.profile_16k(pcm_16k)?;
+                Ok(Some(VoiceIdStageProfile {
+                    frames: p.frames,
+                    h2d_ms: p.h2d_ms,
+                    fbank_ms: p.fbank_ms,
+                    block0_ms: p.block0_ms,
+                    se_tdnn1_ms: p.se_tdnn1_ms,
+                    res2net_ms: p.res2net_ms,
+                    se_tdnn2_ms: p.se_tdnn2_ms,
+                    se_gate_ms: p.se_gate_ms,
+                    mfa_ms: p.mfa_ms,
+                    asp_ms: p.asp_ms,
+                    fc_fin_ms: p.fc_fin_ms,
+                    d2h_ms: p.d2h_ms,
+                    total_ms: p.total_ms,
+                }))
+            }
+            _ => {
+                let _ = pcm_16k;
+                Ok(None)
+            }
+        }
     }
 }
 
