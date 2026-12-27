@@ -2557,7 +2557,7 @@ impl CudaEngine {
         } else {
             None
         };
-        let runner = GlimmerCuda::open_with_tp(
+        let mut runner = GlimmerCuda::open_with_tp(
             &g,
             &sc,
             ctx_len,
@@ -2568,6 +2568,7 @@ impl CudaEngine {
             tp_size,
             devices_spec,
         )?;
+        runner.load_hf_input_scales(dir);
         Ok(Self::Glimmer(Box::new(runner)))
     }
 
