@@ -1522,3 +1522,186 @@ fn lanes_admit_batch_matches_single_admit_and_handles_edge_cases() -> Result<()>
     assert_eq!((out[l0].len(), out[l1].len()), (16, 16));
     Ok(())
 }
+
+/// 1-pass segmented cold-lane prefill admission: 2 and 3 prompts of varying (including non-4-aligned!) lengths
+/// (64, 103, 128), identical prompts `[p, p]`, and mixed lengths with mid-batch cancellation produce identical
+/// first-token logits, exact conversation states, and multi-round replies vs sequential `lane_admit` and fresh
+/// single-stream `generate_stream_spec`, while executing in ONE segmented prefill pass.
+#[test]
+fn segmented_cold_lane_admit_matches_single_and_handles_identicals_and_cancel() -> Result<()> {
+    let Some(s) = setup()? else { return Ok(()) };
+    let r = &mut Rng(20261227);
+    let p48 = r.tokens(48);
+    let p63 = r.tokens(63);   // non-4-aligned (63 % 4 == 3), dense (<= 66)
+    let p64 = r.tokens(64);
+    let p72 = r.tokens(72);   // sparse (> 66)
+    let p103 = r.tokens(103); // non-4-aligned (103 % 4 == 3) -> exercises raw indexer tail copy!
+    let p128 = r.tokens(128);
+    let p77 = r.tokens(77);   // non-4-aligned (77 % 4 == 1)
+    let cfg = SampleCfg { temp: 0.65, top_k: 40, top_p: 0.95, min_p: 0.0 };
+
+    // 1. Dense-only (48, 63), sparse-only (72, 103, 128), and cross-threshold (64, 103, 128) cold batches,
+    //    with and without DFlash-2, greedy & sampled.
+    //    Same-regime batches (all <= 66 or all > 66 on the toy's top_k=64) must match BIT-FOR-BIT;
+    //    cross-threshold (64 vs 103 on toy) switches dense->sparse QSA (same keys, different reduction order -> >0.999999 cos).
+    let cases: &[(&str, &[&[u32]], bool)] = &[
+        ("dense_2", &[p48.as_slice(), p63.as_slice()], true),
+        ("sparse_3", &[p72.as_slice(), p103.as_slice(), p128.as_slice()], true),
+        ("cross_3", &[p64.as_slice(), p103.as_slice(), p128.as_slice()], false),
+    ];
+    for &(drafter, sampled) in &[(false, false), (true, false), (true, true)] {
+        for &(label, prompts, bit_exact) in cases {
+            let n = prompts.len();
+            let mut eng_single = s.engine(1024, drafter, 4, 4)?;
+            let mut eng_batch = s.engine(1024, drafter, 4, 4)?;
+            let reqs: Vec<LaneRequest<'_>> = prompts
+                .iter()
+                .enumerate()
+                .map(|(i, p)| LaneRequest {
+                    sample: sampled.then_some((&cfg, 500 + i as u64)),
+                    ..request(p, 24)
+                })
+                .collect();
+
+            let mut single_first = Vec::new();
+            let mut single_lanes = Vec::new();
+            for req in &reqs {
+                let a = eng_single.lane_admit(&s.gpu, Some(&s.toy.sc), req, &mut |_| Ok(true))?;
+                let Admission::Lane(l) = a.outcome else { panic!("expected lane") };
+                single_first.push(a.first.unwrap());
+                single_lanes.push(l);
+            }
+
+            let cancels = vec![None; n];
+            let batch_out = eng_batch.lanes_admit_batch(&s.gpu, Some(&s.toy.sc), &reqs, &cancels, &mut |_, _, _, _| true);
+            assert_eq!(batch_out.len(), n);
+            let totals = eng_batch.lane_totals();
+            assert_eq!(totals.seg_admit_passes, 1, "{label}: expected 1 segmented cold-lane prefill pass (drafter={drafter}, sampled={sampled})");
+            assert_eq!(totals.seg_admit_lanes, n);
+
+            let mut batch_first = Vec::new();
+            let mut batch_lanes = Vec::new();
+            for res in batch_out {
+                let a = res?;
+                assert_eq!(a.cached_tokens, 0);
+                let Admission::Lane(l) = a.outcome else { panic!("expected lane") };
+                batch_first.push(a.first.unwrap());
+                batch_lanes.push(l);
+            }
+            assert_eq!(batch_first, single_first, "{label} drafter={drafter}, sampled={sampled}: token-0 mismatch");
+
+            // Compare exact conversation state (recurrent, conv, ple conv, kv, index pool, index ring, drafter rings).
+            for i in 0..n {
+                let st_s = eng_single.conversation_state(&s.gpu, Some(single_lanes[i]), prompts[i].len())?;
+                let st_b = eng_batch.conversation_state(&s.gpu, Some(batch_lanes[i]), prompts[i].len())?;
+                if bit_exact {
+                    assert_same(&st_b, &st_s, &format!("{label} drafter={drafter} sampled={sampled} lane={i}"));
+                } else {
+                    for (a, b) in st_b.iter().zip(&st_s) {
+                        let cos = state_cosine(a.0, &a.1, &b.1, false);
+                        assert!(cos > 0.99999, "{label} drafter={drafter} sampled={sampled} lane={i} part {}: cos={cos:.8}", a.0);
+                    }
+                }
+            }
+
+            // Compare multi-round generated replies.
+            let mut out_s = vec![Vec::new(); 4];
+            let mut out_b = vec![Vec::new(); 4];
+            for i in 0..n {
+                out_s[single_lanes[i]].push(single_first[i]);
+                out_b[batch_lanes[i]].push(batch_first[i]);
+            }
+            while eng_single.running_lanes() > 0 {
+                s.rounds(&mut eng_single, 40, &mut out_s)?;
+            }
+            while eng_batch.running_lanes() > 0 {
+                s.rounds(&mut eng_batch, 40, &mut out_b)?;
+            }
+            for i in 0..n {
+                if bit_exact || !sampled {
+                    assert_eq!(
+                        out_b[batch_lanes[i]], out_s[single_lanes[i]],
+                        "{label} drafter={drafter}, sampled={sampled}, lane={i}: reply mismatch"
+                    );
+                } else {
+                    assert_eq!(out_b[batch_lanes[i]].len(), 24);
+                    assert_eq!(out_b[batch_lanes[i]][0], out_s[single_lanes[i]][0]);
+                }
+            }
+
+            // Also verify saved PromptEnd anchors match on follow-up restore!
+            for (i, p) in prompts.iter().enumerate() {
+                let probe = [&p[..], &[42u32]].concat();
+                let hit = eng_batch.restore_prefix_or_reset(&s.gpu, &probe, false)?;
+                assert_eq!(hit, p.len(), "{label}: PromptEnd anchor for prompt {i} missing after segmented admit");
+            }
+        }
+    }
+
+    // 2. Identical cold prompts `[p, p]` run in 1 segmented pass, get distinct banks/lanes, and match fresh single-stream!
+    {
+        let mut eng = s.engine(1024, true, 4, 3)?;
+        let reqs = [request(&p103, 20), request(&p103, 20)];
+        let outs = eng.lanes_admit_batch(&s.gpu, Some(&s.toy.sc), &reqs, &[None, None], &mut |_, _, _, _| true);
+        assert_eq!(eng.lane_totals().seg_admit_passes, 1);
+        assert_eq!(eng.lane_totals().seg_admit_lanes, 2);
+        let a0 = outs[0].as_ref().unwrap();
+        let a1 = outs[1].as_ref().unwrap();
+        let (Admission::Lane(l0), Admission::Lane(l1)) = (a0.outcome, a1.outcome) else { panic!("expected 2 lanes") };
+        assert_ne!(l0, l1);
+        assert_eq!(a0.first, a1.first, "identical cold prompts must emit identical first token");
+
+        let mut fresh = s.engine(1024, true, 2, 0)?;
+        let mut want = Vec::new();
+        fresh.generate_stream_spec(&s.gpu, Some(&s.toy.sc), &p103, 20, 7, None, None, &[], &mut |t| {
+            want.push(t);
+            true
+        })?;
+        assert_eq!(a0.first.unwrap(), want[0]);
+
+        let st0 = eng.conversation_state(&s.gpu, Some(l0), p103.len())?;
+        let st1 = eng.conversation_state(&s.gpu, Some(l1), p103.len())?;
+        assert_same(&st0, &st1, "identical prompts state equality");
+
+        let mut out = vec![Vec::new(); 3];
+        out[l0].push(a0.first.unwrap());
+        out[l1].push(a1.first.unwrap());
+        while eng.running_lanes() > 0 {
+            s.rounds(&mut eng, 40, &mut out)?;
+        }
+        assert_eq!(out[l0], out[l1], "identical prompts must produce identical replies");
+        assert_eq!(out[l0].len(), 20);
+    }
+
+    // 3. Mixed lengths with pre-cancelled item in the middle `[p64, cancelled(p77), p103]`:
+    //    `p64` and `p103` still batch in 1 segmented pass while the cancelled item returns Err!
+    {
+        let mut eng = s.engine(1024, true, 4, 3)?;
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let reqs = [request(&p64, 16), request(&p77, 16), request(&p103, 16)];
+        let cancels = [None, Some(cancelled), None];
+        let outs = eng.lanes_admit_batch(&s.gpu, Some(&s.toy.sc), &reqs, &cancels, &mut |_, _, _, _| true);
+        assert_eq!(eng.lane_totals().seg_admit_passes, 1);
+        assert_eq!(eng.lane_totals().seg_admit_lanes, 2);
+        let l0 = match outs[0].as_ref().unwrap().outcome {
+            Admission::Lane(l) => l,
+            other => panic!("expected Lane for idx 0, got {other:?}"),
+        };
+        assert!(outs[1].is_err(), "cancelled middle item must return Err");
+        let l2 = match outs[2].as_ref().unwrap().outcome {
+            Admission::Lane(l) => l,
+            other => panic!("expected Lane for idx 2, got {other:?}"),
+        };
+        assert_ne!(l0, l2);
+        assert_eq!(eng.running_lanes(), 2);
+
+        let mut out = vec![Vec::new(); 3];
+        out[l0].push(outs[0].as_ref().unwrap().first.unwrap());
+        out[l2].push(outs[2].as_ref().unwrap().first.unwrap());
+        while eng.running_lanes() > 0 {
+            s.rounds(&mut eng, 40, &mut out)?;
+        }
+        assert_eq!((out[l0].len(), out[l2].len()), (16, 16));
+    }
+    Ok(())
+}

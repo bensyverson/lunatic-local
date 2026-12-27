@@ -1525,6 +1525,13 @@ pub fn pipe_q4_pf_gdn_conv_nax(gpu: &Gpu, qkvz_f16: &Buf, taps: &Buf, states: &B
     pf_ops_nax_pipe(gpu, &[qkvz_f16, taps, states, out_f16, frame, frame, frame, frame, frame, frame, frame, frame], 32, threads, &[(0, 2), (1, PF_CONV_NAX_TOKENS), (2, threads)])
 }
 
+/// Metal-only segmented cold-lane `PF_OP_PLE_CONV_ADD` (`qwen4_pf_ops_nax.metal`, kind 5).
+/// Same buffers and push constants as `PF_OP_PLE_CONV_ADD`; supports `fr[7] & 0x80000000` per-segment state write-out.
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_pf_ple_conv_nax(gpu: &Gpu, ple_in: &Buf, conv_w: &Buf, states: &Buf, ple_add: &Buf, res_hc: &Buf, frame: &Buf) -> Result<Pipe> {
+    pf_ops_nax_pipe(gpu, &[ple_in, conv_w, states, ple_add, res_hc, frame, frame, frame, frame, frame, frame, frame], 32, 256, &[(0, 5)])
+}
+
 /// `QSA_OP_PREP` and the first of `pipe_q4_qsa_prefill_nax` in one, with the latter's grid and push, for 64 rotated
 /// values a head: F16 projections to staged queries, FP32 gates and the cache's keys and values.
 #[allow(clippy::too_many_arguments)]

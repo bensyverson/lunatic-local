@@ -157,6 +157,20 @@ struct Int8Moe {
     q_bar: bool,
 }
 
+/// Metal-only pipelines targeting contiguous multi-lane recurrent state buffers for 1-pass segmented cold-lane admission.
+#[cfg(target_os = "macos")]
+struct LaneWritePipes {
+    /// `(trunk_step_idx, pipe_idx)` for each `PF_OP_PLE_CONV_ADD` step.
+    ple_conv: Vec<(usize, usize)>,
+    /// `gdn_idx -> pipe_idx` for `qwen4_pf_ops_nax` `SPEC_0 == 2` bound to `gdn_conv_all`.
+    gdn_conv: Vec<usize>,
+    /// `gdn_idx -> pipe_idx` for `qwen4_gdn_nax` `SPEC_0 == 1` bound to `gdn_state_all`.
+    gdn_scan: Vec<usize>,
+    gdn_state_stride_elems: u32,
+    gdn_conv_stride_elems: u32,
+    ple_conv_stride_elems: u32,
+}
+
 /// Dynamic prefill dispatch descriptor (resolved for actual chunk size `n` at submit time).
 enum PfStep {
     /// CoopMat dense GEMM: optional wider tile `(pi_lg, bm_lg, bn_lg)` when `n > 512`;
@@ -201,7 +215,7 @@ enum PfStep {
         bar: bool,
     },
     /// GDN_CONV_SILU on M5+, in blocks of tokens
-    GdnConv { pi: usize, push: Vec<u8>, gx: u32, bar: bool },
+    GdnConv { pi: usize, gdn_idx: u32, push: Vec<u8>, gx: u32, bar: bool },
     /// Fixed push with gy = n (or 1): (pipe, push, gx, gy_is_n, bar)
     Op { pi: usize, push: Vec<u8>, gx: u32, gy_is_n: bool, bar: bool },
     /// Same as `Op`, switching to `pi_i8` (with `gx_i8`) when `!is_seg && n >= min_n`.
@@ -248,6 +262,24 @@ pub(crate) struct Qwen4Prefill {
     pub i_pf_ple_emb: usize,
     pub i_pf_frame: usize,
     i_big2: usize,
+    #[cfg(target_os = "macos")]
+    i_big0: usize,
+    #[cfg(target_os = "macos")]
+    i_big1: usize,
+    #[cfg(target_os = "macos")]
+    i_gb: usize,
+    #[cfg(target_os = "macos")]
+    gdn_scratch: Option<(usize, usize)>,
+    #[cfg(target_os = "macos")]
+    gdn_f16: bool,
+    #[cfg(target_os = "macos")]
+    gdn_fast: bool,
+    #[cfg(target_os = "macos")]
+    ple_conv_steps: Vec<(usize, usize)>,
+    #[cfg(target_os = "macos")]
+    gdn_conv_w: Vec<(u32, usize)>,
+    #[cfg(target_os = "macos")]
+    lane_write: Option<LaneWritePipes>,
     // Shared config params for dynamic push building
     ctx: u32,
     n_cap: usize,
@@ -828,6 +860,10 @@ impl Qwen4Prefill {
 
         // ---- Build 40-layer trunk prefill schedule ----
         let mut trunk_steps = Vec::new();
+        #[cfg(target_os = "macos")]
+        let mut ple_conv_steps: Vec<(usize, usize)> = Vec::new();
+        #[cfg(target_os = "macos")]
+        let mut gdn_conv_w: Vec<(u32, usize)> = Vec::new();
         let mut last_layer_kv_done_idx: Option<usize> = None;
         let mut last_layer_ffn_idx: Option<usize> = None;
         let mut last_layer_res_bf16 = false;
@@ -863,6 +899,8 @@ impl Qwen4Prefill {
                     &mut pipes,
                     pipe_q4_pf_op(gpu, PF_OP_PLE_CONV_ADD, &bufs[i_big2], &keep[ple.i_conv_w], &keep[i_ple_conv], &bufs[i_big1], &bufs[i_pf_res_hc], &bufs[i_pf_frame])?,
                 );
+                #[cfg(target_os = "macos")]
+                ple_conv_steps.push((trunk_steps.len(), ple.i_conv_w));
                 trunk_steps.push(PfStep::Op {
                     pi: p_pc,
                     push: q4_op_push(PF_OP_PLE_CONV_ADD, hc_dim as u32, ple_conv_elems as u32, 0, 0, 0, 0.0, 0.0),
@@ -913,7 +951,9 @@ impl Qwen4Prefill {
                     let push = q4_op_push(PF_OP_GDN_CONV_SILU, conv_dim as u32, layer_conv_off, qkvz_dim as u32, gdn_conv_elems as u32, 0, 0.0, 0.0);
                     if gpu.has_nax() && conv_dim % 4 == 0 && qkvz_dim % 4 == 0 {
                         let pi = push_pipe(&mut pipes, pipe_q4_pf_gdn_conv_nax(gpu, &bufs[i_big0], &keep[*i_conv_w], &keep[i_gdn_conv], &bufs[i_big1], &bufs[i_pf_frame])?);
-                        trunk_steps.push(PfStep::GdnConv { pi, push, gx: (conv_dim as u32).div_ceil(PF_CONV_NAX_CHANNELS), bar: true });
+                        #[cfg(target_os = "macos")]
+                        gdn_conv_w.push((*gdn_idx, *i_conv_w));
+                        trunk_steps.push(PfStep::GdnConv { pi, gdn_idx: *gdn_idx, push, gx: (conv_dim as u32).div_ceil(PF_CONV_NAX_CHANNELS), bar: true });
                     } else {
                         let p_cs = push_pipe(
                             &mut pipes,
@@ -1553,6 +1593,24 @@ impl Qwen4Prefill {
             i_pf_ple_emb,
             i_pf_frame,
             i_big2,
+            #[cfg(target_os = "macos")]
+            i_big0,
+            #[cfg(target_os = "macos")]
+            i_big1,
+            #[cfg(target_os = "macos")]
+            i_gb,
+            #[cfg(target_os = "macos")]
+            gdn_scratch,
+            #[cfg(target_os = "macos")]
+            gdn_f16,
+            #[cfg(target_os = "macos")]
+            gdn_fast,
+            #[cfg(target_os = "macos")]
+            ple_conv_steps,
+            #[cfg(target_os = "macos")]
+            gdn_conv_w,
+            #[cfg(target_os = "macos")]
+            lane_write: None,
             ctx,
             n_cap,
             chunk_override: None,
@@ -1729,6 +1787,136 @@ impl Qwen4Prefill {
         )
     }
 
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attach_lane_state_bufs(
+        &mut self,
+        gpu: &Gpu,
+        keep: &[Buf],
+        gdn_state_all: &Buf,
+        gdn_state_stride_elems: u32,
+        gdn_conv_all: &Buf,
+        gdn_conv_stride_elems: u32,
+        ple_conv_all: &Buf,
+        ple_conv_stride_elems: u32,
+    ) -> Result<()> {
+        let Some((i_keys, i_sols)) = self.gdn_scratch else {
+            return Ok(());
+        };
+        if !gpu.has_nax() || self.gdn_conv_w.is_empty() {
+            return Ok(());
+        }
+        let n_gdn = self.gdn_conv_w.len();
+        let mut ple_conv = Vec::with_capacity(self.ple_conv_steps.len());
+        for &(step_idx, i_conv_w) in &self.ple_conv_steps {
+            let p = push_pipe(
+                &mut self.pipes,
+                pipe_q4_pf_ple_conv_nax(
+                    gpu,
+                    &self.bufs[self.i_big2],
+                    &keep[i_conv_w],
+                    ple_conv_all,
+                    &self.bufs[self.i_big1],
+                    &self.bufs[self.i_pf_res_hc],
+                    &self.bufs[self.i_pf_frame],
+                )?,
+            );
+            ple_conv.push((step_idx, p));
+        }
+        let mut gdn_conv = vec![0usize; n_gdn];
+        for &(gdn_idx, i_conv_w) in &self.gdn_conv_w {
+            let p = push_pipe(
+                &mut self.pipes,
+                pipe_q4_pf_gdn_conv_nax(
+                    gpu,
+                    &self.bufs[self.i_big0],
+                    &keep[i_conv_w],
+                    gdn_conv_all,
+                    &self.bufs[self.i_big1],
+                    &self.bufs[self.i_pf_frame],
+                )?,
+            );
+            gdn_conv[gdn_idx as usize] = p;
+        }
+        let hpk = self.n_v_heads / self.n_k_heads;
+        let scan_pipe = if self.gdn_fast {
+            pipe_q4_gdn_nax_fast(
+                gpu,
+                self.gdn_f16,
+                hpk,
+                self.gdn_scan_gy,
+                &self.bufs[self.i_big1],
+                &self.bufs[self.i_gb],
+                &self.bufs[i_keys],
+                &self.bufs[i_sols],
+                gdn_state_all,
+                &self.bufs[self.i_big2],
+                &self.bufs[self.i_pf_frame],
+            )?
+            .1
+        } else {
+            pipe_q4_gdn_nax(
+                gpu,
+                self.gdn_f16,
+                hpk,
+                &self.bufs[self.i_big1],
+                &self.bufs[self.i_gb],
+                &self.bufs[i_keys],
+                &self.bufs[i_sols],
+                gdn_state_all,
+                &self.bufs[self.i_big2],
+                &self.bufs[self.i_pf_frame],
+            )?
+            .1
+        };
+        let pi_scan = push_pipe(&mut self.pipes, scan_pipe);
+        let gdn_scan = vec![pi_scan; n_gdn];
+        let snap_stride = gdn_state_stride_elems | if self.gdn_f16 { 0x8000_0000 } else { 0 };
+        self.lane_write = Some(LaneWritePipes {
+            ple_conv,
+            gdn_conv,
+            gdn_scan,
+            gdn_state_stride_elems: snap_stride,
+            gdn_conv_stride_elems,
+            ple_conv_stride_elems,
+        });
+        if self.cached_mode == 5 {
+            self.cached_cmd = None;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn has_lane_write(&self) -> bool {
+        self.lane_write.is_some()
+    }
+
+    /// Record (with 1-entry cache) and submit a 1-pass segmented cold-lane prefill that writes each segment's
+    /// final recurrent states directly into its assigned lane's backing buffers (`frame[7] & 0x8000_0000 != 0`).
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_chunk_segmented_lane_admit(
+        &mut self,
+        gpu: &Gpu,
+        n: usize,
+        n_segs: usize,
+        max_seg_len: usize,
+        max_seg_pcount: usize,
+        max_seg_grp: usize,
+    ) -> Result<f64> {
+        ensure!(self.lane_write.is_some(), "lane_write pipelines not attached");
+        self.run_chunk_inner(
+            gpu,
+            None,
+            None,
+            0,
+            n,
+            false,
+            5,
+            (n_segs as u32, max_seg_len as u32, max_seg_pcount as u32, max_seg_grp as u32),
+        )
+    }
+
     #[allow(dead_code)]
     pub(crate) fn run_chunk_mode(
         &mut self,
@@ -1771,7 +1959,7 @@ impl Qwen4Prefill {
         let is_seg = seg_key.0 > 0;
         let do_mtp = !is_seg && with_mtp && self.mtp_steps.is_some();
         let eff_mode = if is_seg {
-            3
+            if mode == 5 { 5 } else { 3 }
         } else if mode == 1 && !do_mtp && self.last_layer_kv_done_idx.is_some() {
             1
         } else if mode == 4 && streamer_opt.is_none() && !do_mtp && n > 1 && self.last_layer_ffn_idx.is_some() {
@@ -1794,8 +1982,8 @@ impl Qwen4Prefill {
             let (use_bn16, use_bn64) = (moe_bn == PF_MOE_BN_TINY, moe_bn == PF_MOE_BN_LARGE);
             let hc_sk = if n <= 512 { PF_SPLIT_K } else { 1u32 };
             let max_pool = self.ctx / 4;
-            let q_sub_raw = (self.big0_bytes / (max_pool as usize * 2)).min(n).max(32);
-            let q_sub = ((q_sub_raw / 32).max(1) * 32).min(n) as u32;
+            let q_sub_cap = (self.big0_bytes / (max_pool as usize * 2)).max(32);
+            let q_sub = ((q_sub_cap / 32).max(1) * 32).min(n) as u32;
             let n_qblks = n32.div_ceil(32);
             let idx_sc = 1.0 / (self.idx_hd as f32).sqrt();
 
@@ -1932,7 +2120,7 @@ impl Qwen4Prefill {
                         let sel_pi = if !is_seg && n >= PF_INT8_MIN_N { pi_f16.unwrap_or(*pi) } else { *pi };
                         cur_meta.push((sel_pi, gx, gy, if is_seg { n_segs } else { 1 }, *bar));
                     }
-                    PfStep::GdnConv { pi, push, gx, bar } => {
+                    PfStep::GdnConv { pi, push, gx, bar, .. } => {
                         cur_pushes.push(push.clone());
                         cur_meta.push((*pi, *gx, if is_seg { max_seg_len } else { n32 }.div_ceil(PF_CONV_NAX_TOKENS), if is_seg { n_segs } else { 1 }, *bar));
                     }
@@ -2137,6 +2325,7 @@ impl Qwen4Prefill {
             || self.cached_seg_key != seg_key
         {
             let (n_segs, max_seg_len, max_seg_pcount, max_seg_grp) = seg_key;
+            let seg_lane_write = eff_mode == 5;
             let max_pool = self.ctx / 4;
             let idx_sc = 1.0 / (self.idx_hd as f32).sqrt();
             let push_list = |list: &[PfStep], n_step: usize, pushes: &mut Vec<Vec<u8>>, meta: &mut Vec<(usize, u32, u32, u32, bool)>| {
@@ -2144,10 +2333,11 @@ impl Qwen4Prefill {
                 let moe_bn = moe_bn_for(n_step);
                 let (use_bn16, use_bn64) = (moe_bn == PF_MOE_BN_TINY, moe_bn == PF_MOE_BN_LARGE);
                 let hc_sk = if n_step <= 512 { PF_SPLIT_K } else { 1u32 };
-                let q_sub_raw = (self.big0_bytes / (max_pool as usize * 2)).min(n_step).max(32);
-                let q_sub = ((q_sub_raw / 32).max(1) * 32).min(n_step) as u32;
+                let q_sub_cap = (self.big0_bytes / (max_pool as usize * 2)).max(32);
+                let q_sub = ((q_sub_cap / 32).max(1) * 32).min(n_step) as u32;
                 let n_qblks = n32.div_ceil(32);
-                for st in list {
+                for (step_idx, st) in list.iter().enumerate() {
+                    let _ = step_idx;
                     match st {
                         PfStep::Mm { pi, pi_lg, int8, m, k, bm, bn, bm_lg, bn_lg, sk, adaptive_sk, hc, n_mult, bar } => {
                             let n_eff = n32 * *n_mult;
@@ -2206,22 +2396,40 @@ impl Qwen4Prefill {
                             meta.push((pi, m.div_ceil(*bm), max_tiles, 1, *bar));
                         }
                         PfStep::Gdn { pi, pi_f16, solve, gdn_idx, bar } => {
+                            let mut snap_stride = self.gdn_state_elems;
+                            let mut sel_pi = if !is_seg && n_step >= PF_INT8_MIN_N { pi_f16.unwrap_or(*pi) } else { *pi };
+                            #[cfg(target_os = "macos")]
+                            if seg_lane_write && !*solve {
+                                if let Some(ref lw) = self.lane_write {
+                                    sel_pi = lw.gdn_scan[*gdn_idx as usize];
+                                    snap_stride = lw.gdn_state_stride_elems;
+                                }
+                            }
                             let pc = PcQ4GdnChunk {
                                 block: *gdn_idx,
                                 n_v_heads: self.n_v_heads,
                                 n_k_heads: self.n_k_heads,
                                 conv_dim: self.conv_dim,
-                                snap_stride: self.gdn_state_elems,
+                                snap_stride,
                                 n_tokens: if is_seg { 0 } else { n32 },
                             };
                             pushes.push(bytemuck::bytes_of(&pc).to_vec());
                             let (gx, gy) = self.gdn_grid(*solve, if is_seg { max_seg_len } else { n32 });
-                            let sel_pi = if !is_seg && n_step >= PF_INT8_MIN_N { pi_f16.unwrap_or(*pi) } else { *pi };
                             meta.push((sel_pi, gx, gy, if is_seg { n_segs } else { 1 }, *bar));
                         }
-                        PfStep::GdnConv { pi, push, gx, bar } => {
-                            pushes.push(push.clone());
-                            meta.push((*pi, *gx, if is_seg { max_seg_len } else { n32 }.div_ceil(PF_CONV_NAX_TOKENS), if is_seg { n_segs } else { 1 }, *bar));
+                        PfStep::GdnConv { pi, gdn_idx, push, gx, bar } => {
+                            let mut sel_pi = *pi;
+                            let mut p = push.clone();
+                            #[cfg(target_os = "macos")]
+                            if seg_lane_write {
+                                if let Some(ref lw) = self.lane_write {
+                                    sel_pi = lw.gdn_conv[*gdn_idx as usize];
+                                    p[16..20].copy_from_slice(&lw.gdn_conv_stride_elems.to_le_bytes());
+                                }
+                            }
+                            let _ = gdn_idx;
+                            pushes.push(p);
+                            meta.push((sel_pi, *gx, if is_seg { max_seg_len } else { n32 }.div_ceil(PF_CONV_NAX_TOKENS), if is_seg { n_segs } else { 1 }, *bar));
                         }
                         PfStep::QsaFa { pi_dense, pi_sparse, pi_stage, pi_qsa_1s, pi_iq_mm, pi_iq_mm_lg, iq_nax, iq_m, iq_k, pi_iq_prep, pi_idx_sc, pi_idx_i8, pi_idx_top, pi_idx_union, qsa_idx, bar } => {
                             let total_toks = (pos0 + n_step).min(self.ctx as usize);
@@ -2367,9 +2575,20 @@ impl Qwen4Prefill {
                             }
                         }
                         PfStep::Op { pi, push, gx, gy_is_n, bar } => {
-                            pushes.push(push.clone());
+                            let mut sel_pi = *pi;
+                            let mut p = push.clone();
+                            #[cfg(target_os = "macos")]
+                            if seg_lane_write {
+                                if let Some(ref lw) = self.lane_write {
+                                    if let Some(&(_, lp)) = lw.ple_conv.iter().find(|&&(si, _)| si == step_idx) {
+                                        sel_pi = lp;
+                                        p[8..12].copy_from_slice(&lw.ple_conv_stride_elems.to_le_bytes());
+                                    }
+                                }
+                            }
+                            pushes.push(p);
                             let gz = if is_seg && !*gy_is_n { n_segs } else { 1 };
-                            meta.push((*pi, *gx, if *gy_is_n { n32 } else { 1 }, gz, *bar));
+                            meta.push((sel_pi, *gx, if *gy_is_n { n32 } else { 1 }, gz, *bar));
                         }
                         PfStep::OpI8 { pi, pi_i8, push, gx, gx_i8, gy_is_n, min_n, bar } => {
                             pushes.push(push.clone());
@@ -2396,8 +2615,16 @@ impl Qwen4Prefill {
                         }
                         PfStep::IdxPool { pi, layer, pass, bar } => {
                             if is_seg {
-                                // Segmented batch only populates sparse pooled blocks (no i_idx_raw writes!).
-                                if use_sparse && *pass == 1 && max_seg_pcount > 0 {
+                                if seg_lane_write {
+                                    if *pass == 0 {
+                                        pushes.push(q4_op_push(PF_OP_IDX_K_POOL, *layer, self.ctx, self.idx_hd, self.rope_dims, *pass, self.rms_eps, self.rope_base));
+                                        meta.push((*pi, n32, 1, 1, *bar));
+                                    } else if *pass == 1 && max_seg_pcount > 0 {
+                                        pushes.push(q4_op_push(PF_OP_IDX_K_POOL, *layer, self.ctx, self.idx_hd, self.rope_dims, *pass, self.rms_eps, self.rope_base));
+                                        meta.push((*pi, max_seg_pcount, 1, n_segs, *bar));
+                                    }
+                                } else if use_sparse && *pass == 1 && max_seg_pcount > 0 {
+                                    // Read-only segmented batch only populates sparse pooled blocks (no i_idx_raw writes!).
                                     pushes.push(q4_op_push(PF_OP_IDX_K_POOL, *layer, self.ctx, self.idx_hd, self.rope_dims, *pass, self.rms_eps, self.rope_base));
                                     meta.push((*pi, max_seg_pcount, 1, n_segs, *bar));
                                 }
@@ -2430,7 +2657,7 @@ impl Qwen4Prefill {
             } else {
                 let trunk_slice = match eff_mode {
                     1 => &self.trunk_steps[..self.last_layer_kv_done_idx.unwrap()],
-                    2 | 3 => &self.trunk_steps[..self.trunk_steps.len() - 1], // omit CopyLast; append full n-row Copy (mode 2) or read i_pf_res_hc directly (mode 3)!
+                    2 | 3 | 5 => &self.trunk_steps[..self.trunk_steps.len() - 1], // omit CopyLast; append full n-row Copy (mode 2) or read i_pf_res_hc directly (modes 3/5)!
                     _ => &self.trunk_steps[..],
                 };
                 push_list(trunk_slice, n, &mut pushes, &mut meta);
@@ -2495,8 +2722,8 @@ impl Qwen4Prefill {
         let hc_sk = if n <= 512 { PF_SPLIT_K } else { 1u32 };
         let use_sparse = self.allow_sparse && (pos0 + n) > (self.top_blk as usize * 4 + 2);
         let max_pool = self.ctx / 4;
-        let q_sub_raw = (self.big0_bytes / (max_pool as usize * 2)).min(n).max(32);
-        let q_sub = ((q_sub_raw / 32).max(1) * 32).min(n) as u32;
+        let q_sub_cap = (self.big0_bytes / (max_pool as usize * 2)).max(32);
+        let q_sub = ((q_sub_cap / 32).max(1) * 32).min(n) as u32;
         let idx_sc = 1.0 / (self.idx_hd as f32).sqrt();
         let mut pushes: Vec<Vec<u8>> = Vec::new();
         let mut tagged: Vec<(&'static str, usize, u32, u32, u32, bool)> = Vec::new();
@@ -2579,7 +2806,7 @@ impl Qwen4Prefill {
                     let sel_pi = if n >= PF_INT8_MIN_N { pi_f16.unwrap_or(*pi) } else { *pi };
                     tagged.push(("gdn_chunk_cm", sel_pi, gx, gy, 1, *bar));
                 }
-                PfStep::GdnConv { pi, push, gx, bar } => {
+                PfStep::GdnConv { pi, push, gx, bar, .. } => {
                     pushes.push(push.clone());
                     tagged.push(("gdn_ops", *pi, *gx, n32.div_ceil(PF_CONV_NAX_TOKENS), 1, *bar));
                 }

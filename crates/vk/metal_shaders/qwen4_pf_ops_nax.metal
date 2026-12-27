@@ -17,7 +17,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-#if SPEC_0 < 3 || SPEC_0 == 4
+#if SPEC_0 < 3 || SPEC_0 == 4 || SPEC_0 == 5
 struct Pc { uint op; uint a0; uint a1; uint a2; uint a3; uint a4; float f0; float f1; }; // `qwen4_pf_ops`'s
 #endif
 
@@ -261,6 +261,7 @@ kernel void main0(
     const uint c = (tgid.x * THREADS + tid) * 4u, n_segs = (fr[3] & 0x40000000u) != 0u ? fr[5] : 0u;
     if (c >= pc.a0) { return; }
     const uint raw = pc.a4 > 0u ? pc.a4 : fr[3];
+    const bool seg_write = (n_segs > 0u) && ((fr[7] & 0x80000000u) != 0u) && ((fr[3] & 0x20000000u) == 0u);
     uint start = 0u, tokens = raw & 0x0FFFFFFFu;
     if (n_segs > 0u) {
         if (tgid.z >= n_segs) { return; }
@@ -278,12 +279,17 @@ kernel void main0(
         #pragma unroll
         for (uint i = 0u; i < 3u; ++i) { h[i] = at(first - 3u + i); }
     } else {
-        device packed_float3* state = reinterpret_cast<device packed_float3*>(states + fr[1] * pc.a3 + pc.a1) + c;
-        const float4x3 s = float4x3(float3(state[0]), float3(state[1]), float3(state[2]), float3(state[3]));
-        #pragma unroll
-        for (uint i = 0u; i < 3u; ++i) { h[i] = float4(s[0][i], s[1][i], s[2][i], s[3][i]); }
+        const uint state_slot = seg_write ? ((fr[7] >> (4u * tgid.z)) & 0xFu) : fr[1];
+        device packed_float3* state = reinterpret_cast<device packed_float3*>(states + ulong(state_slot) * ulong(pc.a3) + pc.a1) + c;
+        if (seg_write) {
+            h[0] = float4(0.0f); h[1] = float4(0.0f); h[2] = float4(0.0f);
+        } else {
+            const float4x3 s = float4x3(float3(state[0]), float3(state[1]), float3(state[2]), float3(state[3]));
+            #pragma unroll
+            for (uint i = 0u; i < 3u; ++i) { h[i] = float4(s[0][i], s[1][i], s[2][i], s[3][i]); }
+        }
         // Only this threadgroup touches these channels' state, so it also leaves the next chunk's.
-        if (n_segs == 0u && (raw & 0x20000000u) == 0u) {
+        if ((n_segs == 0u && (raw & 0x20000000u) == 0u) || seg_write) {
             float4 next[3];
             #pragma unroll
             for (uint i = 0u; i < 3u; ++i) { next[i] = tokens + i < 3u ? h[min(tokens + i, 2u)] : at(tokens + i - 3u); }
@@ -374,6 +380,64 @@ kernel void main0(
     for (uint i = 0u; i < 4u; ++i) {
         const uint d4 = i * 8u + hlane;
         out_i8[h_base4 + d4] = char4(clamp(int4(rint(v[i] * inv)), -127, 127));
+    }
+}
+
+#elif SPEC_0 == 5
+// Segmented cold-lane `PF_OP_PLE_CONV_ADD` (Metal-only): starts from zero conv state per segment and writes
+// the final 9-step conv state into `states[lane_slot * pc.a1 + c * 9]` when `fr[7] & 0x80000000u` is set.
+kernel void main0(
+    device const float* b0f [[buffer(0)]],
+    device const float* b1f [[buffer(1)]],
+    device float*       b2f [[buffer(2)]],
+    device const float* b3f [[buffer(3)]],
+    device float*       b4f [[buffer(4)]],
+    device const uint*  b5u [[buffer(5)]],
+    constant Pc&        pc  [[buffer(30)]],
+    uint3               wg_id [[threadgroup_position_in_grid]],
+    uint3               gid   [[thread_position_in_grid]]
+) {
+    const uint c = gid.x;
+    const uint ch = pc.a0;
+    if (c >= ch) { return; }
+    const uint n_segs = ((b5u[3] & 0x40000000u) != 0u) ? b5u[5] : 0u;
+    const uint raw_n = (pc.a2 > 0u) ? pc.a2 : b5u[3];
+    const bool seg_write = (n_segs > 0u) && ((b5u[7] & 0x80000000u) != 0u) && ((b5u[3] & 0x20000000u) == 0u);
+    const bool ro_verify = ((n_segs > 0u) && !seg_write) || ((raw_n & 0x20000000u) != 0u);
+    const bool state_only = (raw_n & 0x10000000u) != 0u;
+    uint m0 = 0u;
+    uint m_end = raw_n & 0x0FFFFFFFu;
+    if (n_segs > 0u) {
+        const uint seg_idx = wg_id.z;
+        if (seg_idx >= n_segs) { return; }
+        const uint stab = b5u[6] + seg_idx * 4u;
+        m0 = b5u[stab];
+        m_end = m0 + b5u[stab + 1u];
+    }
+    const uint slot = seg_write ? ((b5u[7] >> (4u * wg_id.z)) & 0xFu) : b5u[1];
+    const ulong so = ulong(slot) * ulong(pc.a1) + ulong(c) * 9u;
+    float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f;
+    float h3 = 0.0f, h4 = 0.0f, h5 = 0.0f;
+    float h6 = 0.0f, h7 = 0.0f, h8 = 0.0f;
+    if (!seg_write) {
+        h0 = b2f[so + 0u]; h1 = b2f[so + 1u]; h2 = b2f[so + 2u];
+        h3 = b2f[so + 3u]; h4 = b2f[so + 4u]; h5 = b2f[so + 5u];
+        h6 = b2f[so + 6u]; h7 = b2f[so + 7u]; h8 = b2f[so + 8u];
+    }
+    const ulong wo = ulong(c) * 4u;
+    const float w0 = b1f[wo], w1 = b1f[wo + 1u], w2 = b1f[wo + 2u], w3 = b1f[wo + 3u];
+    for (uint m = m0; m < m_end; ++m) {
+        const float x = b0f[ulong(m) * ch + c];
+        if (!state_only) {
+            const float acc = h0 * w0 + h3 * w1 + h6 * w2 + x * w3;
+            b4f[ulong(m) * ch + c] += b3f[ulong(m) * ch + c] + acc / (1.0f + exp(-acc));
+        }
+        h0 = h1; h1 = h2; h2 = h3; h3 = h4; h4 = h5; h5 = h6; h6 = h7; h7 = h8; h8 = x;
+    }
+    if (!ro_verify) {
+        b2f[so + 0u] = h0; b2f[so + 1u] = h1; b2f[so + 2u] = h2;
+        b2f[so + 3u] = h3; b2f[so + 4u] = h4; b2f[so + 5u] = h5;
+        b2f[so + 6u] = h6; b2f[so + 7u] = h7; b2f[so + 8u] = h8;
     }
 }
 

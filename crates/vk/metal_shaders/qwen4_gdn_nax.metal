@@ -87,16 +87,17 @@ constant constexpr auto OUTER32 = matmul2d_descriptor(16, 32, 32, false, true, f
 constant constexpr auto OUTER32_FIRST = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
 constant constexpr auto UPDATE = matmul2d_descriptor(16, 32, 16, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
 
-// The tokens of the group's segment: the whole chunk, or segment `z` of a read-only batch. Its blocks lie from
-// `slot` on, where those of the segments before it end at the latest: their (groups of 4 + 3) / 4 sum to no more.
-struct Span { uint first, tokens, slot; bool read_only; };
+// The tokens of the group's segment: the whole chunk, or segment `z` of a read-only (or cold-lane-write) batch.
+// Its blocks lie from `slot` on, where those of the segments before it end at the latest: their (groups of 4 + 3) / 4 sum to no more.
+struct Span { uint first, tokens, slot; bool read_only; bool seg_write; };
 inline Span span(device const uint* fr, uint n_tokens, uint z) {
     const uint n_segs = (fr[3] & 0x40000000u) != 0u ? fr[5] : 0u;
     const uint raw = n_tokens > 0u ? n_tokens : fr[3];
-    if (n_segs == 0u) { return {0u, raw & 0x0FFFFFFFu, 0u, (raw & 0x20000000u) != 0u}; }
-    if (z >= n_segs) { return {0u, 0u, 0u, true}; }
+    if (n_segs == 0u) { return {0u, raw & 0x0FFFFFFFu, 0u, (raw & 0x20000000u) != 0u, false}; }
+    if (z >= n_segs) { return {0u, 0u, 0u, true, false}; }
     device const uint* seg = fr + fr[6] + z * 4u;
-    return {seg[0], seg[1], (seg[3] + 3u * z) / 4u, true};
+    const bool sw = ((fr[7] & 0x80000000u) != 0u) && ((fr[3] & 0x20000000u) == 0u);
+    return {seg[0], seg[1], (seg[3] + 3u * z) / 4u, !sw, sw};
 }
 
 #if SPEC_0 == 0
@@ -275,7 +276,8 @@ kernel void main0(
     // Coalesced half4 output staging: [sg][16 tokens][16 rows] = 2 KiB for up to 4 SGs/TG!
     alignas(16) threadgroup half sh_out[4][B][ROWS];
 #endif
-    device State* state = states + ulong(fr[1]) * (pc.snap_stride & 0x7FFFFFFFu) + (ulong(pc.block * pc.n_v_heads + head) * S + row0) * S + x;
+    const uint state_slot = at.seg_write ? ((fr[7] >> (4u * tgid.z)) & 0xFu) : fr[1];
+    device State* state = states + ulong(state_slot) * (pc.snap_stride & 0x7FFFFFFFu) + (ulong(pc.block * pc.n_v_heads + head) * S + row0) * S + x;
 
     matmul2d<OUTER, execution_simdgroup> outer;
     matmul2d<OUTER_FIRST, execution_simdgroup> outer_first;
@@ -309,24 +311,32 @@ kernel void main0(
         fn(3u, s3);
     };
     float2 bound = 0.0f, inverse;
-    each([&](uint g, thread auto& s) __attribute__((always_inline)) {
-        #pragma unroll
-        for (uint h = 0u; h < 2u; ++h) {
-            #pragma unroll
-            for (uint r = 0u; r < 2u; ++r) {
-                const float4 v = float4(*reinterpret_cast<device const vec<State, 4>*>(state + 8u * r * S + 32u * g + 16u * h));
-                bound[r] = max(bound[r], largest(v));
-                put(s, 8u * h + 4u * r, v);
-            }
-        }
-    });
-    {
-        const float2 scale = half_scale(row_max(bound), inverse);
-        bound = row_max(bound);
+    if (at.seg_write) {
         each([&](uint, thread auto& s) __attribute__((always_inline)) {
             #pragma unroll
-            for (ushort e = 0; e < 16; ++e) { s[e] *= scale[(e >> 2) & 1]; }
+            for (ushort e = 0; e < 16; ++e) { s[e] = 0.0f; }
         });
+        (void)half_scale(float2(0.0f), inverse);
+    } else {
+        each([&](uint g, thread auto& s) __attribute__((always_inline)) {
+            #pragma unroll
+            for (uint h = 0u; h < 2u; ++h) {
+                #pragma unroll
+                for (uint r = 0u; r < 2u; ++r) {
+                    const float4 v = float4(*reinterpret_cast<device const vec<State, 4>*>(state + 8u * r * S + 32u * g + 16u * h));
+                    bound[r] = max(bound[r], largest(v));
+                    put(s, 8u * h + 4u * r, v);
+                }
+            }
+        });
+        {
+            const float2 scale = half_scale(row_max(bound), inverse);
+            bound = row_max(bound);
+            each([&](uint, thread auto& s) __attribute__((always_inline)) {
+                #pragma unroll
+                for (ushort e = 0; e < 16; ++e) { s[e] *= scale[(e >> 2) & 1]; }
+            });
+        }
     }
 
     float carry = 0.0f; // what the decays of the blocks before rounded off, as a part of theirs
