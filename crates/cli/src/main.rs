@@ -240,6 +240,15 @@ fn main() -> Result<()> {
         // FIXME: Audit that the environment access only happens in single-threaded code.
         unsafe { std::env::set_var("LUNATIC_ASR_LEADING_SPACE_WORDS", "1") };
     }
+    if args.iter().any(|a| a == "--sidecar") {
+        let mode = flag_str("--sidecar").context("--sidecar requires auto, memory or file")?;
+        let parsed = sidecar::SidecarMode::parse(&mode)?;
+        anyhow::ensure!(
+            cfg!(target_os = "macos") || parsed != sidecar::SidecarMode::Memory,
+            "--sidecar memory needs Apple Silicon Metal"
+        );
+        unsafe { std::env::set_var(sidecar::SidecarMode::ENV, mode) };
+    }
     if let Some(ms) = flag_str("--moe-stream") {
         unsafe { std::env::set_var("LUNATIC_MOE_STREAM", ms) };
     }
@@ -255,6 +264,15 @@ fn main() -> Result<()> {
         unsafe { std::env::set_var("LUNATIC_MOE_PROFILE", "off") };
     } else if let Some(mp) = flag_str("--moe-profile") {
         unsafe { std::env::set_var("LUNATIC_MOE_PROFILE", mp) };
+    }
+    if args.iter().any(|a| a == "--spec-reject") {
+        let mode = flag_str("--spec-reject").context("--spec-reject requires on or off")?;
+        let val = match mode.to_ascii_lowercase().as_str() {
+            "on" | "1" | "true" => "1",
+            "off" | "0" | "false" => "0",
+            _ => anyhow::bail!("invalid --spec-reject value {mode:?} (expected on or off)"),
+        };
+        unsafe { std::env::set_var("LUNATIC_SPEC_REJECT", val) };
     }
     let positional = lunatic_local::parse_positional(&args, lunatic_local::BOOL_FLAGS);
 
@@ -753,8 +771,13 @@ fn main() -> Result<()> {
                     return glimmer::bench(&g, flag("--pp", 512), flag("--n-gen", 64), flag("--iters", 3),
                         flag_str("--draft").as_deref().map(Path::new), n);
                 }
-                let sc = open_or_build(&g, flag("--align", DEFAULT_SIDECAR_ALIGN))?;
                 let gpu = vk::Gpu::new()?;
+                let align = flag("--align", DEFAULT_SIDECAR_ALIGN);
+                #[cfg(target_os = "macos")]
+                let sc = model::weight_image::open(&g, &gpu, align, 0)?;
+                // Refuses Muse Glimmer, and rebuilds a file whose alignment is below `--align`.
+                #[cfg(not(target_os = "macos"))]
+                let sc = open_or_build(&g, align)?;
                 let iters = flag("--iters", 3) as u32;
                 let chunk_gib: u64 = flag("--chunk-gib", 8);
                 let mut skipped: Vec<String> = Vec::new();
@@ -1063,48 +1086,25 @@ fn main() -> Result<()> {
                                 model::config::ensure_loadable_arch(arch)?;
                             }
                         }
-                        #[cfg(feature = "vulkan")]
-                        let skip_v1_for_moe_stream = {
+                        // On macOS the engine itself opens or builds the weights, maybe without a file.
+                        #[cfg(all(feature = "vulkan", target_os = "macos"))]
+                        let skip_v1 = true;
+                        #[cfg(all(feature = "vulkan", not(target_os = "macos")))]
+                        let skip_v1 = {
                             let arch = g.meta.get_str("general.architecture").unwrap_or("");
                             let gpu = vk::Gpu::new().ok();
-                            #[cfg(target_os = "linux")]
                             let deferred = gpu.as_ref().is_some_and(|d| d.is_integrated());
-                            #[cfg(not(target_os = "linux"))]
-                            let deferred = false;
                             #[cfg(feature = "cuda")]
                             let deferred = deferred && !cuda::runtime::has_cuda_gpu();
                             let ws = gpu.as_ref().map_or(0, |d| d.device_local_heap_bytes());
                             let sl = flag("--slots", 1);
-                            let kv_est = if arch == "nemochonk" {
-                                #[cfg(target_os = "macos")]
-                                {
-                                    model::nemochonk_config::NemoChonkConfig::from_gguf(&g)
-                                        .map(|c| {
-                                            model::nemochonk::estimate_gguf_non_weight_reserve(
-                                                &c,
-                                                ctx as usize,
-                                                chunk.unwrap_or(model::nemochonk_config::default_metal_chunk(true)),
-                                                !kv_bf16,
-                                                true,
-                                            )
-                                        })
-                                        .unwrap_or(ctx * sl * 5_940)
-                                }
-                                #[cfg(not(target_os = "macos"))]
-                                {
-                                    ctx * sl * 5_940
-                                }
-                            } else {
-                                ctx * sl * 16_384
-                            };
-                            (matches!(arch, "qwen4exp" | "qwen35moe")
-                                || (cfg!(target_os = "macos") && arch == "nemochonk"))
+                            matches!(arch, "qwen4exp" | "qwen35moe")
                                 && tp == 1
-                                && (deferred || model::moe_stream::should_stream_moe_gguf(&g, ws, kv_est))
+                                && (deferred || model::moe_stream::should_stream_moe_gguf(&g, ws, ctx * sl * 16_384))
                         };
                         #[cfg(not(feature = "vulkan"))]
-                        let skip_v1_for_moe_stream = false;
-                        if !skip_v1_for_moe_stream {
+                        let skip_v1 = false;
+                        if !skip_v1 {
                             open_or_build(&g, DEFAULT_SIDECAR_ALIGN)?;
                         }
                     }

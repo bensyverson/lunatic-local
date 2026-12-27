@@ -453,7 +453,8 @@ impl MmapPool {
 /// worker buffer so APFS uses its direct NVMe fast path instead of unaligned kernel staging.
 struct PreadPool {
     txs: Vec<std::sync::mpsc::Sender<Vec<(u64, usize)>>>,
-    done: std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
+    /// Batches still running, and a read error from one that finished.
+    done: std::sync::Arc<(std::sync::Mutex<(usize, Option<std::io::Error>)>, std::sync::Condvar)>,
     // Background prefetch job (optional, overlaps NVMe I/O with GPU MTP draft steps!)
     bg_rows: Vec<(u64, usize)>,
     bg_buf: Vec<u8>,
@@ -463,7 +464,7 @@ struct PreadPool {
 impl PreadPool {
     fn new(file: std::sync::Arc<File>, data_offset: u64, row_bytes: usize, n_workers: usize) -> Self {
         use std::sync::{Arc, Condvar, Mutex};
-        let done = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let done = Arc::new((Mutex::new((0usize, None)), Condvar::new()));
         let mut txs = Vec::with_capacity(n_workers);
         for _ in 0..n_workers {
             let (tx, rx) = std::sync::mpsc::channel::<Vec<(u64, usize)>>();
@@ -475,6 +476,7 @@ impl PreadPool {
                 struct Aligned16K([u8; 16384]);
                 let mut aligned = Box::new(Aligned16K([0u8; 16384]));
                 while let Ok(items) = rx.recv() {
+                    let mut failed = None;
                     for (r, addr) in items {
                         let slice = unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, row_bytes) };
                         let off = data_offset + r * row_bytes as u64;
@@ -489,12 +491,17 @@ impl PreadPool {
                                 continue;
                             }
                         }
-                        let _ = f_c.read_exact_at(slice, off);
+                        if let Err(e) = f_c.read_exact_at(slice, off) {
+                            failed.get_or_insert(e);
+                        }
                     }
                     let (lock, cv) = &*done_c;
-                    let mut rem = lock.lock().unwrap();
-                    *rem -= 1;
-                    if *rem == 0 {
+                    let mut state = lock.lock().unwrap();
+                    state.0 -= 1;
+                    if failed.is_some() {
+                        state.1 = failed;
+                    }
+                    if state.0 == 0 {
                         cv.notify_all();
                     }
                 }
@@ -522,19 +529,44 @@ impl PreadPool {
             start += cnt;
         }
         let (lock, _) = &*self.done;
-        *lock.lock().unwrap() = jobs.len();
+        *lock.lock().unwrap() = (jobs.len(), None);
         for (i, j) in jobs.into_iter().enumerate() {
             let _ = self.txs[i].send(j);
         }
     }
 
-    fn wait(&self) {
+    /// Wait for the dispatched rows. On an error, none of them can be trusted.
+    fn wait(&self) -> std::io::Result<()> {
         let (lock, cv) = &*self.done;
-        let mut rem = lock.lock().unwrap();
-        while *rem > 0 {
-            rem = cv.wait(rem).unwrap();
+        let mut state = lock.lock().unwrap();
+        while state.0 > 0 {
+            state = cv.wait(state).unwrap();
         }
+        state.1.take().map_or(Ok(()), Err)
     }
+}
+
+/// The readers write straight into `bg_buf`, so it cannot be freed while a prefetch is running.
+impl Drop for PreadPool {
+    fn drop(&mut self) {
+        let _ = self.wait();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dropping_the_pread_pool_waits_for_its_buffer() {
+    let (rows, row_bytes) = (200_000u64, 16usize);
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(rows * row_bytes as u64).unwrap();
+    let mut pool = PreadPool::new(std::sync::Arc::new(file), 0, row_bytes, 4);
+    let jobs: Vec<(u64, usize)> = (0..rows).map(|r| (r, 0)).collect();
+    let mut buf = vec![0u8; rows as usize * row_bytes];
+    pool.dispatch(&jobs, &mut buf, row_bytes);
+    pool.bg_buf = buf;
+    let done = std::sync::Arc::clone(&pool.done);
+    drop(pool);
+    assert_eq!(done.0.lock().unwrap().0, 0, "readers still held the freed buffer");
 }
 
 /// RAII guard that keeps the NVMe controller in PS0 (0.5 ms vs 4.0 ms APST PS3 wakeup)
@@ -1045,6 +1077,7 @@ impl PleTable {
     }
 
     /// Flush any background prefetch into the cache (must be called before reading cache or starting a new prefetch).
+    /// After a failed read the batch is dropped: `gather_into` reads the rows it needs again and reports the error.
     pub fn finish_prefetch(&mut self) {
         let Some(ref mut pool) = self.pool else {
             return;
@@ -1052,7 +1085,11 @@ impl PleTable {
         if !pool.bg_in_flight {
             return;
         }
-        pool.wait();
+        pool.bg_in_flight = false;
+        if pool.wait().is_err() {
+            pool.bg_rows.clear();
+            return;
+        }
         let rb = self.row_bytes;
         for (k, &(r, slot)) in pool.bg_rows.iter().enumerate() {
             let off = slot * rb;
@@ -1060,7 +1097,6 @@ impl PleTable {
             self.tags[slot] = r;
         }
         pool.bg_rows.clear();
-        pool.bg_in_flight = false;
     }
 
     /// Start non-blocking background prefetch for `rows` so NVMe page-in overlaps with GPU work (e.g. DFlash2 / MTP drafting / current prefill chunk).
@@ -1100,12 +1136,13 @@ impl PleTable {
         self.finish_prefetch();
         let Some(ref mut pool) = self.pool else { return };
         pool.bg_rows.clear();
+        self.dedup_first.clear();
         for &r_u32 in rows {
             let r = r_u32 as u64;
             if r >= self.n_rows { continue; }
             let s0 = (r.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & (self.cache_mask & !1usize);
             let s1 = s0 | 1;
-            if self.tags[s0] != r && self.tags[s1] != r && !pool.bg_rows.iter().any(|&(mr, _)| mr == r) {
+            if self.tags[s0] != r && self.tags[s1] != r && self.dedup_first.insert(r_u32, 0).is_none() {
                 let dst_slot = if self.tags[s0] == u64::MAX {
                     s0
                 } else if self.tags[s1] == u64::MAX {
@@ -1308,7 +1345,7 @@ impl PleTable {
                 self.file.read_exact_at(&mut self.sync_tmp[..rb], self.data_offset + r * rb as u64)?;
             } else if let Some(ref pool) = self.pool {
                 pool.dispatch(&misses, &mut self.sync_tmp[..need], rb);
-                pool.wait();
+                pool.wait().context("reading the PLE table")?;
             }
             for (k, &(r, slot)) in misses.iter().enumerate() {
                 let off = slot * rb;

@@ -154,8 +154,12 @@ kernel void main0(
     uint gqa_n = min(8u, gqa - q_blk * 8u);
     uint pos0 = b5u[0];
     bool is_tree = (b5u[6] & 0x08000000u) != 0u;
-    uint anc_mask = is_tree ? (((tok_m < 4u ? b5u[10] : b5u[11]) >> ((tok_m & 3u) * 8u)) & 0xFFu) : 0xFFu;
-    uint m_lim_t = ((b5u[6] & 0xFFu) > 0u) ? min(8u, b5u[6] & 0xFFu) : 8u;
+    uint m_lim_t = ((b5u[6] & 0xFFu) > 0u) ? min(16u, b5u[6] & 0xFFu) : 8u;
+    uint anc_mask = is_tree
+        ? ((m_lim_t <= 8u)
+            ? (((tok_m < 4u ? b5u[10] : b5u[11]) >> ((tok_m & 3u) * 8u)) & 0xFFu)
+            : ((b5u[16u + (tok_m >> 1u)] >> ((tok_m & 1u) * 16u)) & 0xFFFFu))
+        : 0xFFFFu;
     uint q_pos = is_tree ? (pos0 + m_lim_t - 1u) : (pos0 + tok_m);
     uint n_pool = is_tree ? (pos0 >> 2u) : ((q_pos + 1u) >> 2u);
     bool is_sparse = n_pool > pc.top_blk;

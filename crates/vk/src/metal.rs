@@ -45,6 +45,7 @@ struct LmtlDeviceInfo {
     has_bfloat: u32,
     max_threads_per_tg: u32,
     max_tg_mem_bytes: u32,
+    msl_version: u32,
     recommended_ws: u64,
     total_ram: u64,
     max_buf_len: u64,
@@ -118,7 +119,6 @@ unsafe extern "C" {
     ) -> *mut LmtlPipeline;
     #[allow(dead_code)]
     fn lmtl_pipeline_destroy(pipe: *mut LmtlPipeline);
-    #[allow(dead_code)]
     fn lmtl_pipeline_max_threads(pipe: *mut LmtlPipeline) -> u32;
     #[allow(dead_code)]
     fn lmtl_pipeline_simd_width(pipe: *mut LmtlPipeline) -> u32;
@@ -183,6 +183,16 @@ unsafe extern "C" {
         rec_b: *mut LmtlRecorded,
         rec_c: *mut LmtlRecorded,
         out_secs: *mut f64,
+        err_out: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+    fn lmtl_recorded_steps(rec: *mut LmtlRecorded) -> u32;
+    fn lmtl_submit_runs(
+        dev: *mut LmtlDevice,
+        runs: *const LmtlRun,
+        n_runs: usize,
+        out_secs: *mut f64,
+        out_ticket: *mut u64,
         err_out: *mut c_char,
         err_cap: usize,
     ) -> i32;
@@ -338,6 +348,38 @@ impl Drop for RecordedCmd {
     }
 }
 
+impl RecordedCmd {
+    /// Steps recorded: one per item given to `record_items`.
+    pub fn n_steps(&self) -> u32 {
+        unsafe { lmtl_recorded_steps(self.raw) }
+    }
+}
+
+#[repr(C)]
+struct LmtlRun {
+    rec: *mut LmtlRecorded,
+    first: u32,
+    count: u32,
+    barrier: u32,
+}
+
+/// Steps `[first, first + count)` of a recording, for `Gpu::submit_runs`. `barrier` decides alone whether the first of
+/// them waits for the runs before it, whatever was recorded; the others keep their recorded barriers.
+#[derive(Clone, Copy)]
+pub struct Run<'a> {
+    pub cmd: &'a RecordedCmd,
+    pub first: u32,
+    pub count: u32,
+    pub barrier: bool,
+}
+
+impl<'a> Run<'a> {
+    /// The whole recording, after everything before it.
+    pub fn whole(cmd: &'a RecordedCmd) -> Self {
+        Self { cmd, first: 0, count: cmd.n_steps(), barrier: true }
+    }
+}
+
 pub type RecordedChain = Vec<RecordedCmd>;
 
 pub struct Buf {
@@ -382,6 +424,14 @@ pub struct Pipe {
     pub n_bufs: u32,
     pub binds: Vec<(u64, usize, u64)>,
     _dev: Arc<DevHandle>,
+}
+
+impl Pipe {
+    /// Most threads per threadgroup the compiled pipeline can run. Metal decides that by its register use, and a
+    /// dispatch that asks for more (`local_size`) gets this many without an error.
+    pub fn max_threads(&self) -> u32 {
+        unsafe { lmtl_pipeline_max_threads(self.raw) }
+    }
 }
 
 unsafe impl Send for Pipe {}
@@ -566,6 +616,13 @@ impl Gpu {
 
     pub fn has_nax(&self) -> bool {
         self.info.has_nax != 0
+    }
+
+    /// Whether shaders can call `matmul2d`, on any Apple GPU: they compile as Metal 4 (macOS 26+ and its SDK). Shaders
+    /// test `__METAL_VERSION__ >= 400` for this. `has_metal4` is about the command queue, so `LUNATIC_METAL4=0` clears
+    /// that one only.
+    pub fn has_matmul2d(&self) -> bool {
+        self.info.msl_version >= 400
     }
 
     pub fn apple_family(&self) -> u32 {
@@ -1313,6 +1370,38 @@ impl Gpu {
         if rc != 0 {
             bail!("Metal submit_recorded_pair_async failed: {}", err_from_buf(&err));
         }
+        Ok(crate::GpuCmdTicket(tk))
+    }
+
+    fn submit_runs_impl(&self, runs: &[Run], ticket: Option<&mut u64>) -> Result<f64> {
+        self.ensure_imports_resident("Metal")?;
+        let raw: Vec<LmtlRun> = runs
+            .iter()
+            .map(|r| LmtlRun { rec: r.cmd.raw, first: r.first, count: r.count, barrier: r.barrier as u32 })
+            .collect();
+        let mut secs = 0.0f64;
+        let mut err = [0 as c_char; 1024];
+        let tk = ticket.map_or(std::ptr::null_mut(), |t| t as *mut u64);
+        let rc = unsafe {
+            lmtl_submit_runs(self.dev.raw, raw.as_ptr(), raw.len(), &mut secs, tk, err.as_mut_ptr(), err.len())
+        };
+        if rc != 0 {
+            bail!("Metal submit_runs failed: {}", err_from_buf(&err));
+        }
+        Ok(secs)
+    }
+
+    /// Encode runs of recorded steps, in order, into one command buffer and wait for it. Lets steps of several
+    /// recordings run side by side (`barrier: false`) and share one recording between passes of different make-up.
+    /// Never uses the recordings' indirect command buffers (`LUNATIC_ICB`).
+    pub fn submit_runs(&self, runs: &[Run]) -> Result<f64> {
+        self.submit_runs_impl(runs, None)
+    }
+
+    /// `submit_runs` without waiting.
+    pub fn submit_runs_async(&self, runs: &[Run]) -> Result<crate::GpuCmdTicket> {
+        let mut tk = 0u64;
+        self.submit_runs_impl(runs, Some(&mut tk))?;
         Ok(crate::GpuCmdTicket(tk))
     }
 

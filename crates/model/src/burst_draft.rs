@@ -168,8 +168,19 @@ impl ShadowBurstDrafter {
 
     /// Notify drafter how many draft tokens (`accepted_drafts`) were accepted from `proposal`, plus `bonus_tok`.
     pub fn record_outcome(&mut self, proposal: &BurstProposal, accepted_drafts: usize, bonus_tok: u32) {
+        self.record(proposal, accepted_drafts, bonus_tok, accepted_drafts);
+    }
+
+    /// `record_outcome` where fewer tokens were verified than proposed: the bonus token counts too if the proposal has it.
+    /// Otherwise passes with room for 3 drafts could never confirm the 4 tokens that lock the cursor.
+    pub fn record_cut_outcome(&mut self, proposal: &BurstProposal, accepted_drafts: usize, bonus_tok: u32) {
+        let confirmed = accepted_drafts + usize::from(proposal.tokens.get(accepted_drafts) == Some(&bonus_tok));
+        self.record(proposal, accepted_drafts, bonus_tok, confirmed);
+    }
+
+    fn record(&mut self, proposal: &BurstProposal, accepted_drafts: usize, bonus_tok: u32, confirmed: usize) {
         let min_lock = if proposal.from_prediction { 3 } else { 4 };
-        if accepted_drafts >= min_lock || proposal.locked_cursor {
+        if confirmed >= min_lock || proposal.locked_cursor {
             // Anti-hijack guard: don't let an unlocked distant duplicate boilerplate match overwrite a fresh prompt cursor!
             if !proposal.locked_cursor {
                 if let Some(prev_c) = self.cursor_idx {
@@ -599,6 +610,28 @@ impl SpecGovernor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Passes with room for 3 drafts lock the cursor on a long copy as wider ones do, though none confirms 4 drafts.
+    #[test]
+    fn a_long_copy_locks_the_cursor_at_any_width() {
+        for rows in [4usize, 8] {
+            let doc: Vec<u32> = (100..400).collect();
+            let mut drafter = ShadowBurstDrafter::new(&[&doc[..], &[7, 8, 9]].concat(), None, &[]);
+            let mut at = 3;
+            drafter.push_committed(&doc[..at]);
+            let mut locked = 0;
+            for _ in 0..20 {
+                let p = drafter.propose(doc[at], 7).expect("a match");
+                locked += usize::from(p.locked_cursor);
+                let n = (rows - 1).min(p.tokens.len());
+                assert_eq!(p.tokens[..n], doc[at + 1..at + 1 + n]);
+                drafter.push_committed(&doc[at..at + 1 + n]);
+                drafter.record_cut_outcome(&p, n, doc[at + 1 + n]);
+                at += 1 + n;
+            }
+            assert_eq!(locked, 19, "{rows} rows: all but the first proposal come from the cursor");
+        }
+    }
 
     #[test]
     fn warm_forward_cursor_relocks_after_edit_hunk_over_distant_boilerplate() {

@@ -459,11 +459,11 @@ extern "C" LmtlDevice* lmtl_device_create_streaming(uint64_t residency_cap, char
         }
         dev->info.apple_family = fam;
         dev->info.has_bfloat = (fam >= 8) ? 1u : 0u;
-#if LUNATIC_HAS_MTL4_SDK
-        dev->info.has_mpp_matmul = (macos_at_least(26) && fam >= 8) ? 1u : 0u;
-#else
-        dev->info.has_mpp_matmul = 0u;
-#endif
+        // `LUNATIC_MSL3=1` (for tests) compiles shaders as macOS 15 does; with `LUNATIC_METAL4=0` the rest matches too.
+        const char* msl3 = std::getenv("LUNATIC_MSL3");
+        const bool msl4 = LUNATIC_HAS_MTL4_SDK && macos_at_least(26) && !(msl3 && std::strcmp(msl3, "1") == 0);
+        dev->info.msl_version = msl4 ? 400u : (macos_at_least(14) ? 310u : 0u);
+        dev->info.has_mpp_matmul = (msl4 && fam >= 8) ? 1u : 0u;
         // On Apple10+ (M5+) with Metal 4 (macOS 26+), enable GPU Neural Accelerators (`mpp::tensor_ops::matmul2d`)
         // by default (`LUNATIC_ENABLE_NAX=0` opts out; `LUNATIC_ENABLE_NAX=force` enables the NAX shader path on
         // Apple8/9 + macOS 26+ for compile/parity testing without M5 hardware).
@@ -880,16 +880,13 @@ extern "C" LmtlPipeline* lmtl_pipeline_create(
         }
         MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
 #if LUNATIC_HAS_MTL4_SDK
-        if (macos_at_least(26)) {
+        if (dev->info.msl_version == 400) {
             opts.languageVersion = MTLLanguageVersion4_0;
-        } else if (macos_at_least(14)) {
-            opts.languageVersion = MTLLanguageVersion3_1;
-        }
-#else
-        if (macos_at_least(14)) {
-            opts.languageVersion = MTLLanguageVersion3_1;
         }
 #endif
+        if (dev->info.msl_version == 310) {
+            opts.languageVersion = MTLLanguageVersion3_1;
+        }
 
         NSMutableDictionary<NSString*, NSObject*>* macros = [NSMutableDictionary dictionaryWithCapacity:n_specs * 2 + 2];
         macros[@"LUNATIC_APPLE_FAMILY"] = @(dev->info.apple_family);
@@ -1084,6 +1081,16 @@ struct StepSpan {
     const uint8_t* push_host;
     uint64_t push_gpu_base;
     bool barrier_before_span;
+    // `lmtl_submit_runs` only: steps `[first, first + count)`, the first of which waits for what came before exactly
+    // when `barrier_before_span` says so, whatever was recorded for it.
+    size_t first = 0;
+    size_t count = SIZE_MAX;
+    bool run = false;
+
+    size_t end() const { return count == SIZE_MAX ? steps->size() : first + count; }
+    bool barrier_at(size_t idx) const {
+        return (idx == first && (run || barrier_before_span)) ? barrier_before_span : (*steps)[idx].barrier_before != 0;
+    }
 };
 
 static int execute_step_spans_locked(
@@ -1165,9 +1172,8 @@ static int execute_step_spans_locked(
                 const auto& steps = *spans[sp].steps;
                 const auto& refs  = *spans[sp].refs;
                 const uint64_t push_gpu_base = spans[sp].push_gpu_base;
-                const bool span_bar = spans[sp].barrier_before_span;
 
-                for (size_t idx = 0; idx < steps.size(); ++idx, ++emitted) {
+                for (size_t idx = spans[sp].first; idx < spans[sp].end(); ++idx, ++emitted) {
                     const RecordedStep& st = steps[idx];
                     bool is_uniform_fill = false;
                     uint8_t fill_byte = (uint8_t)(st.fill_val & 0xFFu);
@@ -1176,7 +1182,7 @@ static int execute_step_spans_locked(
                     }
                     bool is_blit = (st.kind == LMTL_OP_COPY) || (st.kind == LMTL_OP_FILL && is_uniform_fill);
                     MTLStages this_stage = is_blit ? MTLStageBlit : MTLStageDispatch;
-                    bool want_bar = st.barrier_before || (idx == 0 && span_bar);
+                    bool want_bar = spans[sp].barrier_at(idx);
 
                     if (emitted > 0 && (want_bar || is_blit || prev_stage == MTLStageBlit)) {
                         MTL4VisibilityOptions vis = (is_blit || prev_stage == MTLStageBlit)
@@ -1301,11 +1307,11 @@ static int execute_step_spans_locked(
         const auto& steps = *spans[sp].steps;
         const auto& refs  = *spans[sp].refs;
         const uint8_t* push_host = spans[sp].push_host;
-        const bool span_bar = spans[sp].barrier_before_span;
 
-        for (size_t idx = 0; idx < steps.size(); ++idx, ++emitted) {
+        for (size_t idx = spans[sp].first; idx < spans[sp].end(); ++idx, ++emitted) {
             const RecordedStep& st = steps[idx];
-            if (emitted > 0 && (st.barrier_before || (idx == 0 && span_bar))) {
+            const bool want_bar = spans[sp].barrier_at(idx);
+            if (emitted > 0 && want_bar) {
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             }
             if (st.kind == LMTL_OP_DISPATCH || st.kind == LMTL_OP_DISPATCH_INDIRECT) {
@@ -1339,7 +1345,7 @@ static int execute_step_spans_locked(
                 }
             } else if (st.kind == LMTL_OP_COPY) {
                 if (st.size > 0) {
-                    if (emitted > 0 && !(st.barrier_before || (idx == 0 && span_bar))) {
+                    if (emitted > 0 && !want_bar) {
                         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                     }
                     if (dev->copy_pso != cur_pso) {
@@ -1874,6 +1880,44 @@ extern "C" int lmtl_submit_recorded_pair_async(
         std::lock_guard<std::mutex> lk(dev->mu);
         return submit_recorded_pair_impl_locked(dev, rec_a, rec_b, nullptr, out_ticket, err_out, err_cap);
     }
+}
+
+extern "C" int lmtl_submit_runs(
+    LmtlDevice* dev,
+    const LmtlRun* runs,
+    size_t n_runs,
+    double* out_secs,
+    uint64_t* out_ticket,
+    char* err_out,
+    size_t err_cap
+) {
+    @autoreleasepool {
+        std::vector<StepSpan> spans;
+        spans.reserve(n_runs);
+        bool carry_barrier = false;
+        for (size_t i = 0; i < n_runs; ++i) {
+            const LmtlRun& r = runs[i];
+            if ((size_t)r.first + r.count > r.rec->steps.size()) {
+                set_err(err_out, err_cap, "a run reaches past its recording's last step");
+                return -1;
+            }
+            carry_barrier = carry_barrier || (r.barrier != 0);
+            if (r.count == 0) continue;
+            StepSpan sp{&r.rec->steps, &r.rec->buf_refs, r.rec->push_bytes.data(), r.rec->push_gpu_base, carry_barrier};
+            sp.first = r.first;
+            sp.count = r.count;
+            sp.run = true;
+            spans.push_back(sp);
+            carry_barrier = false;
+        }
+        std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
+        std::lock_guard<std::mutex> lk(dev->mu);
+        return execute_step_spans_locked(dev, spans.data(), spans.size(), out_secs, err_out, err_cap, nullptr, out_ticket);
+    }
+}
+
+extern "C" uint32_t lmtl_recorded_steps(LmtlRecorded* rec) {
+    return rec ? (uint32_t)rec->steps.size() : 0;
 }
 
 extern "C" int lmtl_wait_cmd(
