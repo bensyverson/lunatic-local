@@ -202,6 +202,16 @@ Measured directly on **10-core Apple M4 (16.0 GiB UMA, `11.84 GiB` Metal working
 | **`26.8G-DMix-IQ2_XXS.gguf`** (`KL 0.127`) | `24.92` + `2.78 GiB` | `2.78 GiB` + `6.78 GiB` (`4,444` slots = `31.0%`) | **`4.07 s`** | `46.6` / **`105.5 tok/s`** | **`13.5`** (`90.7%` hit) / **`11.4 tok/s`** (`84.4%` hit) | `8.0–9.8+ tok/s` | **`0`** |
 | **`30.7G-DMix-Q2_K.gguf`** *(48 GB Mac tier, `KL 0.0924`)* | `28.21` + `3.35 GiB` | `3.35 GiB` + `6.21 GiB` (`3,617` slots = `25.2%`) | **`3.67 s`** | `35.5` / **`88.0 tok/s`** | **`11.7`** / **`10.5 tok/s`** (`81.4%` hit) | `6.2–8.5 tok/s` | **`0`** |
 
+Community report (issue #239, `@gutelius`) on **Apple M2 Ultra (`Apple8`, 60-core GPU, 192 GiB UMA, macOS 26.7.4, `v0.7.1`)** running full-resident **`ggml-org` `MXFP4` GGUF + sibling `mtp-*-MXFP4.gguf`** (`51.02 GiB` / `161.28 GiB` working set, `kv=fp8_ds_mla`, `w=gguf-qsc`, greedy, `--reasoning-effort none`, `max_tokens=256`):
+
+| Config (`M2 Ultra`, `MXFP4` GGUF) | 623-tok decode | 17.7K-tok decode | 623-tok prefill | 17.7K-tok prefill |
+|---|---:|---:|---:|---:|
+| Defaults (`--chunk 512`, MTP d3) | `34.9 tok/s` | `27.3 tok/s` | `1,977 ms` | `62.5 s` |
+| **`--chunk 1024`** (MTP d3 / `--n-draft 2`) | `35.7` / **`37.2 tok/s`** | `26.6` / **`27.0 tok/s`** | **`1,639`** / `1,631 ms` | **`53.0 s`** |
+| `--chunk 1024`, `--no-draft` | `26.9 tok/s` | `17.3 tok/s` | `1,564 ms` | `50.1 s` |
+
+- **`--chunk 1024`** (Metal ceiling) cuts prefill time **~15–17%** (**~18–21% faster**) vs default `512`; MTP d2/d3 delivers **+33–58%** decode over `--no-draft`; `3/3` NIAH pass at `8,251` (`24.3 s`), `32,713` (`97.8 s`), and `65,361` (`198.1 s`) tokens (`~330 tok/s`); `12/12` greedy MTP d3 vs `--no-draft` parity. See the [Apple Silicon recipe](../recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-apple-silicon.md#6-full-resident-gguf-benchmarks-on-192-gib-apple-m2-ultra-community-report-issue-239) for the full ablation table.
+
 Measured directly on **Apple M4 Max (128 GiB UMA, macOS 27.2)** on native consolidated safetensors, `--chunk 512`, `recorded=true`, `kv=fp8_ds_mla`, `w=mxfp4+mxfp8`:
 
 | Benchmark | Result | Notes |
