@@ -45,6 +45,16 @@ runtime/metal/kernels:
   common/attention_qkv_prepare.h
   shared/hyper_connection.metal
 
+crates/vk/metal_shaders/qwen4_lm_head_nax.metal adapts Splash 1.9.2 (commit
+9b9c018, Apache-2.0) bit-plane split Q8_0 ranking, sortable logit_key, atomic
+top-K floor (`rank`), and Cauchy-Schwarz residual L2 norm bounds to Apple10
+INT8 NAX matmul2d and tile-major 5+3 split packing. Source files:
+  runtime/metal/kernels/decode/linear_gguf_matrix.metal
+  runtime/metal/kernels/shared/gguf_repack.metal
+  runtime/metal/kernels/common/quant_formats.h
+  runtime/metal/kernels/common/logit_key.h
+  runtime/ops/LinearGguf.cpp
+
 --------------------------------------------------------------------------------
 llama.cpp / ggml (https://github.com/ggml-org/llama.cpp)
 

@@ -303,6 +303,7 @@ fn main() {
     // Native Metal shaders built separately from OWNED, without a Vulkan counterpart in this list.
     for mshader in [
         "qwen4_verify_nax",
+        "qwen4_lm_head_nax",
         "qwen4_gdn_nax",
         "qwen4_qsa_nax",
         "qwen4_prefill_nax",

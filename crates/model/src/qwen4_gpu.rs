@@ -1462,6 +1462,30 @@ pub fn find_external_mtp_gguf(model_path: &Path, n_layer: usize) -> Option<std::
     None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VerifyLogits {
+    /// Greedy argmax only (no full `i_logits` readback).
+    Argmax,
+    /// Ranked exact top-`k` logits (`1..=64`, `-inf` elsewhere) + exact argmax for sampling.
+    Ranked(u32),
+    /// Full exact logits for all vocab tokens (used by `eval_logits`, `qwen4_divergence`, tests).
+    Full,
+}
+
+#[inline]
+fn ranked_verify_mode_for_sample(sc: &SampleCfg, m: usize) -> VerifyLogits {
+    // At wide batches (`M >= 8`), tile survival grows with `M * top_k`, so ranking is a clear win
+    // for `top_k in 1..=32` (including Qwen4's standard `top_k = 20`) and at narrow batches (`M <= 4`)
+    // up to `top_k = 40`; wider/unbounded `top_k` uses single-pass full exact logits (`VerifyLogits::Full`)
+    // so we never pay Pass 1 + Pass 2 on high-entropy rows.
+    let cap = if m <= 4 { 40 } else { 32 };
+    if sc.top_k > 0 && sc.top_k <= cap {
+        VerifyLogits::Ranked(sc.top_k)
+    } else {
+        VerifyLogits::Full
+    }
+}
+
 pub struct Qwen4Gpu {
     pub cfg: Qwen4Config,
     pub ctx: u32,
@@ -1544,6 +1568,8 @@ pub struct Qwen4Gpu {
     i_idx_raw: usize,
     i_logits: usize,
     i_argmax: usize,
+    /// Dynamic ranked-LM-head control buffer `[most, flags, survived, total]` when split `Q8_0` LM head is active.
+    i_lm_cfg: Option<usize>,
     // MTP buffers
     i_mtp_tok_emb: usize,
     i_mtp_tok_emb_a: usize,
@@ -2263,6 +2289,7 @@ impl Qwen4Gpu {
         let i_out_hc_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(g, "output_hc_norm.weight")?)?;
         let w_out_hc_down = DenseW::upload(gpu, sc, &mut keep, i_dummy, "output_hc_down.weight")?;
         let w_out_hc_up = DenseW::upload(gpu, sc, &mut keep, i_dummy, "output_hc_up.weight")?;
+        let mut split_lm_weights: Option<(usize, usize)> = None;
         let (w_output, q6kp_lo2_u32) = if sc.tensor("output.weight.q6kp").is_some()
             && vocab >= 16_384
             && e % 256 == 0
@@ -2290,6 +2317,49 @@ impl Qwen4Gpu {
                 && vocab >= 16_384
                 && e % 256 == 0
                 && std::env::var("LUNATIC_NO_Q6KP").ok().as_deref() != Some("1");
+            let split_lm_fits_ws = if slots <= 1 {
+                true
+            } else {
+                let heap = gpu.device_local_heap_bytes();
+                if heap == 0 {
+                    true
+                } else {
+                    let kv_q8_est = qwen4_kv_q8(ctx_aligned);
+                    let kv_head_u32_est = if kv_q8_est { 68u64 } else { (hd / 2) as u64 };
+                    let bank_est = (n_qsa_total as u64)
+                        * ((ctx_aligned as u64) * 2 * (nkv as u64) * kv_head_u32_est * 4
+                            + ((ctx_aligned / 4) as u64) * (idx_hd as u64) * 2);
+                    let anchor_est = 64u64 << 20;
+                    let post_scratch_est = 2150u64 << 20;
+                    let split_extra = kernels::qwen4_lm_head::w0_bytes(vocab as u32, e as u32)
+                        + kernels::qwen4_lm_head::norms_bytes(vocab as u32)
+                        + kernels::qwen4_lm_head::tile_am_bytes(32, vocab as u32);
+                    let used_now = gpu.allocated.load(std::sync::atomic::Ordering::Relaxed);
+                    let budget = heap - heap.div_ceil(20);
+                    let fits = used_now
+                        .saturating_add(bank_est)
+                        .saturating_add(post_scratch_est)
+                        .saturating_add((slots as u64) * (bank_est + anchor_est))
+                        .saturating_add(split_extra)
+                        <= budget;
+                    if !fits {
+                        eprintln!(
+                            "qwen4: deferring ranked LM head (+{:.0} MiB w0 exceeds remaining working-set headroom for --slots {slots} --ctx {ctx})",
+                            split_extra as f64 / (1u64 << 20) as f64
+                        );
+                    }
+                    fits
+                }
+            };
+            let use_split_q8_lm = cfg!(target_os = "macos")
+                && !use_q6kp
+                && !qctx.exact
+                && split_lm_fits_ws
+                && ent.canonical == Canonical::Q8
+                && vocab >= 4096
+                && e % 32 == 0
+                && kernels::qwen4_lm_head::split_lm_head_supported(gpu)
+                && std::env::var("LUNATIC_NO_RANKED_LM").ok().as_deref() != Some("1");
             if use_q6kp {
                 let (planar, lo2_off_u32) = repack_q6k_to_q6kp_cpu(sc.codes(ent), vocab, e);
                 let cb = gpu.alloc(planar.len() as u64)?;
@@ -2302,7 +2372,25 @@ impl Qwen4Gpu {
                 sc.advise_dontneed(ent);
                 (DenseW { ci, pi, canon: Canonical::Q6K, k: e as u32, rows: vocab as u32 }, Some(lo2_off_u32))
             } else {
-                (DenseW::upload(gpu, sc, &mut keep, i_dummy, "output.weight")?, None)
+                let w = DenseW::upload(gpu, sc, &mut keep, i_dummy, "output.weight")?;
+                if use_split_q8_lm {
+                    // Build only the 5-bit leading plane `w0` (303 MiB for 248K x 2048) + `norms` (1 MiB) and
+                    // reuse the already zero-copy mmap'd `w.ci`/`w.pi` directly for Pass-2 surviving tiles and
+                    // full-vocab calls (~212 MiB less Metal working set than storing w0 + w1 + scales).
+                    let (w0, norms) = kernels::qwen4_lm_head::repack_split_q8_gpu(
+                        gpu,
+                        &keep[w.ci],
+                        &keep[w.pi],
+                        vocab as u32,
+                        e as u32,
+                    )?;
+                    let i_w0 = keep.len();
+                    keep.push(w0);
+                    let i_norms = keep.len();
+                    keep.push(norms);
+                    split_lm_weights = Some((i_w0, i_norms));
+                }
+                (w, None)
             }
         };
         let moe_streamer = if is_moe_streaming {
@@ -2610,6 +2698,18 @@ impl Qwen4Gpu {
         let i_am_vals = alloc_f32(&mut keep, gpu, row_cap * 64)?;
         let i_am_idxs = alloc_f32(&mut keep, gpu, row_cap * 64)?;
         let i_argmax = alloc_f32(&mut keep, gpu, row_cap)?;
+        // Bit-plane split ranked Q8_0 LM head scratch (Apple10 M5+ only; ~2 MB total for 32 rows).
+        let split_lm = if let Some((i_w0, i_norms)) = split_lm_weights {
+            let i_ranked = alloc_bytes(&mut keep, gpu, kernels::qwen4_lm_head::ranked_rows_bytes(row_cap as u32))?;
+            let i_sum_a = alloc_bytes(&mut keep, gpu, kernels::qwen4_lm_head::sum_a_bytes(row_cap as u32, e as u32))?;
+            let i_tile_am = alloc_bytes(&mut keep, gpu, kernels::qwen4_lm_head::tile_am_bytes(row_cap as u32, vocab as u32))?;
+            let i_cfg = alloc_bytes(&mut keep, gpu, kernels::qwen4_lm_head::LM_HEAD_CFG_STATS_BYTES)?;
+            gpu.write_buf(&keep[i_cfg], bytemuck::cast_slice(&[1u32, 0, 0, 0]))?;
+            Some((i_w0, i_norms, i_ranked, i_sum_a, i_tile_am, i_cfg))
+        } else {
+            None
+        };
+        let i_lm_cfg = split_lm.map(|s| s.5);
         // Tiny Q6KP scratch buffers: give `i_q6kp_up` its own `DEVICE_LOCAL` buffer instead of aliasing
         // `i_logits` (`HOST_CACHED` GTT on AMD RADV), so screened greedy `Q6KP_OP_SCREEN`/`RESCORE` never
         // write/read intermediate u8 bounds across non-`DEVICE_LOCAL` host-cached memory!
@@ -3352,8 +3452,90 @@ impl Qwen4Gpu {
             Ok(Some(Q4MoeSplit { split_at, routed_start, down_start, combine_start }))
         };
 
+        // Helper to emit bit-plane split Q8_0 LM head dispatches (`most_override`: `None` => dynamic `i_lm_cfg`,
+        // `Some(0)` => full exact `w0 + w1`, `Some(k)` => static ranked top-`k`).
+        let append_split_lm = |steps: &mut Vec<Q4Step>,
+                               pipes: &mut Vec<Pipe>,
+                               m: u32,
+                               dst_argmax: Option<usize>,
+                               write_logits: bool,
+                               most_override: Option<u32>,
+                               first_bar: bool|
+         -> Result<()> {
+            let (i_w0, i_norms, i_ranked, i_sum_a, i_tile_am, i_cfg) =
+                split_lm.expect("append_split_lm requires split_lm");
+            let nb = (e / 32) as u32;
+            let nt = kernels::qwen4_lm_head::n_tiles(vocab as u32);
+            let splits = 4u32;
+            let dynamic_cfg = most_override.is_none();
+            let static_most = most_override.unwrap_or(0);
+            let need_prep = dynamic_cfg || static_most > 0;
+            if need_prep {
+                let p_prep = push_pipe(
+                    pipes,
+                    kernels::qwen4_lm_head::pipe_rank_rows(
+                        gpu,
+                        &keep[i_cur_q8],
+                        &keep[i_cur_sa],
+                        &keep[i_ranked],
+                        &keep[i_sum_a],
+                        &keep[i_cfg],
+                    )?,
+                );
+                let pc_prep = kernels::qwen4_lm_head::PcLmPrep { m, n_blocks: nb, pad0: 0, pad1: 0 };
+                steps.push(q4_step(p_prep, bytemuck::bytes_of(&pc_prep).to_vec(), m, 1, first_bar));
+            }
+            let p_lm = push_pipe(
+                pipes,
+                kernels::qwen4_lm_head::pipe_lm_head_split_nax(
+                    gpu,
+                    m,
+                    splits,
+                    write_logits,
+                    dynamic_cfg,
+                    &keep[i_w0],
+                    &keep[w_output.ci],
+                    &keep[w_output.pi],
+                    &keep[i_norms],
+                    &keep[i_cur_q8],
+                    &keep[i_cur_sa],
+                    &keep[i_sum_a],
+                    &keep[i_ranked],
+                    &keep[i_logits],
+                    &keep[i_tile_am],
+                    &keep[i_cfg],
+                )?,
+            );
+            let pc_lm = kernels::qwen4_lm_head::PcLmSplit {
+                n_rows: vocab as u32,
+                n_blocks: nb,
+                most: static_most,
+                flags: 0,
+            };
+            steps.push(q4_step(p_lm, bytemuck::bytes_of(&pc_lm).to_vec(), nt, 1, need_prep || first_bar));
+            if let Some(am_idx) = dst_argmax {
+                let d = &keep[i_dummy];
+                let p_am2 = push_pipe(
+                    pipes,
+                    pipe_ink_op_spec(gpu, OP_ARGMAX_REDUCE, &keep[i_tile_am], d, d, &keep[i_tile_am], &keep[am_idx], d)?,
+                );
+                steps.push(q4_step(p_am2, ink_op_push(OP_ARGMAX_REDUCE, nt, m * nt, 0, 0, 0, 0.0, 0.0), 1, m, true));
+            }
+            Ok(())
+        };
+
         // Screen small greedy batches; sampled verification needs every score anyway (`full_logits`).
         let append_lm_argmax = |steps: &mut Vec<Q4Step>, pipes: &mut Vec<Pipe>, m: u32, dst_argmax: usize, full_logits: bool| -> Result<()> {
+            if split_lm.is_some() {
+                // `m == 1` always uses dynamic `i_lm_cfg` + `write_logits = true` (0.99 MB writes = ~4 us)
+                // so greedy (`most=1`), sampled (`most=top_k`), and `step_logits` (`most=0`) all run in ONE pass!
+                // For `m >= 2`: `!full_logits` uses static greedy (`most=1`, zero logit writes);
+                // `full_logits` uses dynamic `i_lm_cfg` (`0` => full exact, `1..=64` => top-K ranked).
+                let use_dyn = full_logits || m == 1;
+                let most_override = if use_dyn { None } else { Some(1u32) };
+                append_split_lm(steps, pipes, m, Some(dst_argmax), use_dyn, most_override, true)?;
+                return Ok(());
+            }
             if let Some(lo2_u32) = q6kp_lo2_u32 {
                 let pc = PcQ6kp { n_rows: vocab as u32, k: e as u32, lo2_off_u32: lo2_u32, pad: 0 };
                 let pcb = bytemuck::bytes_of(&pc).to_vec();
@@ -3701,7 +3883,9 @@ impl Qwen4Gpu {
         let cmd_out_logits_m1 = {
             let mut oh_steps = Vec::new();
             append_hc_mix(&mut oh_steps, &mut pipes, 1, i_res_hc, i_out_hc_norm, &w_out_hc_down, &w_out_hc_up, false, false, false)?;
-            if let Some(lo2_u32) = q6kp_lo2_u32 {
+            if split_lm.is_some() {
+                append_split_lm(&mut oh_steps, &mut pipes, 1, None, true, Some(0), true)?;
+            } else if let Some(lo2_u32) = q6kp_lo2_u32 {
                 let pc = PcQ6kp { n_rows: vocab as u32, k: e as u32, lo2_off_u32: lo2_u32, pad: 0 };
                 let pcb = bytemuck::bytes_of(&pc).to_vec();
                 let (c, p, q8, sa, xm, up, met, lg) = (
@@ -3718,9 +3902,20 @@ impl Qwen4Gpu {
             }
             record_steps(&oh_steps, &pipes)?
         };
-        // Q6KP scalar steps, M=2 dumps and Metal Q8 argmax-only batches need a separate full projection.
+        // Q6KP scalar steps, split ranked Q8_0 LM head, M=2 dumps and Metal Q8 argmax-only batches need a separate full projection.
         let mut cmd_lm_full_batch: Vec<Option<RecordedCmd>> = (0..=m_cap.max(8)).map(|_| None).collect();
-        let cmd_lm_full_m1 = if let Some(lo2_u32) = q6kp_lo2_u32 {
+        let cmd_lm_full_m1 = if split_lm.is_some() {
+            let mut full_m1 = Vec::new();
+            append_split_lm(&mut full_m1, &mut pipes, 1, None, true, Some(0), false)?;
+            for &fm in &[2usize, 4, 8, 16] {
+                if fm <= m_cap && (fm == m_cap || fm == 2 || fm == 4 || fm == 8) {
+                    let mut fl_steps = Vec::new();
+                    append_split_lm(&mut fl_steps, &mut pipes, fm as u32, None, true, Some(0), false)?;
+                    cmd_lm_full_batch[fm] = Some(record_steps(&fl_steps, &pipes)?);
+                }
+            }
+            Some(record_steps(&full_m1, &pipes)?)
+        } else if let Some(lo2_u32) = q6kp_lo2_u32 {
             let pc = PcQ6kp { n_rows: vocab as u32, k: e as u32, lo2_off_u32: lo2_u32, pad: 0 };
             let pcb = bytemuck::bytes_of(&pc).to_vec();
             let (c, p, q8, sa, xm, up, met, lg) = (
@@ -3780,7 +3975,20 @@ impl Qwen4Gpu {
                     norm_done = next_norm.is_some();
                 }
                 append_hc_mix(&mut steps, &mut pipes, m, i_res_hc, i_out_hc_norm, &w_out_hc_down, &w_out_hc_up, false, norm_done, true)?;
-                append_lm_argmax(&mut steps, &mut pipes, m, i_argmax, true)?;
+                if split_lm.is_some() {
+                    // Use unsplit `w_output` (`pipe_dense_verify_nax`) for multi-lane passes until `qwen4_lanes.rs`
+                    // passes per-round `max_top_k` into a dedicated `i_lanes_lm_cfg` (static `most = 64` across
+                    // 12..16 multi-lane rows causes too many tiles to run Pass 1 + Pass 2).
+                    let (plm, pushlm, glm, glmy) = w_output.pipe_m(gpu, &keep, &mut pipes, m, i_cur, i_cur_q8, i_cur_sa, i_logits, qctx)?;
+                    steps.push(q4_step(plm, pushlm, glm, glmy, true));
+                    let d = &keep[i_dummy];
+                    let p_am1 = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_SOFTCAP_ARGMAX, &keep[i_logits], &keep[i_am_vals], d, &keep[i_am_idxs], d, d)?);
+                    let p_am2 = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_ARGMAX_REDUCE, &keep[i_am_vals], d, d, &keep[i_am_idxs], &keep[i_argmax], d)?);
+                    steps.push(q4_step(p_am1, ink_op_push(OP_SOFTCAP_ARGMAX, vocab as u32, 0, vocab as u32, 0, 0, 0.0, 0.0), 64, m, true));
+                    steps.push(q4_step(p_am2, ink_op_push(OP_ARGMAX_REDUCE, 64, 0, 0, 0, 0, 0.0, 0.0), 1, m, true));
+                } else {
+                    append_lm_argmax(&mut steps, &mut pipes, m, i_argmax, true)?;
+                }
                 passes.push(lanes::Pass { cmd: record_steps(&steps, &pipes)?, cuts });
             }
             let rows = lanes::RowBufs {
@@ -4327,6 +4535,7 @@ impl Qwen4Gpu {
             i_idx_raw,
             i_logits,
             i_argmax,
+            i_lm_cfg,
             i_mtp_tok_emb,
             i_mtp_tok_emb_a,
             i_mtp_h_in,
@@ -4481,9 +4690,17 @@ impl Qwen4Gpu {
                 let t0 = std::time::Instant::now();
                 match kind {
                     0 => {
-                        self.step(gpu, toks[0], POS)?;
                         if sampled {
-                            sample_logits(self.step_logits_row(gpu, &mut logits)?, &sampler, &mut rng);
+                            let mode = ranked_verify_mode_for_sample(&sampler, 1);
+                            self.step_after_taps_mode(gpu, toks[0], POS, None, mode)?;
+                            let lo = if self.i_lm_cfg.is_some() {
+                                self.logits_row(gpu, 0, &mut logits)?
+                            } else {
+                                self.step_logits_row(gpu, &mut logits)?
+                            };
+                            sample_logits(lo, &sampler, &mut rng);
+                        } else {
+                            self.step(gpu, toks[0], POS)?;
                         }
                     }
                     1 | 4 => {
@@ -4505,7 +4722,12 @@ impl Qwen4Gpu {
                     }
                     _ => {
                         let m = [2, 4, 0, 8, 16][kind - 2];
-                        self.step_verify_impl(gpu, &toks[..m], POS, None, sampled)?;
+                        let mode = if sampled {
+                            ranked_verify_mode_for_sample(&sampler, m)
+                        } else {
+                            VerifyLogits::Argmax
+                        };
+                        self.step_verify_impl(gpu, &toks[..m], POS, None, mode)?;
                         // Sampling stops at the first rejected draft; take ~4 rows as typical for M=8/16, m/2 for M=2/4.
                         let n_samp = if sampled { (m / 2).min(4) } else { 0 };
                         for row in 0..n_samp {
@@ -6940,13 +7162,28 @@ impl Qwen4Gpu {
 
     /// Single-token trunk forward pass at `pos`. Updates `tok_hist` and `pending_h`.
     pub fn step(&mut self, gpu: &Gpu, tok: u32, pos: u32) -> Result<(u32, f64)> {
-        self.step_after_taps(gpu, tok, pos, None)
+        self.step_after_taps_mode(gpu, tok, pos, None, VerifyLogits::Argmax)
     }
 
     /// `step`, first committing the previous step's `(rows, start)` DFlash-2 taps, on Metal in the same submission.
-    fn step_after_taps(&mut self, gpu: &Gpu, tok: u32, pos: u32, taps: Option<(usize, u32)>) -> Result<(u32, f64)> {
+    fn step_after_taps_mode(
+        &mut self,
+        gpu: &Gpu,
+        tok: u32,
+        pos: u32,
+        taps: Option<(usize, u32)>,
+        logits_mode: VerifyLogits,
+    ) -> Result<(u32, f64)> {
         if pos >= self.ctx {
             bail!("pos {pos} exceeds ctx {}", self.ctx);
+        }
+        if let Some(i_cfg) = self.i_lm_cfg {
+            let most = match logits_mode {
+                VerifyLogits::Full => 0u32,
+                VerifyLogits::Ranked(k) => k,
+                VerifyLogits::Argmax => 1u32,
+            };
+            gpu.write_buf(&self.keep[i_cfg], bytemuck::cast_slice(&[most, 0u32, 0u32, 0u32]))?;
         }
         self.write_inputs_m(gpu, &[tok], pos)?;
         let short_limit = (self.cfg.idx_top_k / self.cfg.idx_kpool.max(1)) * 4;
@@ -7026,8 +7263,13 @@ impl Qwen4Gpu {
 
     /// Single-token forward pass returning `(argmax, full_logits[vocab])` for PPL / sampling.
     pub fn step_logits(&mut self, gpu: &Gpu, tok: u32, pos: u32) -> Result<(u32, Vec<f32>, f64)> {
-        let (arg, secs) = self.step(gpu, tok, pos)?;
         let mut logits = vec![0.0f32; self.cfg.vocab_size as usize];
+        if self.i_lm_cfg.is_some() {
+            let (arg, secs) = self.step_after_taps_mode(gpu, tok, pos, None, VerifyLogits::Full)?;
+            gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut logits))?;
+            return Ok((arg, logits, secs));
+        }
+        let (arg, secs) = self.step(gpu, tok, pos)?;
         self.read_full_logits(gpu, &mut logits)?;
         Ok((arg, logits, secs))
     }
@@ -7137,7 +7379,8 @@ impl Qwen4Gpu {
         tree: Option<&Df2DraftTree>,
         logits_out: Option<&mut Vec<f32>>,
     ) -> Result<(Vec<u32>, f64)> {
-        let (preds, secs) = self.step_verify_impl(gpu, tokens, pos0, tree, logits_out.is_some())?;
+        let mode = if logits_out.is_some() { VerifyLogits::Full } else { VerifyLogits::Argmax };
+        let (preds, secs) = self.step_verify_impl(gpu, tokens, pos0, tree, mode)?;
         if let Some(lo) = logits_out {
             lo.resize(tokens.len() * self.cfg.vocab_size as usize, 0.0);
             gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(lo))?;
@@ -7154,23 +7397,31 @@ impl Qwen4Gpu {
         short.or_else(|| self.cmd_verify_l0_split.get(m)?.as_ref())
     }
 
-    /// With `full_logits`, `i_logits` holds the full logits of every row afterwards (see `logits_row`).
+    /// With `VerifyLogits::Full` or `VerifyLogits::Ranked(k)`, `i_logits` holds the full or top-`k` exact logits of
+    /// every row afterwards (see `logits_row`).
     fn step_verify_impl(
         &mut self,
         gpu: &Gpu,
         tokens: &[u32],
         pos0: u32,
         tree_opt: Option<&Df2DraftTree>,
-        full_logits: bool,
+        logits_mode: VerifyLogits,
     ) -> Result<(Vec<u32>, f64)> {
+        let full_logits = !matches!(logits_mode, VerifyLogits::Argmax);
         let n = tokens.len();
         if n == 0 || n > self.batch_m {
             bail!("step_verify_slice invalid len={n} (batch_m={})", self.batch_m);
         }
         if n == 1 {
+            if self.i_lm_cfg.is_some() {
+                let (arg, secs) = self.step_after_taps_mode(gpu, tokens[0], pos0, None, logits_mode)?;
+                return Ok((vec![arg], secs));
+            }
             let (arg, mut secs) = self.step(gpu, tokens[0], pos0)?;
-            if let Some(cmd) = self.cmd_lm_full_m1.as_ref().filter(|_| full_logits) {
-                secs += gpu.submit_recorded(cmd)?;
+            if full_logits {
+                if let Some(cmd) = self.cmd_lm_full_m1.as_ref() {
+                    secs += gpu.submit_recorded(cmd)?;
+                }
             }
             return Ok((vec![arg], secs));
         }
@@ -7209,6 +7460,15 @@ impl Qwen4Gpu {
         let logits_key = [(b_m, is_short), (b_m, false)]
             .into_iter()
             .find(|k| full_logits && self.cmd_verify_logits.contains_key(k));
+
+        if let Some(i_cfg) = self.i_lm_cfg.filter(|_| logits_key.is_some()) {
+            let most = match logits_mode {
+                VerifyLogits::Full => 0u32,
+                VerifyLogits::Ranked(k) => k,
+                VerifyLogits::Argmax => 1u32,
+            };
+            gpu.write_buf(&self.keep[i_cfg], bytemuck::cast_slice(&[most, 0u32, 0u32, 0u32]))?;
+        }
 
         self.stage_res_and_frame(gpu, &padded, pos0, rmode, is_tree.then(|| tree_opt.unwrap()))?;
 
@@ -9345,6 +9605,8 @@ impl Qwen4Gpu {
                 }
             } else if push.len() == 16 && self.pipes[*pi].n_bufs == 8 {
                 "q6kp_lm_head"
+            } else if push.len() == 16 && self.pipes[*pi].n_bufs == 11 {
+                "ranked_lm_head"
             } else if push.len() == 12 {
                 if self.pipes[*pi].n_bufs >= 8 { "mm_moe" } else { "gemv_q8" }
             } else if push.len() == 8 {
@@ -9459,7 +9721,12 @@ impl Qwen4Gpu {
                 if self.is_cancelled() {
                     bail!("generation cancelled by client");
                 }
-                let (preds, _) = self.step_verify_impl(gpu, prompt, pos0, None, !greedy)?;
+                let v_mode = if greedy {
+                    VerifyLogits::Argmax
+                } else {
+                    ranked_verify_mode_for_sample(sample.unwrap(), verify_bucket)
+                };
+                let (preds, _) = self.step_verify_impl(gpu, prompt, pos0, None, v_mode)?;
                 if let Some(next_toks) = next_ple_tokens {
                     if self.ple_table.is_some() {
                         let next_rows = self.ple_rows_after(&[], next_toks, next_toks.len().min(512), 0, None);
@@ -9483,8 +9750,8 @@ impl Qwen4Gpu {
                     let skipped = df2_win_start.saturating_sub(pos0 as usize).min(prompt.len());
                     deferred_df2 = Some((pos0 as usize, skipped, prompt.len()));
                 }
-                // Greedy M=8/16 verify paths on macOS use `i_logits` for block-argmax scratch rather than full logits.
-                have_full_logits = !greedy;
+                // Greedy M=8/16 verify paths and ranked split LM head do not populate all V finite logits in `i_logits`.
+                have_full_logits = !greedy && self.i_lm_cfg.is_none();
                 out_tok
             } else if self.prefill.is_some() && prompt.len() >= 16 {
                 let single_pass_full_logits = !greedy && self.cmd_lm_full_m1.is_some();
@@ -9527,12 +9794,18 @@ impl Qwen4Gpu {
                     gpu.write_buf(&self.keep[self.i_mtp_h_in], &vec![0u8; self.cfg.hc_dim() as usize * 4])?;
                 }
                 let mut last_pred = 0u32;
+                let last_idx = prompt.len().saturating_sub(1);
                 for (i, &tok) in prompt.iter().enumerate() {
                     if self.is_cancelled() {
                         bail!("generation cancelled by client");
                     }
                     let p = pos0 + i as u32;
-                    let (pred, _) = self.step(gpu, tok, p)?;
+                    let step_mode = if !greedy && i == last_idx {
+                        ranked_verify_mode_for_sample(sample.unwrap(), 1)
+                    } else {
+                        VerifyLogits::Argmax
+                    };
+                    let (pred, _) = self.step_after_taps_mode(gpu, tok, p, None, step_mode)?;
                     if let Some(ref df2) = self.dflash2 {
                         if defer_post_token && i + 1 == prompt.len() {
                             deferred_df2 = Some((p as usize, 0, 1));
@@ -9554,9 +9827,14 @@ impl Qwen4Gpu {
                 raw_pred = last_pred;
                 if !greedy {
                     let sc = sample.unwrap();
-                    let lo = self.step_logits_row(gpu, &mut logits_buf)?;
+                    let lo = if self.i_lm_cfg.is_some() {
+                        self.logits_row(gpu, 0, &mut logits_buf)?
+                    } else {
+                        self.step_logits_row(gpu, &mut logits_buf)?
+                    };
                     last_pred = sample_logits(lo, sc, rng.as_mut().unwrap());
                 }
+                have_full_logits = !greedy && self.i_lm_cfg.is_none();
                 last_pred
             };
             if defer_post_token {
@@ -10156,7 +10434,12 @@ impl Qwen4Gpu {
                 // Plain M=1 decode step (tracks EWMA in `SpecGovernor` when running BurstEdit without DFlash2/MTP!)
                 let t_step = std::time::Instant::now();
                 stats.log.lap(Phase::Commit);
-                let (pred, v_s) = self.step_after_taps(gpu, cur_tok, cur_pos, taps)?;
+                let step_mode = if greedy {
+                    VerifyLogits::Argmax
+                } else {
+                    ranked_verify_mode_for_sample(sample.unwrap().0, 1)
+                };
+                let (pred, v_s) = self.step_after_taps_mode(gpu, cur_tok, cur_pos, taps, step_mode)?;
                 stats.log.lap(Phase::Verify(1));
                 stats.log.step(1, 1);
                 policy.stepped(ran_df2_draft, 0, 1, None);
@@ -10183,7 +10466,11 @@ impl Qwen4Gpu {
                     pred
                 } else {
                     let (sc, _) = sample.unwrap();
-                    let logits = self.step_logits_row(gpu, &mut logits_buf)?;
+                    let logits = if self.i_lm_cfg.is_some() {
+                        self.logits_row(gpu, 0, &mut logits_buf)?
+                    } else {
+                        self.step_logits_row(gpu, &mut logits_buf)?
+                    };
                     stats.log.lap(Phase::Verify(1));
                     sample_logits(logits, sc, rng.as_mut().unwrap())
                 };
@@ -10216,7 +10503,12 @@ impl Qwen4Gpu {
             let (preds, v_s) = if used_wide_burst {
                 self.step_verify_wide_burst(gpu, &verify_in, cur_pos, None)?
             } else {
-                self.step_verify_impl(gpu, &verify_in, cur_pos, used_df2_tree.then_some(&df_tree), !greedy)?
+                let v_mode = if greedy {
+                    VerifyLogits::Argmax
+                } else {
+                    ranked_verify_mode_for_sample(sample.unwrap().0, verify_in.len())
+                };
+                self.step_verify_impl(gpu, &verify_in, cur_pos, used_df2_tree.then_some(&df_tree), v_mode)?
             };
             stats.verify_secs += v_s;
             stats.log.lap(Phase::Verify(1 + k));
