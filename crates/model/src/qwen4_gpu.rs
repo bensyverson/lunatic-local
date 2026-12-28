@@ -4127,7 +4127,8 @@ impl Qwen4Gpu {
                 append_hc_mix(&mut steps, &mut pipes, m, i_res_hc, i_out_hc_norm, &w_out_hc_down, &w_out_hc_up, false, norm_done, true)?;
                 if split_lm.is_some() {
                     // Dynamic `i_lm_cfg` lets `pass_for_lanes` choose exact `most` per round (`1` greedy,
-                    // `max(top_k)` for `<=32`, `0` full exact for wider/unbounded `top_k` or `lanes_verify`).
+                    // `max(top_k)` up to `LM_HEAD_RANKED_MAX_K` (64) for `total <= 16` or `4` for `total > 16`,
+                    // `0` full exact for wider/unbounded `top_k` or `lanes_verify`).
                     append_split_lm(&mut steps, &mut pipes, m, Some(i_argmax), true, None, true)?;
                 } else {
                     append_lm_argmax(&mut steps, &mut pipes, m, i_argmax, true)?;

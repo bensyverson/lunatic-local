@@ -453,13 +453,19 @@ kernel void main0(
         }
 
         // Publish this TG's `exp_q8` / `exp_sa` writes to device scope before signaling arrival.
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Fence BEFORE the device-scope threadgroup barrier so SG 1's stores are visible to
+        // SG 0 (`tid == 0`) before `tid == 0` publishes arrival to peer TGs.
         atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         device atomic_uint* tile = counters + exp_idx * stride_w;
         if (tid == 0u) {
+            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
             arrival[0] = (atomic_fetch_add_explicit(tile, 1u, memory_order_relaxed) + 1u == G) ? 1u : 0u;
+            if (arrival[0]) {
+                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+            }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         if (!arrival[0]) { return; }
 
         // Last gate+up TG for `exp_idx`: observe all peer writes, mark D down slots ready,
@@ -489,8 +495,11 @@ kernel void main0(
             ready = (atomic_load_explicit(mark, memory_order_relaxed) == kChainedReady);
         }
         arrival[0] = (ready || atomic_exchange_explicit(mark, kChainedGivenUp, memory_order_relaxed) == kChainedReady) ? 1u : 0u;
+        if (arrival[0]) {
+            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     if (!arrival[0]) { return; }
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     run_down_tile(dx, exp_idx);

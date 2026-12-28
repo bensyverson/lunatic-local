@@ -1195,7 +1195,8 @@ fn moe_chained_blob() -> &'static [u8] {
 }
 
 /// Chained `gate + up + SwiGLU -> Q8_0 -> down` in a single indirect dispatch on Apple10+ (M5+, Metal 4).
-/// `dn_splits = 1` runs 4 SGs x 32 = 128 rows/TG (`D = e / 128`); `dn_splits = 2` runs 64 rows/TG (`D = e / 64`).
+/// `dn_splits = 1` runs 4 SGs x 32 = 128 rows/TG (`D = e / 128`, requires `D <= 64`, i.e. `e <= 8192`);
+/// `dn_splits = 2` runs 64 rows/TG (`D = e / 64`, requires `D <= 64`, i.e. `e <= 4096`).
 /// `grids` must hold `16 + max_tiles * (1 + D)` u32 words (`grids[8..11]` = indirect 1D grid, `grids[16..]` = counters).
 #[allow(clippy::too_many_arguments)]
 pub fn pipe_q4_moe_chained_verify_nax(
@@ -1220,9 +1221,10 @@ pub fn pipe_q4_moe_chained_verify_nax(
     exp_down: &Buf,
     grids: &Buf,
 ) -> Result<Pipe> {
+    let valid_fmt = |f: u32| matches!(f, Q4_MOE_IQ4XS | Q4_MOE_Q4K | Q4_MOE_Q5K | Q4_MOE_Q6K | Q4_MOE_Q8);
     anyhow::ensure!(
-        (1..=VERIFY_NAX_TOKENS).contains(&m) && matches!(dn_splits, 1 | 2) && verify_nax_ok(gpu),
-        "pipe_q4_moe_chained_verify_nax: m={m} dn_splits={dn_splits}"
+        valid_fmt(fmt_gu) && valid_fmt(fmt_dn) && (1..=VERIFY_NAX_TOKENS).contains(&m) && matches!(dn_splits, 1 | 2) && verify_nax_ok(gpu),
+        "pipe_q4_moe_chained_verify_nax: fmt_gu={fmt_gu} fmt_dn={fmt_dn} m={m} dn_splits={dn_splits}"
     );
     #[cfg(target_os = "macos")]
     {

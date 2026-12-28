@@ -349,6 +349,8 @@ fn moe_chained_verify_nax_matches_unfused() {
         (Canonical::Iq4Xs, Canonical::Q5K),
         (Canonical::Q4K, Canonical::Q5K),
         (Canonical::Q5K, Canonical::Q6K),
+        (Canonical::Q6K, Canonical::Iq4Xs),
+        (Canonical::Q8, Canonical::Q4K),
         (Canonical::Q8, Canonical::Q8),
     ] {
         let fmt_gu = canonical_moe_fmt(c_gu);
@@ -356,7 +358,7 @@ fn moe_chained_verify_nax_matches_unfused() {
         let (gc, gp) = make_exp(c_gu, n_ff, e_dim, 11 ^ (fmt_gu as u64));
         let (uc, up) = make_exp(c_gu, n_ff, e_dim, 23 ^ (fmt_gu as u64));
         let (dc, dp) = make_exp(c_dn, e_dim, n_ff, 37 ^ (fmt_dn as u64));
-        for &m in &[1usize, 4, 8, 16, 24] {
+        for &m in &[1usize, 4, 8, 16, 24, 32] {
             let mut slots: Vec<usize> = (0..m * K_EXP).collect();
             slots.sort_by_key(|&s| (route(s / K_EXP)[s % K_EXP], s));
             let mut ttab = vec![0u32];
@@ -432,6 +434,136 @@ fn moe_chained_verify_nax_matches_unfused() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn moe_chained_rejects_unsupported_formats() {
+    let Some(gpu) = try_gpu().filter(|g| g.has_nax()) else { return };
+    let d = gpu.alloc(256).unwrap();
+    for bad in [Q4_MOE_NVFP4, Q4_MOE_Q3K, Q4_MOE_Q2K, Q4_MOE_Q4_0, Q4_MOE_IQ4NL] {
+        assert!(
+            pipe_q4_moe_chained_verify_nax(
+                &gpu, bad, Q4_MOE_Q5K, 8, 1,
+                &d, &d, &d, &d, &d, &d, &d, &d, &d, &d, &d, &d, &d, &d, &d,
+            ).is_err(),
+            "fmt_gu={bad} should be rejected"
+        );
+        assert!(
+            pipe_q4_moe_chained_verify_nax(
+                &gpu, Q4_MOE_Q4K, bad, 8, 1,
+                &d, &d, &d, &d, &d, &d, &d, &d, &d, &d, &d, &d, &d, &d, &d,
+            ).is_err(),
+            "fmt_dn={bad} should be rejected"
+        );
+    }
+}
+
+#[test]
+fn moe_chained_route_verify_multipass_and_zero_experts() {
+    let Some(gpu) = try_gpu().filter(|g| g.has_nax()) else { return };
+    // Real Q4_OP_ROUTE_VERIFY (n_exp=256, k_exp=8) -> pipe_q4_moe_chained_verify_nax across
+    // 3 consecutive passes reusing poisoned grids/exp_q8/exp_sa/exp_down buffers (G=16 tiles).
+    const N_EXPS: usize = 256;
+    const K8: usize = 8;
+    let (n_ff, e_dim) = (512usize, 512usize);
+    let c_gu = Canonical::Q4K;
+    let c_dn = Canonical::Q5K;
+    let fmt_gu = canonical_moe_fmt(c_gu);
+    let fmt_dn = canonical_moe_fmt(c_dn);
+    let make_exp_256 = |c: Canonical, rows: usize, k: usize, mut seed: u64| -> (Buf, Buf) {
+        let (be, bb) = (c.block_elems() as usize, c.block_bytes() as usize);
+        let half = |v: f32| half::f16::from_f32(v).to_le_bytes();
+        let (mut codes, mut params) = (Vec::new(), Vec::new());
+        for _ in 0..N_EXPS * rows * k / be {
+            let mut raw: Vec<u8> = (0..bb).map(|_| rnd(&mut seed) as u8).collect();
+            raw[..2].copy_from_slice(&half(0.0008));
+            raw[2..4].copy_from_slice(&half(0.0004));
+            for &(stream, off, len) in quant::segments(c) {
+                let dst = if stream == quant::STREAM_CODES { &mut codes } else { &mut params };
+                dst.extend_from_slice(&raw[off as usize..(off + len) as usize]);
+            }
+        }
+        (upload(&gpu, &codes), upload(&gpu, &params))
+    };
+    let (gc, gp) = make_exp_256(c_gu, n_ff, e_dim, 101);
+    let (uc, up) = make_exp_256(c_gu, n_ff, e_dim, 202);
+    let (dc, dp) = make_exp_256(c_dn, e_dim, n_ff, 303);
+
+    for &m in &[16usize, 32usize] {
+        let slots_n = m * K8;
+        let g_tiles = (n_ff / 32) as u32;
+        let d_tiles = (e_dim / 128) as u32;
+        let max_tiles = slots_n.min(N_EXPS);
+        let b_router = gpu.alloc((m * N_EXPS * 4) as u64).unwrap();
+        let b_rw = gpu.alloc((slots_n * 4) as u64).unwrap();
+        let b_slots = gpu.alloc((slots_n * 4) as u64).unwrap();
+        let b_ttab = gpu.alloc(((1 + 3 * max_tiles) * 4) as u64).unwrap();
+        let b_used = upload(&gpu, bytemuck::cast_slice(&[u32::MAX, 0u32, 0, 0]));
+        let b_grids = upload(&gpu, bytemuck::cast_slice(&vec![0xDEAD_BEEFu32; 16 + max_tiles * (1 + d_tiles as usize)]));
+        let b_gu_got = upload(&gpu, &vec![0x7Fu8; slots_n * n_ff]);
+        let b_ga_got = upload(&gpu, bytemuck::cast_slice(&vec![f32::NAN; slots_n * n_ff / 32]));
+        let b_dn_got = upload(&gpu, bytemuck::cast_slice(&vec![f32::NAN; slots_n * e_dim]));
+        let b_gu_ref = gpu.alloc((slots_n * n_ff) as u64).unwrap();
+        let b_ga_ref = gpu.alloc((slots_n * n_ff / 32 * 4) as u64).unwrap();
+        let b_dn_ref = gpu.alloc((slots_n * e_dim * 4) as u64).unwrap();
+        let b_x = gpu.alloc((m * e_dim) as u64).unwrap();
+        let b_xa = gpu.alloc((m * e_dim / 32 * 4) as u64).unwrap();
+
+        let p_route = pipe_q4_route_verify_rows(&gpu, m as u32, &b_router, &b_rw, &b_slots, &b_ttab, &b_grids, &b_used).unwrap();
+        let p_ch = pipe_q4_moe_chained_verify_nax(
+            &gpu, fmt_gu, fmt_dn, m as u32, 1,
+            &gc, &gp, &uc, &up, &dc, &dp, &b_x, &b_xa,
+            &b_slots, &b_ttab, &b_rw, &b_gu_got, &b_ga_got, &b_dn_got, &b_grids,
+        ).unwrap();
+        let p_gu = pipe_q4_moe_verify_nax(&gpu, true, fmt_gu, m as u32, 2, &gc, &gp, &b_x, &b_xa, &b_slots, &b_ttab, &uc, &up, &b_gu_ref, &b_ga_ref).unwrap();
+        let p_dn = pipe_q4_moe_verify_nax(&gpu, false, fmt_dn, m as u32, 1, &dc, &dp, &b_gu_ref, &b_ga_ref, &b_slots, &b_ttab, &b_rw, &b_rw, &b_dn_ref, &b_rw).unwrap();
+
+        let ind_arg = g_tiles | (((e_dim / 64) as u32) << 16);
+        let push_route = q4_op_push(Q4_OP_ROUTE_VERIFY, 0, d_tiles, 0, 0, ind_arg, 1.0, 0.0);
+        let pc_ch = PcQ4MoeChained { n_ff: n_ff as u32, e: e_dim as u32, k_exp: K8 as u32, polls: 256 };
+        let pc_gu = PcQ4MoeMm { m: n_ff as u32, k: e_dim as u32, k_exp: K8 as u32 };
+        let pc_dn = PcQ4MoeMm { m: e_dim as u32, k: n_ff as u32, k_exp: K8 as u32 };
+
+        for pass in 0u64..3 {
+            let mut seed = 0xCAFE_0000 ^ (m as u64) ^ (pass << 12);
+            let logits: Vec<f32> = (0..m * N_EXPS).map(|_| ((rnd(&mut seed) % 2000) as f32 - 1000.0) * 0.01).collect();
+            let codes_x: Vec<i8> = (0..m * e_dim).map(|_| (rnd(&mut seed) % 255) as i8).collect();
+            let sa_x: Vec<f32> = (0..m * e_dim / 32).map(|_| (1 + rnd(&mut seed) % 100) as f32 * 1e-4).collect();
+            gpu.write_buf(&b_router, bytemuck::cast_slice(&logits)).unwrap();
+            gpu.write_buf(&b_x, bytemuck::cast_slice(&codes_x)).unwrap();
+            gpu.write_buf(&b_xa, bytemuck::cast_slice(&sa_x)).unwrap();
+            gpu.run_items(
+                &[
+                    Item::Dispatch2(&p_route, &push_route, 1, 1, false),
+                    Item::DispatchIndirect(&p_ch, bytemuck::bytes_of(&pc_ch), &b_grids, 32, true),
+                    Item::DispatchIndirect(&p_gu, bytemuck::bytes_of(&pc_gu), &b_grids, 0, true),
+                    Item::DispatchIndirect(&p_dn, bytemuck::bytes_of(&pc_dn), &b_grids, 16, true),
+                ],
+                1,
+            ).unwrap();
+            let mut got_dn = vec![0.0f32; slots_n * e_dim];
+            let mut ref_dn = vec![0.0f32; slots_n * e_dim];
+            gpu.read_buf(&b_dn_got, bytemuck::cast_slice_mut(&mut got_dn)).unwrap();
+            gpu.read_buf(&b_dn_ref, bytemuck::cast_slice_mut(&mut ref_dn)).unwrap();
+            for (idx, (&g, &w)) in got_dn.iter().zip(&ref_dn).enumerate() {
+                assert_eq!(g.to_bits(), w.to_bits(), "multipass m={m} pass={pass} [{idx}]: got {g}, want {w}");
+            }
+        }
+
+        // Zero live experts (`used_mask == 0`): grids[8] == 0, indirect dispatch must be a clean no-op.
+        gpu.write_buf(&b_used, bytemuck::cast_slice(&[0u32, 0, 0, 0])).unwrap();
+        gpu.write_buf(&b_dn_got, bytemuck::cast_slice(&vec![42.0f32; slots_n * e_dim])).unwrap();
+        gpu.run_items(
+            &[
+                Item::Dispatch2(&p_route, &push_route, 1, 1, false),
+                Item::DispatchIndirect(&p_ch, bytemuck::bytes_of(&pc_ch), &b_grids, 32, true),
+            ],
+            1,
+        ).unwrap();
+        let mut after_zero = vec![0.0f32; slots_n * e_dim];
+        gpu.read_buf(&b_dn_got, bytemuck::cast_slice_mut(&mut after_zero)).unwrap();
+        assert!(after_zero.iter().all(|&v| v == 42.0), "m={m} live_experts=0 must leave exp_down untouched");
     }
 }
 
