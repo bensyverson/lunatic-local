@@ -1361,7 +1361,7 @@ fn ple_est_kv_total_bytes(ctx_aligned: usize, est_kv_tok_bytes: u64, slots: usiz
     let extra_banks = if slots > 1 { slots as u64 } else { 1 };
     (ctx_aligned as u64)
         .saturating_mul(est_kv_tok_bytes)
-        .saturating_mul(1 + extra_banks)
+        .saturating_mul(1u64.saturating_add(extra_banks))
 }
 
 fn grown_bank_capacity(need: usize, ctx: usize) -> usize {
@@ -1919,7 +1919,9 @@ fn ple_est_kv_total_bytes_budgets_all_banks_conservatively() {
     let tok_b = 10u64 * 2 * 2 * 144;
     assert_eq!(ple_est_kv_total_bytes(262_144, tok_b, 3), 262_144 * tok_b * 4);
     assert_eq!(ple_est_kv_total_bytes(262_144, tok_b, 1), 262_144 * tok_b * 2);
+    assert_eq!(ple_est_kv_total_bytes(262_144, tok_b, 0), 262_144 * tok_b * 2);
     assert_eq!(ple_est_kv_total_bytes(4096, tok_b, 3), 4096 * tok_b * 4);
+    assert_eq!(ple_est_kv_total_bytes(262_144, tok_b, usize::MAX), u64::MAX);
 }
 
 impl Qwen4Gpu {

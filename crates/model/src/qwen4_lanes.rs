@@ -53,7 +53,14 @@ fn pass_segments(cuts: &[usize], n_steps: u32, pre_ple: Option<(usize, u32)>) ->
     let mut pre = Vec::new();
     let mut post = Vec::new();
     let (split_cuts, split_step) = match pre_ple {
-        Some((c, s)) if c <= cuts.len() && s <= n_steps && (c > 0 || s > 0) && (c < cuts.len() || s < n_steps) => {
+        Some((c, s))
+            if c <= cuts.len()
+                && s <= n_steps
+                && (c > 0 || s > 0)
+                && (c < cuts.len() || s < n_steps)
+                && (c == 0 || cuts[c - 1] as u32 <= s)
+                && (c == cuts.len() || s <= cuts[c] as u32) =>
+        {
             (c, s)
         }
         _ => (0, 0),
@@ -2426,25 +2433,21 @@ impl Qwen4Gpu {
             }
         }
 
-        let secs_post = {
+        let (secs_pre, secs_post) = {
             let l = self.lanes.as_ref().unwrap();
             let pass = &l.passes[pass_idx];
             let recs: Vec<&Recording> = parts.iter().zip(&kinds).map(|(p, key)| &l.recordings[p.lane][key]).collect();
             let runs_post = build_runs_from_segs(pass, &recs, &post_segs);
-            match gpu.submit_runs(&runs_post) {
-                Ok(s) => s,
-                Err(e) => {
-                    if let Some(tk) = tk_pre {
-                        let _ = gpu.wait_cmd(tk);
-                    }
-                    return Err(e);
-                }
-            }
+            // Wait for `tk_pre` before `submit_runs(&runs_post)`: on Metal, `lmtl_submit_runs` implicitly drains
+            // any in-flight command buffer and discards its elapsed time before encoding `runs_post`, which would
+            // make a trailing `wait_cmd(tk)` always return `0.0`.
+            let secs_pre = match tk_pre {
+                Some(tk) => gpu.wait_cmd(tk)?,
+                None => 0.0,
+            };
+            (secs_pre, gpu.submit_runs(&runs_post)?)
         };
-        let secs = match tk_pre {
-            Some(tk) => gpu.wait_cmd(tk)? + secs_post,
-            None => secs_post,
-        };
+        let secs = secs_pre + secs_post;
         let totals = &mut self.lanes.as_mut().unwrap().totals;
         totals.pass_gpu_secs += secs;
         totals.pass_secs += t0.elapsed().as_secs_f64();
@@ -2657,5 +2660,43 @@ mod tests {
         let (pre3, post3) = pass_segments(&cuts, 30, Some((0, 0)));
         assert!(pre3.is_empty());
         assert_eq!(post3, whole_post);
+        // Empty cuts with interior split.
+        let (pre4, post4) = pass_segments(&[], 10, Some((0, 4)));
+        assert_eq!(pre4, vec![PassSeg::Stateless(0, 4)]);
+        assert_eq!(post4, vec![PassSeg::Stateless(4, 6)]);
+        // Split after the last cut (`pre_cuts == cuts.len()`) with trailing stateless steps.
+        let (pre5, post5) = pass_segments(&cuts, 30, Some((3, 25)));
+        assert_eq!(step_sum(&pre5) + step_sum(&post5), 30);
+        assert_eq!(post5, vec![PassSeg::Stateless(25, 5)]);
+        // Split at the very end (`pre_cuts == cuts.len() && pre_step == n_steps`) falls back to unsplit.
+        let (pre6, post6) = pass_segments(&cuts, 30, Some((3, 30)));
+        assert!(pre6.is_empty());
+        assert_eq!(post6, whole_post);
+        // Out-of-order splits (`pre_step < cuts[pre_cuts - 1]` or `pre_step > cuts[pre_cuts]`) fall back to unsplit
+        // instead of rewinding `from` and duplicating steps across a cut.
+        let (pre7, post7) = pass_segments(&cuts, 30, Some((2, 10)));
+        assert!(pre7.is_empty(), "pre_step < cuts[pre_cuts - 1] must fall back, got {pre7:?}");
+        assert_eq!(post7, whole_post);
+        let (pre8, post8) = pass_segments(&cuts, 30, Some((1, 18)));
+        assert!(pre8.is_empty(), "pre_step > cuts[pre_cuts] must fall back, got {pre8:?}");
+        assert_eq!(post8, whole_post);
+    }
+
+    #[test]
+    fn submit_runs_async_wait_before_submit_preserves_timing() {
+        let Ok(gpu) = vk::Gpu::new() else { return };
+        let a = gpu.alloc(1 << 20).unwrap();
+        let b = gpu.alloc(1 << 20).unwrap();
+        let rec = gpu
+            .record_items(&[
+                vk::Item::Fill(&a, 0, 1 << 20, 0x0102_0304, true),
+                vk::Item::Copy(&a, 0, &b, 0, 1 << 20),
+            ])
+            .unwrap();
+        let tk_pre = gpu.submit_runs_async(&[vk::Run::whole(&rec)]).unwrap();
+        let secs_pre = gpu.wait_cmd(tk_pre).unwrap();
+        let secs_post = gpu.submit_runs(&[vk::Run::whole(&rec)]).unwrap();
+        assert!(secs_pre > 0.0, "wait_cmd before submit_runs must preserve pre-pass timing");
+        assert!(secs_post > 0.0, "submit_runs must report post-pass timing");
     }
 }
