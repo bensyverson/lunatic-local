@@ -688,6 +688,19 @@ fn main() -> Result<()> {
 
         #[cfg(target_os = "macos")]
         if lanes > 0 {
+            if do_profile {
+                q4.enable_auto_history_banks(&gpu, 6)?;
+                const TASKS: [&str; 4] = [
+                    "Write a Python class for an LRU cache with O(1) get and put, type hints and a small test.",
+                    "Explain step by step how a B-tree splits a full node on insertion, then show it in C.",
+                    "Write a Rust function that parses an ISO 8601 date without any crates, and explain its error cases.",
+                    "Compare optimistic and pessimistic locking in SQL databases and give an example query for each.",
+                ];
+                let prompts = (0..lanes.min(q4.max_lanes()))
+                    .map(|i| tok.encode(&format!("<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n", TASKS[i % TASKS.len()])))
+                    .collect::<Result<Vec<_>, _>>()?;
+                return q4.profile_lanes_pass(&gpu, Some(&sc), &prompts, 12, flag_u64("--temp", 1) as f32);
+            }
             return time_lanes(&mut q4, &gpu, &sc, &tok, lanes, n_gen, flag_u64("--runs", 3) as usize, flag_u64("--temp", 0) as f32);
         }
 

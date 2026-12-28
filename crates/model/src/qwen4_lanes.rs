@@ -39,6 +39,10 @@ pub(super) struct Pass {
     /// Splitting `runs` here lets `pass_for_lanes` run layers `0..first_ple` asynchronously on GPU while
     /// CPU `PleTable::gather_into` + `i_ple_emb` upload run in parallel.
     pub pre_ple: Option<(usize, u32)>,
+    /// Per-step category label for `profile_lanes_pass`.
+    pub step_tags: Vec<&'static str>,
+    /// `(cut_end, step_end)` after each transformer block `0..n_layer`.
+    pub layer_ends: Vec<(usize, usize)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +164,8 @@ struct Recording {
     cmd: RecordedCmd,
     /// For each cut of the pass its phases, one after the other. A commit has one "cut".
     cuts: Vec<Vec<Phase>>,
+    /// Per-step category label for `profile_lanes_pass`.
+    step_tags: Vec<&'static str>,
 }
 
 /// A lane's own state, in the layout of the live one.
@@ -499,6 +505,7 @@ impl Lanes {
             && (first as u64 * gb_row_b) % 256 == 0
             && commit_backing.is_some_and(|b| b.size >= n_gdn as u64 * (silu_layer_b + gb_layer_b));
 
+        let mut step_tags: Vec<&'static str> = Vec::new();
         if kind == Kind::Commit {
             let n_qsa = self.layers.iter().filter(|l| matches!(l, LaneLayer::Qsa { .. })).count() as u32;
             let head_words = s.kv_fmt.head_u32(s.hd as usize) as u32;
@@ -507,6 +514,7 @@ impl Lanes {
             let p = push_pipe(&mut pipes, pipe_q4_op(gpu, Q4_OP_TREE_COMPACT_KV, m, &bank.kv, t, d, d, d, &own.frame)?);
             let push = q4_op_push(Q4_OP_TREE_COMPACT_KV, n_qsa, bank.cap as u32, 2 * s.nkv * head_words, tap_words, 0, 0.0, 0.0);
             steps.push(q4_step(p, push, n_qsa + u32::from(tap_words > 0), 1, !parallel_commit));
+            step_tags.push("lane_commit_kv");
         }
         let (mut _rep_silu_keep, mut _rep_gb_keep) = (Vec::new(), Vec::new());
         if parallel_commit {
@@ -565,21 +573,46 @@ impl Lanes {
                 }
             }
             cuts.push(phases(&steps, 0));
+            step_tags.resize(steps.len(), "lane_commit_state");
             _rep_silu_keep = rep_silu;
             _rep_gb_keep = rep_gb;
         } else {
             for layer in &self.layers {
                 let at = steps.len();
                 match (layer, kind) {
-                    (LaneLayer::Ple(w), _) => ple_conv_step(&mut steps, &mut pipes, gpu, s, m, &gdn, &keep[*w], true)?,
+                    (LaneLayer::Ple(w), _) => {
+                        ple_conv_step(&mut steps, &mut pipes, gpu, s, m, &gdn, &keep[*w], true)?;
+                        step_tags.resize(steps.len(), "lane_ple_conv");
+                    }
                     (LaneLayer::Gdn(i, w), _) => {
                         gdn_state_steps(&mut steps, &mut pipes, gpu, s, m, &gdn, *i, w.map(|i| &keep[i]), kind == Kind::Commit)?;
+                        for (k, _) in steps[at..].iter().enumerate() {
+                            step_tags.push(match k {
+                                0 => "lane_gdn_conv_qk",
+                                1 => "lane_gdn_delta",
+                                _ => "lane_gdn_other",
+                            });
+                        }
                     }
                     (LaneLayer::Qsa { idx, idx_norms, .. }, Kind::Commit) => {
                         idx_commit_step(&mut steps, &mut pipes, gpu, s, m, &qsa, *idx, &keep[*idx_norms], true)?;
+                        step_tags.resize(steps.len(), "lane_commit_idx");
                     }
                     (LaneLayer::Qsa { idx, qk_norms, idx_norms }, Kind::Verify { short }) => {
                         qsa_state_steps(&mut steps, &mut pipes, gpu, s, m, &qsa, *idx, &keep[*qk_norms], &keep[*idx_norms], !short, false)?;
+                        for st in &steps[at..] {
+                            let tag = if st.1.len() == 40 {
+                                let op = u32::from_le_bytes(st.1[0..4].try_into().unwrap());
+                                match op {
+                                    QSA_OP_PREP | QSA_OP_IDX_PREP => "lane_qsa_prep",
+                                    QSA_OP_IDX_SCORE | QSA_OP_IDX_TOPK => "lane_qsa_idx",
+                                    _ => "lane_qsa_attn",
+                                }
+                            } else {
+                                "lane_qsa_attn"
+                            };
+                            step_tags.push(tag);
+                        }
                     }
                 }
                 if kind != Kind::Commit {
@@ -591,7 +624,7 @@ impl Lanes {
             }
         }
         let items: Vec<Item> = steps.iter().map(|Q4Step(p, push, gx, gy, bar, _)| Item::Dispatch2(&pipes[*p], push, *gx, *gy, *bar)).collect();
-        Ok(Recording { cmd: gpu.record_items(&items)?, cuts })
+        Ok(Recording { cmd: gpu.record_items(&items)?, cuts, step_tags })
     }
 }
 
@@ -1091,6 +1124,18 @@ impl Qwen4Gpu {
                     frame_buf[6] = seg_table_off as u32;
                     frame_buf[7] = lane_word;
 
+                    // Start async PLE `pread` prefetch BEFORE `embed_token` so SSD I/O overlaps both CPU
+                    // embedding and Layer-0 GPU execution via `submit_runs_gated`.
+                    if let Some(ple) = self.ple_table.as_mut() {
+                        if ple.is_mmap() {
+                            for ch in ple_rows.chunks(256) {
+                                ple.start_prefetch(ch);
+                            }
+                        } else {
+                            ple.start_prefetch(&ple_rows);
+                        }
+                    }
+
                     // Zero-copy direct UMA token embedding + replicated `res_hc [sum_n, hc, e]` write.
                     {
                         let eb = self.emb_bytes.as_bytes();
@@ -1130,7 +1175,10 @@ impl Qwen4Gpu {
                             }
                         })?;
                     }
-                    if self.ple_table.is_some() {
+                    let overlap_ple_l0 = self.prefill.as_ref().is_some_and(|pf| pf.has_ple_cut())
+                        && self.ple_table.as_ref().is_some_and(|p| !p.is_mmap() && p.has_prefetch_in_flight())
+                        && std::env::var("LUNATIC_NO_ASYNC_PLE").ok().as_deref() != Some("1");
+                    if self.ple_table.is_some() && !overlap_ple_l0 {
                         let t_ple = Instant::now();
                         let ple_bytes = sum_n * pe_dim * std::mem::size_of::<f32>();
                         let (pf_ref, ple_ref) = (&self.prefill, &mut self.ple_table);
@@ -1143,6 +1191,23 @@ impl Qwen4Gpu {
                     }
 
                     {
+                        let ple_bytes = sum_n * pe_dim * std::mem::size_of::<f32>();
+                        let ple_ref = &mut self.ple_table;
+                        let ple_io_ref = &mut self.ple_io_secs;
+                        let mut prep_ple_fn = |ple_buf: &vk::Buf| -> Result<()> {
+                            let t_ple = Instant::now();
+                            let ple = ple_ref.as_mut().unwrap();
+                            gpu.try_write_buf_with(ple_buf, 0, ple_bytes, |dst_bytes| {
+                                ple.gather_into(&ple_rows, bytemuck::cast_slice_mut(dst_bytes))
+                            })?;
+                            *ple_io_ref += t_ple.elapsed().as_secs_f64();
+                            Ok(())
+                        };
+                        let prep_opt: Option<&mut dyn FnMut(&vk::Buf) -> Result<()>> = if overlap_ple_l0 {
+                            Some(&mut prep_ple_fn)
+                        } else {
+                            None
+                        };
                         let pf = self.prefill.as_mut().unwrap();
                         gpu.write_buf(pf.buf(pf.i_pf_frame), bytemuck::cast_slice(&frame_buf))?;
                         let _ = pf.run_chunk_segmented_lane_admit(
@@ -1152,6 +1217,7 @@ impl Qwen4Gpu {
                             max_seg_len,
                             max_seg_pcount,
                             max_seg_grp,
+                            prep_opt,
                         )?;
                     }
                     {
@@ -2556,6 +2622,456 @@ impl Qwen4Gpu {
     /// What an error in the middle of a round does.
     pub fn lanes_abort(&mut self) {
         self.drop_lanes();
+    }
+
+    /// Profile a realistic multi-lane `W=16` `pass_for_lanes` on GPU after `warmup_rounds` real rounds:
+    /// - Full GPU pass time for `[6,5,5]` and `[8,4,4]` (`most=40` sampled vs `most=1` greedy),
+    /// - Exact 40-layer per-layer `mm_moe_gu` / `mm_moe_dn` timing + unique active-expert tile counts,
+    /// - Isolated per-category timings for stateless `Pass` steps and 3-lane `side_by_side` state steps,
+    /// - Apples-to-apples single-lane `M=16` comparison on the same 16 tokens vs 1-lane tokens.
+    pub fn profile_lanes_pass(
+        &mut self,
+        gpu: &Gpu,
+        sc: Option<&Sidecar>,
+        prompts: &[Vec<u32>],
+        warmup_rounds: usize,
+        temp: f32,
+    ) -> Result<()> {
+        use std::collections::BTreeMap;
+        fn median(mut xs: Vec<f64>) -> f64 {
+            xs.sort_by(|a, b| a.total_cmp(b));
+            xs[xs.len() / 2]
+        }
+
+        self.enable_auto_history_banks(gpu, 6)?;
+        self.lanes_prepare(gpu)?;
+        self.reset_state(gpu)?;
+        let scfg = SampleCfg { temp: temp.max(1.0), top_k: 40, top_p: 1.0, min_p: 0.0 };
+        for (i, prompt) in prompts.iter().enumerate() {
+            let req = LaneRequest {
+                prompt,
+                max_new: 512,
+                n_draft: 7,
+                sample: Some((&scfg, 7 + i as u64)),
+                prediction: None,
+                shadow_views: &[],
+            };
+            let a = self.lane_admit(gpu, sc, &req, &mut |_| Ok(true))?;
+            anyhow::ensure!(a.outcome == Admission::Lane(i), "lane {i}: {:?}", a.outcome);
+        }
+        for _ in 0..warmup_rounds {
+            if self.running_lanes() < prompts.len() {
+                break;
+            }
+            self.lanes_round(gpu, sc, &mut |_, _| true)?;
+        }
+        self.flush_lanes(gpu)?;
+        let running = self.lanes.as_ref().unwrap().running();
+        anyhow::ensure!(running.len() == 3, "expected 3 running lanes, got {}", running.len());
+
+        // Generate one set of real DFlash-2 draft trees for the 3 active lanes.
+        let (base_trees, _, _) = self.draft_for_lanes(gpu, &running)?;
+        let short_limit = self.cfg.idx_top_k / self.cfg.idx_kpool.max(1) * 4;
+        let (e, hc_dim) = (self.cfg.n_embd as usize, self.cfg.hc_dim() as usize);
+        let dim = self.cfg.ple_emb_dim() as usize;
+
+        // Helper to prepare buffers/recordings for a 3-lane W=16 layout (`widths`, e.g. `[6, 5, 5]` or `[8, 4, 4]`).
+        let build_layout = |this: &mut Self, widths: [usize; 3]| -> Result<(Vec<Df2DraftTree>, Vec<(usize, Kind, usize, usize)>, Vec<u32>, u32)> {
+            let mut trees = Vec::with_capacity(3);
+            let mut kinds = Vec::with_capacity(3);
+            let mut all_toks = Vec::with_capacity(16);
+            let mut ple_rows = Vec::new();
+            let mut used = 0u32;
+            let mut first = 0usize;
+            this.scratch_res_in.clear();
+            this.scratch_res_in.resize(16 * hc_dim, 0.0);
+            let mut emb = vec![0.0f32; e];
+            for j in 0..3 {
+                let lane_id = running[j];
+                let w = widths[j];
+                let mut tr = base_trees[j].clone();
+                // Truncate or pad with real tokens from the lane so `tr.tokens.len() == w` and all 16 rows are active.
+                if tr.tokens.len() > w {
+                    tr.tokens.truncate(w);
+                    tr.parents.truncate(w);
+                    tr.depths.truncate(w);
+                    tr.anc_masks.truncate(w);
+                    tr.cum_probs.truncate(w);
+                    tr.raw_probs.truncate(w);
+                    tr.node_raw_probs.truncate(w);
+                    tr.node_caps.truncate(w);
+                    tr.node_lookup_agree.truncate(w);
+                    if tr.proposals.len() > w {
+                        tr.proposals.truncate(w);
+                    }
+                    if tr.is_deterministic.len() > w {
+                        tr.is_deterministic.truncate(w);
+                    }
+                } else {
+                    let lane_toks = &this.lanes.as_ref().unwrap().lanes[lane_id].as_ref().unwrap().toks;
+                    while tr.tokens.len() < w {
+                        let parent = (tr.tokens.len() - 1) as u8;
+                        let tok = lane_toks[lane_toks.len().saturating_sub(1 + tr.tokens.len())];
+                        tr.push(tok, parent, 0.5, 0.5);
+                    }
+                }
+                let (pos, bank_idx) = {
+                    let lane = this.lanes.as_ref().unwrap().lanes[lane_id].as_ref().unwrap();
+                    (lane.toks.len() as u32, lane.bank)
+                };
+                if this.ple_table.is_some() {
+                    let lane_toks = &this.lanes.as_ref().unwrap().lanes[lane_id].as_ref().unwrap().toks;
+                    ple_rows.extend(this.ple_rows_after(lane_toks, &tr.tokens, w, pos, Some(&tr)));
+                }
+                for (row, &tok) in (first..first + w).zip(&tr.tokens) {
+                    used |= 1 << row;
+                    all_toks.push(tok);
+                    this.embed_token(tok, &mut emb);
+                    this.scratch_res_in[row * hc_dim..][..hc_dim]
+                        .chunks_exact_mut(e)
+                        .for_each(|s| s.copy_from_slice(&emb));
+                }
+                let tree_flag = if tr.is_linear { 0 } else { Q4_RMODE_TREE };
+                let mut frame = [0u32; 24];
+                (frame[0], frame[2], frame[6]) = (pos, 1, 0x2000_0000 | tree_flag | w as u32);
+                if !tr.is_linear {
+                    tr.write_frame_tree(w, &mut frame);
+                }
+                gpu.write_buf(&this.lanes.as_ref().unwrap().bufs[lane_id].frame, bytemuck::cast_slice(&frame))?;
+                let kind = Kind::Verify { short: pos + w as u32 <= short_limit };
+                this.ensure_recording(gpu, lane_id, kind, w, first)?;
+                kinds.push((bank_idx, kind, w, first));
+                trees.push(tr);
+                first += w;
+            }
+            gpu.write_buf(&this.keep[this.i_res_hc], bytemuck::cast_slice(&this.scratch_res_in))?;
+            if let Some(ple) = this.ple_table.as_mut() {
+                this.scratch_ple_in.resize(16 * dim, 0.0);
+                ple.gather_into(&ple_rows, &mut this.scratch_ple_in)?;
+                gpu.write_buf_at(&this.keep[this.i_ple_emb], 0, bytemuck::cast_slice(&this.scratch_ple_in))?;
+            }
+            let used_buf = this.lanes.as_ref().unwrap().rows.used;
+            gpu.write_buf(&this.keep[used_buf], bytemuck::cast_slice(&[used, 0, 0, 0]))?;
+            Ok((trees, kinds, all_toks, used))
+        };
+
+        let pass_idx = 16 / 4 - 1;
+        let mut saved_all_16 = Vec::new();
+        for widths in [[6usize, 5, 5], [8, 4, 4]] {
+            let (_trees, kinds, all_toks, used) = build_layout(self, widths)?;
+            if widths == [6, 5, 5] {
+                saved_all_16 = all_toks;
+            }
+            let l = self.lanes.as_ref().unwrap();
+            let pass = &l.passes[pass_idx];
+            let recs: Vec<&Recording> = running.iter().zip(&kinds).map(|(&lid, key)| &l.recordings[lid][key]).collect();
+            let (_, full_segs) = pass_segments(&pass.cuts, pass.cmd.n_steps(), None);
+            let full_runs = build_runs_from_segs(pass, &recs, &full_segs);
+            let (pre_segs, post_segs) = pass_segments(&pass.cuts, pass.cmd.n_steps(), pass.pre_ple);
+            let runs_pre = build_runs_from_segs(pass, &recs, &pre_segs);
+            let runs_post = build_runs_from_segs(pass, &recs, &post_segs);
+            let n_barriers = full_runs.iter().filter(|r| r.barrier).count();
+            println!(
+                "\n=== 3-lane W=16 {widths:?} ({} runs, {} barriers, pre_ple runs={}+{}) ===",
+                full_runs.len(),
+                n_barriers,
+                runs_pre.len(),
+                runs_post.len()
+            );
+
+            let res_backup = self.scratch_res_in.clone();
+            let restore_res = |this: &Self| -> Result<()> {
+                gpu.write_buf(&this.keep[this.i_res_hc], bytemuck::cast_slice(&res_backup))
+            };
+            let mut times: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+            let mut gated_times: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+            let mut surv_last = [0u32; 3];
+            let modes = [("sampled most=40", 40u32), ("greedy most=1", 1u32), ("full most=0", 0u32)];
+            // Warmup once cleanly.
+            restore_res(self)?;
+            let _ = gpu.submit_runs(&full_runs)?;
+            // Alternate A/B/C across 5 rounds, restoring `i_res_hc` before EVERY pass!
+            for _ in 0..5 {
+                for (mi, &(_, most)) in modes.iter().enumerate() {
+                    if let Some(i_cfg) = self.i_lm_cfg {
+                        gpu.write_buf(&self.keep[i_cfg], bytemuck::cast_slice(&[most, used, 0u32, 0u32]))?;
+                    }
+                    restore_res(self)?;
+                    times[mi].push(gpu.submit_runs(&full_runs)? * 1e3);
+                    if let Some(i_tiles) = self.i_lm_tiles {
+                        let mut hdr = [0u32; 1];
+                        gpu.read_buf_at(&self.keep[i_tiles], 0, bytemuck::cast_slice_mut(&mut hdr))?;
+                        surv_last[mi] = hdr[0];
+                    }
+                    restore_res(self)?;
+                    gated_times[mi].push(gpu.submit_runs_gated(&runs_pre, &runs_post, || -> Result<()> { Ok(()) })? * 1e3);
+                }
+            }
+            let nt = kernels::qwen4_lm_head::n_tiles(self.cfg.vocab_size as u32);
+            for (mi, &(label, _)) in modes.iter().enumerate() {
+                let surv_str = if self.i_lm_tiles.is_some() {
+                    if surv_last[mi] == u32::MAX {
+                        " | lm_tiles_surv=FULL".to_string()
+                    } else {
+                        format!(" | lm_tiles_surv={}/{nt} ({:.1}%)", surv_last[mi], 100.0 * surv_last[mi] as f64 / nt as f64)
+                    }
+                } else {
+                    String::new()
+                };
+                println!(
+                    "  full pass ({label:15}): unsplit={:.2} ms (min={:.2}, max={:.2}) | gated={:.2} ms{surv_str}",
+                    median(times[mi].clone()),
+                    times[mi].iter().copied().fold(f64::INFINITY, f64::min),
+                    times[mi].iter().copied().fold(0.0f64, f64::max),
+                    median(gated_times[mi].clone()),
+                );
+            }
+
+            if widths != [6, 5, 5] {
+                continue;
+            }
+
+            // Detailed per-category decomposition on `[6, 5, 5]` (`most = 40`):
+            if let Some(i_cfg) = self.i_lm_cfg {
+                gpu.write_buf(&self.keep[i_cfg], bytemuck::cast_slice(&[40u32, used, 0u32, 0u32]))?;
+            }
+            // 1. Collect exact per-layer active unique-expert tile counts across all 40 layers (clean `i_res_hc`!),
+            restore_res(self)?;
+            let mut tiles_per_layer: Vec<u32> = Vec::with_capacity(pass.layer_ends.len());
+            let mut prev_cut = 0usize;
+            let mut prev_step = 0usize;
+            for &(end_cut, end_step) in &pass.layer_ends {
+                let gu_idx = (prev_step..end_step).find(|&s| pass.step_tags[s] == "mm_moe_gu");
+                let run_slice = |from_c: usize, to_c: usize, from_s: usize, to_s: usize| -> Result<()> {
+                    let mut segs = Vec::new();
+                    let mut cur = from_s as u32;
+                    for c in from_c..to_c {
+                        let cut_s = pass.cuts[c] as u32;
+                        if cut_s > cur {
+                            segs.push(PassSeg::Stateless(cur, cut_s - cur));
+                        }
+                        segs.push(PassSeg::Cut(c));
+                        cur = cut_s;
+                    }
+                    if (to_s as u32) > cur {
+                        segs.push(PassSeg::Stateless(cur, to_s as u32 - cur));
+                    }
+                    let rs = build_runs_from_segs(pass, &recs, &segs);
+                    if !rs.is_empty() {
+                        gpu.submit_runs(&rs)?;
+                    }
+                    Ok(())
+                };
+                if let Some(gu) = gu_idx {
+                    run_slice(prev_cut, end_cut, prev_step, gu)?;
+                    let mut ind = [0u32; 8];
+                    gpu.read_buf_at(&self.keep[self.i_moe_indirect], 0, bytemuck::cast_slice_mut(&mut ind))?;
+                    tiles_per_layer.push(ind[1]);
+                    run_slice(end_cut, end_cut, gu, end_step)?;
+                } else {
+                    run_slice(prev_cut, end_cut, prev_step, end_step)?;
+                }
+                prev_cut = end_cut;
+                prev_step = end_step;
+            }
+            let mean_tiles = tiles_per_layer.iter().map(|&t| t as f64).sum::<f64>() / tiles_per_layer.len().max(1) as f64;
+            let min_tiles = tiles_per_layer.iter().copied().min().unwrap_or(0);
+            let max_tiles = tiles_per_layer.iter().copied().max().unwrap_or(0);
+            // Re-run prefix up to the layer closest to `mean_tiles` so `i_ttab`/`i_moe_indirect` hold a representative tile count!
+            let rep_layer = tiles_per_layer
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| ((**a as f64 - mean_tiles).abs()).total_cmp(&((**b as f64 - mean_tiles).abs())))
+                .map(|(idx, _)| idx)
+                .unwrap_or(0);
+            let rep_tiles = tiles_per_layer[rep_layer];
+            let (rep_end_cut, rep_end_step) = pass.layer_ends[rep_layer];
+            let rep_start_step = if rep_layer == 0 { 0 } else { pass.layer_ends[rep_layer - 1].1 };
+            let rep_gu = (rep_start_step..rep_end_step).find(|&s| pass.step_tags[s] == "mm_moe_gu").unwrap_or(rep_end_step);
+            {
+                restore_res(self)?;
+                let mut segs = Vec::new();
+                let mut cur = 0u32;
+                for c in 0..rep_end_cut {
+                    let cut_s = pass.cuts[c] as u32;
+                    if cut_s > cur {
+                        segs.push(PassSeg::Stateless(cur, cut_s - cur));
+                    }
+                    segs.push(PassSeg::Cut(c));
+                    cur = cut_s;
+                }
+                if (rep_gu as u32) > cur {
+                    segs.push(PassSeg::Stateless(cur, rep_gu as u32 - cur));
+                }
+                let rs = build_runs_from_segs(pass, &recs, &segs);
+                if !rs.is_empty() {
+                    gpu.submit_runs(&rs)?;
+                }
+            }
+            let gu_all_runs: Vec<Run<'_>> = pass
+                .step_tags
+                .iter()
+                .enumerate()
+                .filter(|&(_, &t)| t == "mm_moe_gu")
+                .map(|(si, _)| Run { cmd: &pass.cmd, first: si as u32, count: 1, barrier: true })
+                .collect();
+            let dn_all_runs: Vec<Run<'_>> = pass
+                .step_tags
+                .iter()
+                .enumerate()
+                .filter(|&(_, &t)| t == "mm_moe_dn")
+                .map(|(si, _)| Run { cmd: &pass.cmd, first: si as u32, count: 1, barrier: true })
+                .collect();
+            let _ = gpu.submit_runs(&gu_all_runs)?;
+            let mut ts_gu = Vec::with_capacity(5);
+            for _ in 0..5 {
+                ts_gu.push(gpu.submit_runs(&gu_all_runs)? * 1e3);
+            }
+            let moe_gu_exact_ms = median(ts_gu) * (mean_tiles / rep_tiles.max(1) as f64);
+            let _ = gpu.submit_runs(&dn_all_runs)?;
+            let mut ts_dn = Vec::with_capacity(5);
+            for _ in 0..5 {
+                ts_dn.push(gpu.submit_runs(&dn_all_runs)? * 1e3);
+            }
+            let moe_dn_exact_ms = median(ts_dn) * (mean_tiles / rep_tiles.max(1) as f64);
+
+            // Re-run full pass once with clean `i_res_hc` so `i_cur_q8`/`i_cur_sa` hold real final-layer hidden states!
+            restore_res(self)?;
+            gpu.submit_runs(&full_runs)?;
+            println!(
+                "  3-lane [6,5,5] exact 40-layer MoE active unique-expert tiles: mean={mean_tiles:.1}, min={min_tiles}, max={max_tiles} (rep_L{rep_layer}={rep_tiles}, last={})",
+                tiles_per_layer.last().copied().unwrap_or(0)
+            );
+            println!(
+                "  3-lane [6,5,5] 40-layer MoE (1-CB @ rep_L{rep_layer}, scaled to mean): mm_moe_gu={moe_gu_exact_ms:.2} ms ({:.1} us/L), mm_moe_dn={moe_dn_exact_ms:.2} ms ({:.1} us/L), total={:.2} ms",
+                moe_gu_exact_ms * 1e3 / 40.0,
+                moe_dn_exact_ms * 1e3 / 40.0,
+                moe_gu_exact_ms + moe_dn_exact_ms
+            );
+
+            // 2. Isolated stateless Pass categories (reusing exact `pass.cmd` slices):
+            let mut cat_runs: BTreeMap<&'static str, Vec<Run<'_>>> = BTreeMap::new();
+            for (si, &tag) in pass.step_tags.iter().enumerate() {
+                cat_runs.entry(tag).or_default().push(Run { cmd: &pass.cmd, first: si as u32, count: 1, barrier: true });
+            }
+            // 3. Isolated 3-lane side_by_side state cut categories:
+            for c in 0..pass.cuts.len() {
+                let max_ph = recs.iter().map(|r| r.cuts[c].len()).max().unwrap_or(0);
+                for ph in 0..max_ph {
+                    // Tag by first lane's first step in this phase.
+                    let tag = recs
+                        .iter()
+                        .find_map(|r| r.cuts[c].get(ph).and_then(|&(f, _)| r.step_tags.get(f as usize).copied()))
+                        .unwrap_or("lane_state_other");
+                    let mut bar = true;
+                    for r in &recs {
+                        if let Some(&(first, count)) = r.cuts[c].get(ph) {
+                            cat_runs.entry(tag).or_default().push(Run { cmd: &r.cmd, first, count, barrier: bar });
+                            bar = false;
+                        }
+                    }
+                }
+            }
+
+            let mut rows: Vec<(f64, usize, &'static str)> = Vec::new();
+            for (tag, rs) in &cat_runs {
+                if *tag == "mm_moe_gu" || *tag == "mm_moe_dn" {
+                    // Time isolated (last-layer ttab) just for bias comparison, but report exact 40-layer in table!
+                    let _ = gpu.submit_runs(rs)?;
+                    let mut ts = Vec::with_capacity(5);
+                    for _ in 0..5 {
+                        ts.push(gpu.submit_runs(rs)? * 1e3);
+                    }
+                    let exact = if *tag == "mm_moe_gu" { moe_gu_exact_ms } else { moe_dn_exact_ms };
+                    println!("  [bias check] {tag:18}: exact_40L={exact:.2} ms vs isolated_last_ttab={:.2} ms", median(ts));
+                    rows.push((exact, rs.len(), *tag));
+                    continue;
+                }
+                let _ = gpu.submit_runs(rs)?;
+                let mut ts = Vec::with_capacity(5);
+                for _ in 0..5 {
+                    ts.push(gpu.submit_runs(rs)? * 1e3);
+                }
+                rows.push((median(ts), rs.len(), *tag));
+            }
+            // Also time `ranked_lm_head` at `most=1` (greedy) and `most=0` (full 1-pass Q8_0) vs `most=40`!
+            if let (Some(i_cfg), Some(lm_runs)) = (self.i_lm_cfg, cat_runs.get("ranked_lm_head")) {
+                for (lbl, most) in [("most=40 sampled", 40u32), ("most=1 greedy", 1u32), ("most=0 full-1pass", 0u32)] {
+                    gpu.write_buf(&self.keep[i_cfg], bytemuck::cast_slice(&[most, used, 0u32, 0u32]))?;
+                    let _ = gpu.submit_runs(lm_runs)?;
+                    let mut ts = Vec::with_capacity(5);
+                    for _ in 0..5 {
+                        ts.push(gpu.submit_runs(lm_runs)? * 1e3);
+                    }
+                    let mut hdr = [0u32; 1];
+                    if let Some(i_tiles) = self.i_lm_tiles {
+                        gpu.read_buf_at(&self.keep[i_tiles], 0, bytemuck::cast_slice_mut(&mut hdr))?;
+                    }
+                    println!("  [lm check] ranked_lm_head({lbl:17}): {:.2} ms (surv_tiles={})", median(ts), hdr[0]);
+                }
+                gpu.write_buf(&self.keep[i_cfg], bytemuck::cast_slice(&[40u32, used, 0u32, 0u32]))?;
+            }
+
+            rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let sum_ms: f64 = rows.iter().map(|r| r.0).sum();
+            let mut full_40 = Vec::with_capacity(5);
+            for _ in 0..5 {
+                restore_res(self)?;
+                full_40.push(gpu.submit_runs(&full_runs)? * 1e3);
+            }
+            let full_ms = median(full_40);
+            println!("=== 3-lane W=16 [6,5,5] per-category GPU breakdown (full={full_ms:.2} ms, sum={sum_ms:.2} ms, residual={:+.2} ms) ===", full_ms - sum_ms);
+            for (ms, cnt, name) in &rows {
+                println!(
+                    "  {:20}: {:6.2} ms ({:4.1}%) | {:4} runs ({:6.1} us/run)",
+                    name,
+                    ms,
+                    100.0 * ms / full_ms,
+                    cnt,
+                    ms * 1e3 / (*cnt).max(1) as f64
+                );
+            }
+            // Group totals:
+            let sum_of = |pred: &dyn Fn(&str) -> bool| -> f64 { rows.iter().filter(|r| pred(r.2)).map(|r| r.0).sum() };
+            println!(
+                "  --- Group totals: MoE={:.2} ms | Dense={:.2} ms | LaneState={:.2} ms | HC={:.2} ms | LM={:.2} ms | Other={:.2} ms ---",
+                sum_of(&|s| s.starts_with("mm_moe") || s == "moe_ops" || s == "router_ops" || s == "mm_dense_router"),
+                sum_of(&|s| s.starts_with("mm_dense_") && s != "mm_dense_router"),
+                sum_of(&|s| s.starts_with("lane_")),
+                sum_of(&|s| s.starts_with("hc_")),
+                sum_of(&|s| s == "ranked_lm_head"),
+                sum_of(&|s| s == "ple_ops" || s == "pack_tap" || s == "misc_ops" || s == "other"),
+            );
+        }
+
+        // 4. Apples-to-apples single-lane `M=16` comparison on (a) the exact same 16 diverse tokens and (b) 1-lane tokens.
+        for i in running {
+            self.lane_end(gpu, i)?;
+        }
+        self.reset_state(gpu)?;
+        let _ = self.prefill_fast(gpu, &prompts[0], false)?;
+        let pos0 = self.tok_hist.len() as u32;
+        if saved_all_16.len() == 16 && self.batch_m >= 16 {
+            let one_lane_16: Vec<u32> = (0..16).map(|k| prompts[0][prompts[0].len().saturating_sub(16 - k)]).collect();
+            for (lbl, toks) in [("3-conv diverse 16 toks", &saved_all_16), ("1-conv prompt 16 toks", &one_lane_16)] {
+                let mut t_g = Vec::with_capacity(5);
+                let _ = self.step_verify_impl(gpu, toks, pos0, None, VerifyLogits::Argmax)?;
+                for _ in 0..5 {
+                    t_g.push(self.step_verify_impl(gpu, toks, pos0, None, VerifyLogits::Argmax)?.1 * 1e3);
+                }
+                let mut t_s = Vec::with_capacity(5);
+                let _ = self.step_verify_impl(gpu, toks, pos0, None, VerifyLogits::Ranked(40))?;
+                for _ in 0..5 {
+                    t_s.push(self.step_verify_impl(gpu, toks, pos0, None, VerifyLogits::Ranked(40))?.1 * 1e3);
+                }
+                println!(
+                    "=== Single-lane M=16 ({lbl}): greedy={:.2} ms | sampled(most=40)={:.2} ms ===",
+                    median(t_g),
+                    median(t_s)
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Accept the nodes `path` (the root, then each a child of the one before) of what `lanes_verify` checked last.

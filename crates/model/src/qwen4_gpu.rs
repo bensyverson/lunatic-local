@@ -1599,6 +1599,9 @@ pub struct Qwen4Gpu {
     i_lm_cfg: Option<usize>,
     /// Compact surviving-tile list `[count, tile_0, ...]` (`u32::MAX` sentinel when full dense logits written).
     i_lm_tiles: Option<usize>,
+    /// Indirect dispatch table for grouped MoE (`[gx_gu, tiles_gu, 1, 0, gx_dn, tiles_dn, 1, 0, ...]`).
+    #[allow(dead_code)]
+    i_moe_indirect: usize,
     // MTP buffers
     i_mtp_tok_emb: usize,
     i_mtp_tok_emb_a: usize,
@@ -1927,6 +1930,87 @@ fn ple_est_kv_total_bytes_budgets_all_banks_conservatively() {
     assert_eq!(ple_est_kv_total_bytes(262_144, tok_b, 0), 262_144 * tok_b * 2);
     assert_eq!(ple_est_kv_total_bytes(4096, tok_b, 3), 4096 * tok_b * 4);
     assert_eq!(ple_est_kv_total_bytes(262_144, tok_b, usize::MAX), u64::MAX);
+}
+
+#[cfg(target_os = "macos")]
+fn classify_pass_step(step: &Q4Step, pipes: &[Pipe], is_qsa: bool, before_mixer_cut: bool) -> &'static str {
+    let Q4Step(pi, push, gx, _gy, _bar, ind) = step;
+    if let Some((_, ioff)) = ind {
+        return match *ioff {
+            0 => "mm_moe_gu",
+            16 => "mm_moe_dn",
+            32 => "mm_moe_chained",
+            _ => "mm_moe_other",
+        };
+    }
+    if push.len() == 20 || (push.len() == 12 && pipes[*pi].n_bufs < 8) {
+        if push.len() == 20 && pipes[*pi].n_bufs == 8 {
+            let apply_rw = u32::from_le_bytes(push[16..20].try_into().unwrap());
+            return if apply_rw & 0xFF == 0 { "exps_gate_up" } else { "exps_down" };
+        }
+        let m_rows = u32::from_le_bytes(push[0..4].try_into().unwrap());
+        let k_raw = u32::from_le_bytes(push[4..8].try_into().unwrap());
+        let k = if push.len() == 12 { k_raw * 32 } else { k_raw };
+        if m_rows >= 100_000 {
+            return "mm_lm_head";
+        }
+        if (k == 8192 && m_rows <= 512) || (m_rows == 8192 && k == 256) {
+            return "mm_dense_hc";
+        }
+        if k == 256 && m_rows == 2048 {
+            return "mm_dense_ple";
+        }
+        if m_rows == 256 && k == 2048 {
+            return "mm_dense_router";
+        }
+        if m_rows == 2048 && k == 512 {
+            return "mm_dense_shexp";
+        }
+        if is_qsa {
+            if m_rows == 512 && k == 2048 {
+                return "mm_dense_qsa_idxq";
+            }
+            if m_rows == 128 && k == 2048 {
+                return "mm_dense_qsa_idxk";
+            }
+            if m_rows == 16384 || (m_rows == 2048 && k == 8192) || (m_rows == 1024 && k == 2048 && before_mixer_cut) {
+                return "mm_dense_qsa";
+            }
+            if m_rows == 1024 && k == 2048 {
+                return "mm_dense_shexp";
+            }
+        } else {
+            if m_rows == 12288 || m_rows == 64 || (m_rows == 2048 && k == 4096) {
+                return "mm_dense_gdn";
+            }
+            if m_rows == 1024 && k == 2048 {
+                return "mm_dense_shexp";
+            }
+        }
+        return "mm_dense_other";
+    }
+    if push.len() == 28 {
+        return "ple_ops";
+    }
+    if push.len() == 12 {
+        return "mm_moe_other";
+    }
+    if push.len() == 8 {
+        return if *gx > 10000 { "kq_lm_head" } else { "kq_dense" };
+    }
+    if push.len() == 32 {
+        let op = u32::from_le_bytes(push[0..4].try_into().unwrap());
+        return match op {
+            Q4_OP_PACK_TAP_F16 => "pack_tap",
+            kernels::qwen4::Q4_OP_HC_UP_MIX_VERIFY => "hc_up_mix",
+            Q4_OP_HC_NORM_Q | Q4_OP_HC_LO_SILU_Q | Q4_OP_HC_GATE_MIX_Q | Q4_OP_HC_COMBINE | Q4_OP_HC_COMBINE_NORM_Q | Q4_OP_HC_UP_GATE_MIX_Q => "hc_ops",
+            Q4_OP_PLE_GATE_NORM | Q4_OP_PLE_CONV_ADD => "ple_ops",
+            Q4_OP_ROUTER_TOP8 | Q4_OP_ROUTER_DEDUP | kernels::qwen4::Q4_OP_ROUTE_VERIFY => "router_ops",
+            Q4_OP_SWIGLU_Q | Q4_OP_MOE_SHEXP_COMBINE | Q4_OP_MOE_COMBINE_NORM_Q => "moe_ops",
+            _ => "misc_ops",
+        };
+    }
+    "other"
 }
 
 impl Qwen4Gpu {
@@ -4144,6 +4228,8 @@ impl Qwen4Gpu {
             for m in lanes::PASS_WIDTHS {
                 let (mut steps, mut cuts, mut norm_done) = (Vec::new(), Vec::new(), false);
                 let (mut saw_ple, mut pre_ple) = (false, None);
+                let mut step_tags: Vec<&'static str> = Vec::new();
+                let mut layer_ends: Vec<(usize, usize)> = Vec::with_capacity(blocks.len());
                 for (il, blk) in blocks.iter().enumerate() {
                     if !saw_ple && blk.ple.is_some() {
                         saw_ple = true;
@@ -4156,12 +4242,26 @@ impl Qwen4Gpu {
                         Some(nb) => nb.ple.is_none().then_some(nb.i_hc_attn_norm),
                         None => Some(i_out_hc_norm),
                     };
+                    let s0 = steps.len();
+                    let is_qsa = matches!(blk.mixer, MixerW::Qsa { .. });
                     append_block(
                         &mut steps, &mut pipes, m, Some(il), blk, i_res_hc, i_frame, false, false, false, norm_done, next_norm, true, Some(&mut cuts),
                     )?;
+                    let mixer_cut_step = *cuts.last().unwrap_or(&s0);
+                    for (si, st) in steps[s0..].iter().enumerate() {
+                        let abs_si = s0 + si;
+                        let tag = classify_pass_step(st, &pipes, is_qsa, abs_si < mixer_cut_step);
+                        step_tags.push(tag);
+                    }
+                    layer_ends.push((cuts.len(), steps.len()));
                     norm_done = next_norm.is_some();
                 }
+                let s_oh = steps.len();
                 append_hc_mix(&mut steps, &mut pipes, m, i_res_hc, i_out_hc_norm, &w_out_hc_down, &w_out_hc_up, false, norm_done, true)?;
+                for st in &steps[s_oh..] {
+                    step_tags.push(classify_pass_step(st, &pipes, false, false));
+                }
+                let s_lm = steps.len();
                 if split_lm.is_some() {
                     // Dynamic `i_lm_cfg` lets `pass_for_lanes` choose exact `most` per round (`1` greedy,
                     // `max(top_k)` up to `LM_HEAD_RANKED_MAX_K` (64) for `total <= 16` or `4` for `total > 16`,
@@ -4170,7 +4270,11 @@ impl Qwen4Gpu {
                 } else {
                     append_lm_argmax(&mut steps, &mut pipes, m, i_argmax, true)?;
                 }
-                passes.push(lanes::Pass { cmd: record_steps(&steps, &pipes)?, cuts, pre_ple });
+                for _ in s_lm..steps.len() {
+                    step_tags.push("ranked_lm_head");
+                }
+                debug_assert_eq!(step_tags.len(), steps.len());
+                passes.push(lanes::Pass { cmd: record_steps(&steps, &pipes)?, cuts, pre_ple, step_tags, layer_ends });
             }
             let rows = lanes::RowBufs {
                 res_hc: i_res_hc,
@@ -4744,6 +4848,7 @@ impl Qwen4Gpu {
             i_argmax,
             i_lm_cfg,
             i_lm_tiles,
+            i_moe_indirect,
             i_mtp_tok_emb,
             i_mtp_tok_emb_a,
             i_mtp_h_in,
@@ -8607,7 +8712,8 @@ impl Qwen4Gpu {
                 overlap_ple_l0 = cfg!(target_os = "macos")
                     && self.moe_streamer.is_none()
                     && self.prefill.as_ref().is_some_and(|pf| pf.has_ple_cut())
-                    && self.ple_table.as_ref().is_some_and(|p| p.prefetch_miss_count() >= 64);
+                    && self.ple_table.as_ref().is_some_and(|p| !p.is_mmap() && p.has_prefetch_in_flight())
+                    && std::env::var("LUNATIC_NO_ASYNC_PLE").ok().as_deref() != Some("1");
                 if is_middle_chunk && between.is_none() {
                     let next_off = off + chunk_n;
                     let next_pos = pos + chunk_n;

@@ -1915,7 +1915,8 @@ impl Qwen4Prefill {
     }
 
     /// Record (with 1-entry cache) and submit a 1-pass segmented cold-lane prefill that writes each segment's
-    /// final recurrent states directly into its assigned lane's backing buffers (`frame[7] & 0x8000_0000 != 0`).
+    /// final recurrent states directly into its assigned lane's backing buffers (`frame[7] & 0x8000_0000 != 0`),
+    /// optionally overlapping `prepare_ple` with Layer-0 GPU execution via `submit_runs_gated`.
     #[cfg(target_os = "macos")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_chunk_segmented_lane_admit(
@@ -1926,6 +1927,7 @@ impl Qwen4Prefill {
         max_seg_len: usize,
         max_seg_pcount: usize,
         max_seg_grp: usize,
+        prepare_ple: Option<&mut dyn FnMut(&Buf) -> Result<()>>,
     ) -> Result<f64> {
         ensure!(self.lane_write.is_some(), "lane_write pipelines not attached");
         self.run_chunk_inner(
@@ -1938,7 +1940,7 @@ impl Qwen4Prefill {
             5,
             (n_segs as u32, max_seg_len as u32, max_seg_pcount as u32, max_seg_grp as u32),
             None,
-            None,
+            prepare_ple,
         )
     }
 
@@ -2771,20 +2773,15 @@ impl Qwen4Prefill {
         if let Some(prep) = prepare_ple {
             let cut = self.cached_ple_cut as u32;
             if cut > 0 && cut < pf_cmd.n_steps() {
-                let tk_l0 = gpu.submit_runs_async(&[vk::Run { cmd: pf_cmd, first: 0, count: cut, barrier: false }])?;
-                let ple_res = prep(&self.bufs[self.i_pf_ple_emb]);
-                let s0 = gpu.wait_cmd(tk_l0)?;
-                ple_res?;
+                let pre = [vk::Run { cmd: pf_cmd, first: 0, count: cut, barrier: false }];
                 let rest = pf_cmd.n_steps() - cut;
-                let s1 = if let Some(tail) = tail_cmd {
-                    gpu.submit_runs(&[
-                        vk::Run { cmd: pf_cmd, first: cut, count: rest, barrier: false },
-                        vk::Run { cmd: tail, first: 0, count: tail.n_steps(), barrier: true },
-                    ])?
-                } else {
-                    gpu.submit_runs(&[vk::Run { cmd: pf_cmd, first: cut, count: rest, barrier: false }])?
-                };
-                return Ok(s0 + s1);
+                let mut post = Vec::with_capacity(2);
+                post.push(vk::Run { cmd: pf_cmd, first: cut, count: rest, barrier: false });
+                if let Some(tail) = tail_cmd {
+                    post.push(vk::Run { cmd: tail, first: 0, count: tail.n_steps(), barrier: true });
+                }
+                let ple_buf = &self.bufs[self.i_pf_ple_emb];
+                return gpu.submit_runs_gated(&pre, &post, || prep(ple_buf));
             }
             prep(&self.bufs[self.i_pf_ple_emb])?;
         }
