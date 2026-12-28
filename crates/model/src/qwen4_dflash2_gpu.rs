@@ -214,6 +214,301 @@ pub fn discover_qwen4_dflash2(model_path: &Path, explicit_draft: Option<&Path>) 
     None
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) mod df2_nax {
+    use anyhow::{ensure, Result};
+    use kernels::qwen4::canonical_moe_fmt;
+    use quant::Canonical;
+    use std::sync::OnceLock;
+    use vk::{Buf, Gpu, Item, Pipe};
+
+    const SRC: &str = include_str!("../../vk/metal_shaders/qwen4_df2_nax.metal");
+
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    pub(crate) struct PcDf2Nax {
+        pub m: u32,
+        pub n: u32,
+        pub k: u32,
+        pub a3: u32,
+        pub a4: u32,
+        pub f0: f32,
+        pub f1: f32,
+    }
+
+    impl PcDf2Nax {
+        pub(crate) fn new(m: u32, n: u32, k: u32, a3: u32, a4: u32) -> Self {
+            Self { m, n, k, a3, a4, f0: 0.0, f1: 0.0 }
+        }
+    }
+
+    fn blob() -> &'static [u8] {
+        static BLOB: OnceLock<Vec<u8>> = OnceLock::new();
+        BLOB.get_or_init(|| {
+            let mut hdr = vec![0u8; 38];
+            hdr[0..4].copy_from_slice(b"LMTL");
+            hdr[4] = 8; // slots 0..7
+            hdr[5] = 30; // push buffer(30)
+            hdr[6] = 1; // native metal flags
+            for i in 0..8 {
+                hdr[8 + i] = i as u8;
+            }
+            hdr.extend_from_slice(SRC.as_bytes());
+            hdr
+        })
+    }
+
+    fn probe_height(gpu: &Gpu, height: u32) -> Result<bool> {
+        let a_vals: Vec<u16> = (0..height as usize * 16)
+            .map(|idx| {
+                let r = idx / 16;
+                let k = idx % 16;
+                half::f16::from_f32(1.0 + (r as f32) * 0.5 + (k as f32) * 0.0625).to_bits()
+            })
+            .collect();
+        let a_buf = gpu.alloc((a_vals.len() * 2) as u64)?;
+        gpu.write_buf(&a_buf, bytemuck::cast_slice(&a_vals))?;
+        let out_buf = gpu.alloc_readback((height as usize * 32 * 4) as u64)?;
+        let dummy = gpu.alloc(16)?;
+        let pipe = gpu.new_pipe_sg(
+            blob(),
+            &[&dummy, &dummy, &a_buf, &out_buf, &dummy, &dummy, &dummy, &dummy],
+            28,
+            32,
+            &[(0, 3), (1, 1), (2, height), (3, 4), (4, 0)],
+            32,
+        )?;
+        let pc = PcDf2Nax::new(32, height, 16, 0, 0);
+        gpu.run_items(&[Item::Dispatch3(&pipe, bytemuck::bytes_of(&pc), 1, 1, 1, false)], 1)?;
+        let mut got = vec![0.0f32; height as usize * 32];
+        gpu.read_buf(&out_buf, bytemuck::cast_slice_mut(&mut got))?;
+        let mut max_err = 0.0f32;
+        for r in 0..height as usize {
+            for c in 0..32usize {
+                let mut ref_v = 0.0f32;
+                for k in 0..16usize {
+                    let av = half::f16::from_bits(a_vals[r * 16 + k]).to_f32();
+                    let bv = half::f16::from_f32(1.0 + (c as f32) * 0.25 + (k as f32) * 0.125).to_f32();
+                    ref_v += av * bv;
+                }
+                max_err = max_err.max((got[r * 32 + c] - ref_v).abs());
+            }
+        }
+        Ok(max_err < 1e-2)
+    }
+
+    pub(crate) fn ok(gpu: &Gpu) -> bool {
+        if matches!(std::env::var("LUNATIC_DF2_KSPLIT").ok().as_deref(), Some("0" | "false" | "off")) {
+            return false;
+        }
+        static OK: OnceLock<bool> = OnceLock::new();
+        gpu.has_nax()
+            && *OK.get_or_init(|| {
+                [8u32, 16, 32]
+                    .into_iter()
+                    .all(|h| probe_height(gpu, h).unwrap_or(false))
+            })
+    }
+
+    pub(crate) fn has_h24(gpu: &Gpu) -> bool {
+        static H24: OnceLock<bool> = OnceLock::new();
+        ok(gpu) && *H24.get_or_init(|| probe_height(gpu, 24).unwrap_or(false))
+    }
+
+    pub(crate) fn supported(gpu: &Gpu, canon: Canonical, rows: u32, k: u32) -> bool {
+        ok(gpu)
+            && matches!(
+                canon,
+                Canonical::Iq4Xs
+                    | Canonical::Q4K
+                    | Canonical::Q5K
+                    | Canonical::Q6K
+                    | Canonical::Q8
+                    | Canonical::Bf16
+                    | Canonical::F16
+                    | Canonical::F32
+            )
+            && rows >= 32
+            && k % 256 == 0
+    }
+
+    #[inline]
+    pub(crate) fn height_for(gpu: &Gpu, n: u32) -> u32 {
+        if n <= 8 {
+            8
+        } else if n <= 16 {
+            16
+        } else if n <= 24 && has_h24(gpu) {
+            24
+        } else {
+            32
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pipe_mm(
+        gpu: &Gpu,
+        canon: Canonical,
+        height: u32,
+        splits: u32,
+        out_f16: bool,
+        codes: &Buf,
+        params: &Buf,
+        x: &Buf,
+        out: &Buf,
+        dummy: &Buf,
+    ) -> Result<Pipe> {
+        ensure!(matches!(height, 8 | 16 | 24 | 32) && matches!(splits, 4 | 8));
+        gpu.new_pipe_sg(
+            blob(),
+            &[codes, params, x, out, dummy, dummy, dummy, dummy],
+            28,
+            splits * 32,
+            &[
+                (0, 0),
+                (1, canonical_moe_fmt(canon)),
+                (2, height),
+                (3, splits),
+                (4, u32::from(out_f16)),
+            ],
+            32,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pipe_gate_up_swiglu(
+        gpu: &Gpu,
+        canon: Canonical,
+        height: u32,
+        gate_codes: &Buf,
+        gate_params: &Buf,
+        up_codes: &Buf,
+        up_params: &Buf,
+        x: &Buf,
+        out_f16: &Buf,
+        dummy: &Buf,
+    ) -> Result<Pipe> {
+        ensure!(matches!(height, 8 | 16 | 24 | 32));
+        gpu.new_pipe_sg(
+            blob(),
+            &[gate_codes, gate_params, up_codes, up_params, x, out_f16, dummy, dummy],
+            28,
+            8 * 32,
+            &[(0, 1), (1, canonical_moe_fmt(canon)), (2, height), (3, 8), (4, 1)],
+            32,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pipe_lm_topk(
+        gpu: &Gpu,
+        canon: Canonical,
+        height: u32,
+        splits: u32,
+        codes: &Buf,
+        params: &Buf,
+        x_prop: &Buf,
+        part_vals: &Buf,
+        part_ids: &Buf,
+        dummy: &Buf,
+    ) -> Result<Pipe> {
+        ensure!(matches!(height, 8 | 16 | 24 | 32) && matches!(splits, 4 | 8));
+        gpu.new_pipe_sg(
+            blob(),
+            &[codes, params, x_prop, part_vals, part_ids, dummy, dummy, dummy],
+            28,
+            splits * 32,
+            &[(0, 2), (1, canonical_moe_fmt(canon)), (2, height), (3, splits), (4, 0)],
+            32,
+        )
+    }
+
+    pub(crate) fn pipe_pack_prop(gpu: &Gpu, src: &Buf, dst: &Buf, dummy: &Buf) -> Result<Pipe> {
+        gpu.new_pipe_sg(
+            blob(),
+            &[src, dst, dummy, dummy, dummy, dummy, dummy, dummy],
+            28,
+            256,
+            &[(0, 4), (1, 1), (2, 8), (3, 4), (4, 0)],
+            32,
+        )
+    }
+
+    pub(crate) fn ring_split_supported(gpu: &Gpu, nh: usize, nkv: usize, hd: usize, bs: usize, win: usize) -> bool {
+        ok(gpu)
+            && nkv > 0
+            && nh % nkv == 0
+            && (nh / nkv) % 4 == 0
+            && hd == 128
+            && bs == 8
+            && win % 64 == 0
+    }
+
+    pub(crate) fn ring_partial_floats(nh: usize, nkv: usize, splits: u32) -> usize {
+        let total_groups = nkv * ((nh / nkv) / 4);
+        total_groups * splits as usize * 32 * (128 + 2)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pipe_ring_split(
+        gpu: &Gpu,
+        q_in: &Buf,
+        k_ring: &Buf,
+        v_ring: &Buf,
+        noise: &Buf,
+        partials: &Buf,
+        frame: &Buf,
+        dummy: &Buf,
+    ) -> Result<Pipe> {
+        gpu.new_pipe_sg(
+            blob(),
+            &[q_in, k_ring, v_ring, noise, partials, frame, dummy, dummy],
+            28,
+            256,
+            &[(0, 6), (1, 1), (2, 8), (3, 8), (4, 0)],
+            32,
+        )
+    }
+
+    pub(crate) fn pipe_ring_reduce(
+        gpu: &Gpu,
+        partials: &Buf,
+        out_f16: &Buf,
+        dummy: &Buf,
+    ) -> Result<Pipe> {
+        gpu.new_pipe_sg(
+            blob(),
+            &[partials, out_f16, dummy, dummy, dummy, dummy, dummy, dummy],
+            28,
+            256,
+            &[(0, 7), (1, 1), (2, 8), (3, 8), (4, 0)],
+            32,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pipe_conv(
+        gpu: &Gpu,
+        side: u32,
+        x: &Buf,
+        conv_base: &Buf,
+        dyn_k: &Buf,
+        res: &Buf,
+        norm_w: &Buf,
+        out_f16: &Buf,
+        dummy: &Buf,
+    ) -> Result<Pipe> {
+        gpu.new_pipe_sg(
+            blob(),
+            &[x, conv_base, dyn_k, res, norm_w, out_f16, dummy, dummy],
+            28,
+            256,
+            &[(0, 8), (1, 1), (2, 8), (3, 4), (4, side)],
+            32,
+        )
+    }
+}
+
 fn push_pipe(pipes: &mut Vec<Pipe>, p: Pipe) -> usize {
     pipes.push(p);
     pipes.len() - 1
@@ -568,6 +863,11 @@ pub struct Df2DraftTree {
     pub raw_probs: Vec<f32>,
     pub is_linear: bool,
     pub raw_pred_acc: f32,
+    /// Per-node raw conditional draft probability `q in [0, 1]` (or `NaN` for root / lookup nodes),
+    /// aligned with `tokens`, for [`crate::qwen4_spec::VerifyBudget::tree_labels`].
+    pub node_raw_probs: Vec<f32>,
+    /// Per-node acceptance cap `<= 1.0` (remaining probability mass under parent), aligned with `tokens`.
+    pub node_caps: Vec<f32>,
     /// Per-node normalized proposal distribution `q(· | node)` for exact multi-child tree rejection sampling.
     /// Empty when built deterministically (`T == 0` or `spec_reject == false`).
     pub proposals: Vec<NodeProposal>,
@@ -584,6 +884,8 @@ impl Df2DraftTree {
         self.anc_masks.clear();
         self.cum_probs.clear();
         self.raw_probs.clear();
+        self.node_raw_probs.clear();
+        self.node_caps.clear();
         self.proposals.clear();
         self.is_deterministic.clear();
         self.tokens.push(root_tok);
@@ -592,12 +894,21 @@ impl Df2DraftTree {
         self.anc_masks.push(1);
         self.cum_probs.push(1.0);
         self.raw_probs.push(1.0);
+        self.node_raw_probs.push(f32::NAN);
+        self.node_caps.push(1.0);
         self.is_linear = true;
         self.raw_pred_acc = 0.0;
     }
 
-    /// Append a node below node `parent`.
+    /// Append a node below node `parent` (marks raw draft probability as `NaN` so non-draft lookup rows
+    /// are excluded from [`crate::qwen4_spec::VerifyBudget`] calibration).
     pub fn push(&mut self, tok: u32, parent: u8, prob: f32, raw_prob: f32) {
+        self.push_with_meta(tok, parent, prob, raw_prob, f32::NAN, 1.0);
+    }
+
+    /// Append a node below node `parent` with explicit raw draft probability `node_raw_q` and `node_cap`
+    /// for online [`crate::qwen4_spec::VerifyBudget`] calibration.
+    pub fn push_with_meta(&mut self, tok: u32, parent: u8, prob: f32, raw_prob: f32, node_raw_q: f32, node_cap: f32) {
         let node = self.tokens.len();
         debug_assert!(node < 16, "Df2DraftTree supports at most 16 nodes");
         self.is_linear &= usize::from(parent) + 1 == node;
@@ -608,6 +919,21 @@ impl Df2DraftTree {
         self.anc_masks.push(self.anc_masks[usize::from(parent)] | (1u16 << node));
         self.cum_probs.push(prob);
         self.raw_probs.push(raw_prob);
+        self.node_raw_probs.push(node_raw_q);
+        self.node_caps.push(node_cap);
+    }
+
+    /// Extract [`crate::qwen4_spec::BudgetLabel`] observations from this verified tree given the accepted
+    /// node indices `accepted_path` (`> 0`) and `bonus_tok` returned by `verify_draft_tree`.
+    pub fn budget_labels(&self, accepted_path: &[usize], bonus_tok: u32) -> Vec<crate::qwen4_spec::BudgetLabel> {
+        crate::qwen4_spec::VerifyBudget::tree_labels(
+            &self.tokens,
+            &self.parents,
+            &self.node_raw_probs,
+            &self.node_caps,
+            accepted_path,
+            bonus_tok,
+        )
     }
 
     /// Keep the root and the first nodes, `len` in all. Every node comes after its parent, so this is a tree too.
@@ -618,6 +944,8 @@ impl Df2DraftTree {
         self.anc_masks.truncate(len);
         self.cum_probs.truncate(len);
         self.raw_probs.truncate(len);
+        self.node_raw_probs.truncate(len);
+        self.node_caps.truncate(len);
         if !self.proposals.is_empty() {
             self.proposals.truncate(len);
         }
@@ -680,6 +1008,17 @@ impl Df2DraftTree {
     }
 }
 
+/// In-flight asynchronous single-lane `commit + propose` GPU submission.
+///
+/// Must be consumed by [`Qwen4DFlash2Gpu::finish_propose_tree`] (or drained via
+/// [`Qwen4DFlash2Gpu::drain_pending_draft`]) before any subsequent DFlash-2 GPU submission or shortlist mutation.
+#[derive(Debug)]
+pub struct PendingDf2Draft {
+    ticket: vk::GpuCmdTicket,
+    sync_secs: f64,
+    anchor_tok: u32,
+}
+
 pub struct Qwen4DFlash2Gpu {
     pub cfg: Qwen4DFlash2Config,
     pub max_commit: usize,
@@ -702,11 +1041,15 @@ pub struct Qwen4DFlash2Gpu {
     p_enc_norm: usize,
     commit_layers: Vec<CommitLayerPipes>,
     // Pre-recorded single-submit `propose_block8` command buffer!
-    cmd_propose: RecordedCmd,
+    pub(crate) cmd_propose: RecordedCmd,
+    #[cfg(target_os = "macos")]
+    pub(crate) propose_labels: Vec<&'static str>,
     // Pre-recorded small-N (`1..=8`) verify tap-commit command buffers!
     cmd_commit_small: Vec<Option<RecordedCmd>>,
     // Pre-recorded interleaved commit+propose command buffers (`1..=bs`) on M5+ Metal.
-    cmd_propose_commit: Vec<Option<RecordedCmd>>,
+    pub(crate) cmd_propose_commit: Vec<Option<RecordedCmd>>,
+    #[cfg(target_os = "macos")]
+    pub(crate) propose_commit_labels: Vec<Vec<&'static str>>,
     // Key buffer indices in `keep`
     pub i_taps_f16: usize,
     i_commit_frame: usize,
@@ -1159,7 +1502,12 @@ impl Qwen4DFlash2Gpu {
         };
         let i_mask_emb = upload_f32(&mut keep, gpu, &mask_emb_f32)?;
         let i_blk_res = alloc_f32(&mut keep, gpu, bs * h)?;
-        let i_blk_norm_f16 = alloc_bytes(&mut keep, gpu, (bs * h * 2) as u64)?;
+        let i_blk_norm_f16 = alloc_bytes(&mut keep, gpu, ((bs + 1) * h * 2) as u64)?;
+        let i_blk_norm_prop = {
+            let sub = gpu.subview(&keep[i_blk_norm_f16], (h * 2) as u64, (bs * h * 2) as u64)?;
+            keep.push(sub);
+            keep.len() - 1
+        };
         let i_blk_conv_f16 = alloc_bytes(&mut keep, gpu, (bs * h * 2) as u64)?;
         let i_blk_dyn = alloc_f32(&mut keep, gpu, bs * dyn_dim)?;
         let i_blk_q = alloc_f32(&mut keep, gpu, bs * q_dim)?;
@@ -1167,6 +1515,24 @@ impl Qwen4DFlash2Gpu {
         let i_blk_v = alloc_f32(&mut keep, gpu, bs * kv_dim)?;
         let i_blk_kv_noise = alloc_bytes(&mut keep, gpu, (2 * bs * kv_dim * 2) as u64)?;
         let i_blk_attn_f16 = alloc_bytes(&mut keep, gpu, (bs * q_dim * 2) as u64)?;
+        #[cfg(target_os = "macos")]
+        let ring_split_1l: u32 = if df2_nax::ring_split_supported(gpu, nh, nkv, hd, bs, win) && !flint && !xe_glimmer {
+            8
+        } else {
+            0
+        };
+        #[cfg(not(target_os = "macos"))]
+        let ring_split_1l: u32 = 0;
+        let i_ring_partials = if ring_split_1l > 0 {
+            #[cfg(target_os = "macos")]
+            {
+                alloc_f32(&mut keep, gpu, df2_nax::ring_partial_floats(nh, nkv, ring_split_1l))?
+            }
+            #[cfg(not(target_os = "macos"))]
+            i_dummy
+        } else {
+            i_dummy
+        };
         let i_blk_sub_f32 = alloc_f32(&mut keep, gpu, bs * h)?;
         let i_blk_gate = alloc_f32(&mut keep, gpu, bs * inter)?;
         let i_blk_up = alloc_f32(&mut keep, gpu, bs * inter)?;
@@ -1179,7 +1545,15 @@ impl Qwen4DFlash2Gpu {
         let i_top_vals = alloc_f32(&mut keep, gpu, steps * top_k)?;
         let i_top_ids = alloc_f32(&mut keep, gpu, steps * top_k)?;
         let topk_parts: u32 = if sl_len >= 4096 {
-            ((sl_len.div_ceil(2048)) as u32).clamp(16, 128)
+            #[cfg(target_os = "macos")]
+            let use_df2_nax = df2_nax::ok(gpu) && !flint && !xe_glimmer;
+            #[cfg(not(target_os = "macos"))]
+            let use_df2_nax = false;
+            if use_df2_nax {
+                ((sl_len.div_ceil(512)) as u32).clamp(16, 128)
+            } else {
+                ((sl_len.div_ceil(2048)) as u32).clamp(16, 128)
+            }
         } else {
             0
         };
@@ -1525,9 +1899,11 @@ impl Qwen4DFlash2Gpu {
             && gpu.has_nax()
             && !matches!(std::env::var("LUNATIC_DFLASH2_SINGLE_NAX").ok().as_deref(), Some("0" | "false" | "off"));
         let mut used_single_nax = false;
-        let (cmd_propose, cmd_propose_commit) = {
+        let mut used_fused_nax = false;
+        let (cmd_propose, cmd_propose_commit, propose_labels, propose_commit_labels) = {
             let mut pushes: Vec<Vec<u8>> = Vec::with_capacity(96);
             let mut meta: Vec<(usize, u32, u32, u32, bool)> = Vec::with_capacity(96);
+            let mut labels: Vec<&'static str> = Vec::with_capacity(96);
             let bn = bs.next_power_of_two().max(if cfg!(target_os = "macos") { 8 } else { 16 }) as u32;
             // Apple7..9 (M1-M4): `32x8` (`BK=64`) hits the 4-WG/core software-pipelined register-prefetch kernel;
             // Apple10+  (M5+):   64 rows (`SUB_M=16`) unlock hardware NAX `matmul2d` on the LM head (`mm8_tile_rows`
@@ -1550,6 +1926,8 @@ impl Qwen4DFlash2Gpu {
             let mut add_mm8 = |pipes: &mut Vec<Pipe>,
                                pushes: &mut Vec<Vec<u8>>,
                                meta: &mut Vec<(usize, u32, u32, u32, bool)>,
+                               labels: &mut Vec<&'static str>,
+                               label: &'static str,
                                w: &Df2W,
                                x_idx: usize,
                                y_idx: usize,
@@ -1581,6 +1959,7 @@ impl Qwen4DFlash2Gpu {
                             );
                             pushes.push(q4_op_push(Q4_OP_F16_TO_Q8, w.k, 0, 0, 0, 0, 0.0, 0.0));
                             meta.push((pq, w.k / 256, bs32, 1, bar));
+                            labels.push("f16_to_q8");
                             last_q8_src = Some((x_idx, w.k));
                             true
                         } else {
@@ -1604,6 +1983,7 @@ impl Qwen4DFlash2Gpu {
                         );
                         pushes.push(bytemuck::bytes_of(&kernels::PcL4t { n_rows: w.rows, n_blocks: nb }).to_vec());
                         meta.push((p, w.rows.div_ceil(8), 1, 1, mm_bar));
+                        labels.push(label);
                         return Ok(());
                     }
                 }
@@ -1631,6 +2011,7 @@ impl Qwen4DFlash2Gpu {
                                 );
                                 pushes.push(q4_op_push(Q4_OP_F16_TO_Q8, w.k, has_asum, 0, 0, 0, 0.0, 0.0));
                                 meta.push((pq, w.k / 256, bs32, 1, bar));
+                                labels.push("f16_to_q8");
                                 last_q8_src = Some((x_idx, w.k));
                                 true
                             } else {
@@ -1657,6 +2038,7 @@ impl Qwen4DFlash2Gpu {
                             let pc = kernels::PcL4t { n_rows: w.rows, n_blocks: nb };
                             pushes.push(bytemuck::bytes_of(&pc).to_vec());
                             meta.push((p, w.rows.div_ceil(8 * nr), 1, 1, mm_bar));
+                            labels.push(label);
                             return Ok(());
                         }
                     }
@@ -1681,11 +2063,41 @@ impl Qwen4DFlash2Gpu {
                     );
                     pushes.push(q4_op_push(Q4_OP_GEMV_BF16, w.rows, w.k, 0, is_f16, 1, 0.0, 0.0));
                     meta.push((p, w.rows.div_ceil(16), 1, 1, bar));
+                    labels.push(label);
                     return Ok(());
                 }
-                // On Apple10+ (M5+) Metal, large-M (`rows >= 4096`: `ffn_gate`, `ffn_up`) F16-input projections
-                // run ~1.4x faster on `pipe_q4_mm_prefill_nax_opt(sgs=2)` than `pipe_q4_mm(32x8)` (`543 us` vs `753 us`
-                // across 5 layers), while smaller-M (`conv_proj` 512) and long-K (`w_down` 2048x6144) stay faster on `32x8`.
+                // On Apple10+ (M5+) Metal, prefer our dedicated K-split `qwen4_df2_nax.metal` (`HEIGHT=8`, `SPLITS=8`,
+                // direct device `half` tensor for A, zero K-loop TG barriers) over both `pipe_q4_mm(32x8)` and
+                // `pipe_q4_mm_prefill_nax_opt`.
+                #[cfg(target_os = "macos")]
+                if enable_single_nax
+                    && bs32 <= 8
+                    && df2_nax::supported(gpu, w.canon, w.rows, w.k)
+                {
+                    let splits = 8u32;
+                    let p = push_pipe(
+                        pipes,
+                        df2_nax::pipe_mm(
+                            gpu,
+                            w.canon,
+                            8,
+                            splits,
+                            false,
+                            &keep[w.ci],
+                            &keep[w.pi],
+                            &keep[x_idx],
+                            &keep[y_idx],
+                            &keep[i_dummy],
+                        )?,
+                    );
+                    let pc = df2_nax::PcDf2Nax::new(w.rows, bs32, w.k, 0, 0);
+                    pushes.push(bytemuck::bytes_of(&pc).to_vec());
+                    meta.push((p, w.rows.div_ceil(32), 1, 1, bar));
+                    labels.push(label);
+                    used_single_nax = true;
+                    return Ok(());
+                }
+                // Fallback on Apple10+ (M5+) Metal when `LUNATIC_DF2_KSPLIT=0`: large-M (`rows >= 4096`) on prefill NAX.
                 if enable_single_nax
                     && w.rows >= 4096
                     && mm_prefill_nax_supported(gpu, w.canon, 0, w.rows, w.k, 1)
@@ -1710,6 +2122,7 @@ impl Qwen4DFlash2Gpu {
                     let pc = PcQ4Mm { m: w.rows, n: bs32, k: w.k, split_k: 1, hc: 1 };
                     pushes.push(bytemuck::bytes_of(&pc).to_vec());
                     meta.push((p, w.rows.div_ceil(sgs * 32), bs32.div_ceil(PREFILL_NAX_TOKENS), 1, bar));
+                    labels.push(label);
                     used_single_nax = true;
                     return Ok(());
                 }
@@ -1725,6 +2138,7 @@ impl Qwen4DFlash2Gpu {
                 let pc = PcQ4Mm { m: w.rows, n: bs32, k: w.k, split_k: 1, hc: 1 };
                 pushes.push(bytemuck::bytes_of(&pc).to_vec());
                 meta.push((p, w.rows.div_ceil(eff_bm), bs32.div_ceil(bn), 1, bar));
+                labels.push(label);
                 Ok(())
             };
 
@@ -1745,6 +2159,7 @@ impl Qwen4DFlash2Gpu {
             );
             pushes.push(q4_op_push(Q4_OP_DF2_INIT_BLOCK, h as u32, 0, 0, 0, 0, cfg.rms_eps, 0.0));
             meta.push((p_init, bs32, 1, 1, false));
+            labels.push("init_block");
             let idx_after_init = meta.len();
             let mut idx_after_ac_proj = Vec::with_capacity(lws.len());
             let mut idx_after_ac0 = Vec::with_capacity(lws.len());
@@ -1753,39 +2168,72 @@ impl Qwen4DFlash2Gpu {
 
             for (il, lw) in lws.iter().enumerate() {
                 // 2a. attn_conv_proj -> DF2_CONV(side=0)
-                add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_attn_conv_proj, i_blk_norm_f16, i_blk_dyn, true)?;
+                add_mm8(&mut pipes, &mut pushes, &mut meta, &mut labels, "attn_conv_proj", &lw.w_attn_conv_proj, i_blk_norm_f16, i_blk_dyn, true)?;
                 idx_after_ac_proj.push(meta.len());
-                let p_ac0 = push_pipe(
-                    &mut pipes,
-                    pipe_q4_op(
-                        gpu,
+                #[cfg(target_os = "macos")]
+                let fast_conv = enable_single_nax
+                    && df2_nax::ok(gpu)
+                    && cfg.conv_kernel == 2
+                    && cfg.conv_group_size == 16
+                    && h % 16 == 0;
+                #[cfg(not(target_os = "macos"))]
+                let fast_conv = false;
+                if fast_conv {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let p_ac0 = push_pipe(
+                            &mut pipes,
+                            df2_nax::pipe_conv(
+                                gpu,
+                                0,
+                                &keep[i_blk_norm_f16],
+                                &keep[lw.i_attn_conv_base],
+                                &keep[i_blk_dyn],
+                                &keep[i_blk_res],
+                                &keep[i_dummy],
+                                &keep[i_blk_conv_f16],
+                                &keep[i_dummy],
+                            )?,
+                        );
+                        let pc = df2_nax::PcDf2Nax { m: h as u32, n: bs32, k: bs32, a3: 16, a4: 0, f0: cfg.rms_eps, f1: 0.0 };
+                        pushes.push(bytemuck::bytes_of(&pc).to_vec());
+                        meta.push((p_ac0, bs32, 1, 1, true));
+                        labels.push("conv_in");
+                    }
+                } else {
+                    let p_ac0 = push_pipe(
+                        &mut pipes,
+                        pipe_q4_op(
+                            gpu,
+                            Q4_OP_DF2_CONV,
+                            1,
+                            &keep[i_blk_norm_f16],
+                            &keep[lw.i_attn_conv_base],
+                            &keep[i_blk_dyn],
+                            &keep[i_blk_res],
+                            &keep[i_dummy],
+                            &keep[i_blk_conv_f16],
+                        )?,
+                    );
+                    pushes.push(q4_op_push(
                         Q4_OP_DF2_CONV,
-                        1,
-                        &keep[i_blk_norm_f16],
-                        &keep[lw.i_attn_conv_base],
-                        &keep[i_blk_dyn],
-                        &keep[i_blk_res],
-                        &keep[i_dummy],
-                        &keep[i_blk_conv_f16],
-                    )?,
-                );
-                pushes.push(q4_op_push(
-                    Q4_OP_DF2_CONV,
-                    h as u32,
-                    cfg.conv_kernel as u32,
-                    cfg.conv_group_size as u32,
-                    0,
-                    0,
-                    cfg.rms_eps,
-                    0.0,
-                ));
-                meta.push((p_ac0, bs32, 1, 1, true));
+                        h as u32,
+                        cfg.conv_kernel as u32,
+                        cfg.conv_group_size as u32,
+                        0,
+                        0,
+                        cfg.rms_eps,
+                        0.0,
+                    ));
+                    meta.push((p_ac0, bs32, 1, 1, true));
+                    labels.push("conv_in");
+                }
                 idx_after_ac0.push(meta.len());
 
                 // 2b. Q, K, V in parallel -> DF2_ATTN_PREP -> DF2_ATTN_RING -> o_proj -> DF2_CONV(side=1, +res, +ffn_norm)
-                add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_q, i_blk_conv_f16, i_blk_q, true)?;
-                add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_k, i_blk_conv_f16, i_blk_k, false)?;
-                add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_v, i_blk_conv_f16, i_blk_v, false)?;
+                add_mm8(&mut pipes, &mut pushes, &mut meta, &mut labels, "w_q", &lw.w_q, i_blk_conv_f16, i_blk_q, true)?;
+                add_mm8(&mut pipes, &mut pushes, &mut meta, &mut labels, "w_k", &lw.w_k, i_blk_conv_f16, i_blk_k, false)?;
+                add_mm8(&mut pipes, &mut pushes, &mut meta, &mut labels, "w_v", &lw.w_v, i_blk_conv_f16, i_blk_v, false)?;
                 idx_after_qkv.push(meta.len());
 
                 let p_ap = push_pipe(
@@ -1813,159 +2261,315 @@ impl Qwen4DFlash2Gpu {
                     cfg.rope_base,
                 ));
                 meta.push((p_ap, (nh + nkv) as u32, bs32, 1, true));
+                labels.push("attn_prep");
                 idx_after_ap.push(meta.len());
 
-                let use_ring_nax =
-                    kernels::qwen4::df2_attn_ring_nax_supported(gpu, nh as u32, nkv as u32, hd as u32);
-                let split_ring = cfg!(target_os = "macos")
-                    || ((flint || xe_glimmer) && cfg!(target_os = "linux") && gpu.coopmat.f16_m == 8);
-                let p_ar = push_pipe(
-                    &mut pipes,
-                    if use_ring_nax {
-                        // Variant 1 (`ROW_TILE=1`) maximizes 1-lane occupancy on 20-core M5 Pro (2.51x faster).
-                        kernels::qwen4::pipe_q4_df2_attn_ring_nax_variant(
-                            gpu,
-                            1,
-                            &keep[i_blk_q],
-                            &keep[k_ring_idxs[il]],
-                            &keep[v_ring_idxs[il]],
-                            &keep[i_blk_kv_noise],
-                            &keep[i_blk_attn_f16],
-                            &keep[i_propose_frame],
-                        )?
+                if ring_split_1l > 0 && enable_single_nax {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let p_rs = push_pipe(
+                            &mut pipes,
+                            df2_nax::pipe_ring_split(
+                                gpu,
+                                &keep[i_blk_q],
+                                &keep[k_ring_idxs[il]],
+                                &keep[v_ring_idxs[il]],
+                                &keep[i_blk_kv_noise],
+                                &keep[i_ring_partials],
+                                &keep[i_propose_frame],
+                                &keep[i_dummy],
+                            )?,
+                        );
+                        let pc_rs = df2_nax::PcDf2Nax {
+                            m: nh as u32,
+                            n: nkv as u32,
+                            k: win as u32,
+                            a3: bs32,
+                            a4: ring_split_1l,
+                            f0: if noncausal { 1.0 } else { 0.0 },
+                            f1: 0.0,
+                        };
+                        let q_groups = (nkv * ((nh / nkv) / 4)) as u32;
+                        pushes.push(bytemuck::bytes_of(&pc_rs).to_vec());
+                        meta.push((p_rs, q_groups, ring_split_1l, 1, true));
+                        labels.push("attn_ring_split");
+
+                        let p_rr = push_pipe(
+                            &mut pipes,
+                            df2_nax::pipe_ring_reduce(
+                                gpu,
+                                &keep[i_ring_partials],
+                                &keep[i_blk_attn_f16],
+                                &keep[i_dummy],
+                            )?,
+                        );
+                        pushes.push(bytemuck::bytes_of(&pc_rs).to_vec());
+                        meta.push((p_rr, q_groups, 1, 1, true));
+                        labels.push("attn_ring_red");
+                    }
+                } else {
+                    let use_ring_nax =
+                        kernels::qwen4::df2_attn_ring_nax_supported(gpu, nh as u32, nkv as u32, hd as u32);
+                    let split_ring = cfg!(target_os = "macos")
+                        || ((flint || xe_glimmer) && cfg!(target_os = "linux") && gpu.coopmat.f16_m == 8);
+                    let p_ar = push_pipe(
+                        &mut pipes,
+                        if use_ring_nax {
+                            // Variant 1 (`ROW_TILE=1`) maximizes 1-lane occupancy on 20-core M5 Pro (2.51x faster).
+                            kernels::qwen4::pipe_q4_df2_attn_ring_nax_variant(
+                                gpu,
+                                1,
+                                &keep[i_blk_q],
+                                &keep[k_ring_idxs[il]],
+                                &keep[v_ring_idxs[il]],
+                                &keep[i_blk_kv_noise],
+                                &keep[i_blk_attn_f16],
+                                &keep[i_propose_frame],
+                            )?
+                        } else {
+                            pipe_q4_op(
+                                gpu,
+                                Q4_OP_DF2_ATTN_RING,
+                                if split_ring { 8 } else { 1 },
+                                &keep[i_blk_q],
+                                &keep[k_ring_idxs[il]],
+                                &keep[v_ring_idxs[il]],
+                                &keep[i_blk_kv_noise],
+                                &keep[i_blk_attn_f16],
+                                &keep[i_propose_frame],
+                            )?
+                        },
+                    );
+                    pushes.push(q4_op_push(
+                        Q4_OP_DF2_ATTN_RING,
+                        nh as u32,
+                        nkv as u32,
+                        hd as u32,
+                        win as u32,
+                        bs32,
+                        if noncausal { 1.0 } else { 0.0 },
+                        0.0,
+                    ));
+                    let (ar_gx, ar_gy) = if use_ring_nax {
+                        kernels::qwen4::df2_attn_ring_nax_grid_for(nh as u32, nkv as u32, bs32, 1)
                     } else {
+                        ((if split_ring { nh } else { nkv }) as u32, bs32)
+                    };
+                    meta.push((p_ar, ar_gx, ar_gy, 1, true));
+                    labels.push("attn_ring");
+                }
+
+                add_mm8(&mut pipes, &mut pushes, &mut meta, &mut labels, "w_out", &lw.w_out, i_blk_attn_f16, i_blk_sub_f32, true)?;
+                if fast_conv {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let p_ac1 = push_pipe(
+                            &mut pipes,
+                            df2_nax::pipe_conv(
+                                gpu,
+                                1,
+                                &keep[i_blk_sub_f32],
+                                &keep[lw.i_attn_conv_base],
+                                &keep[i_blk_dyn],
+                                &keep[i_blk_res],
+                                &keep[lw.i_ffn_norm],
+                                &keep[i_blk_norm_f16],
+                                &keep[i_dummy],
+                            )?,
+                        );
+                        let pc = df2_nax::PcDf2Nax { m: h as u32, n: bs32, k: bs32, a3: 16, a4: 0, f0: cfg.rms_eps, f1: 0.0 };
+                        pushes.push(bytemuck::bytes_of(&pc).to_vec());
+                        meta.push((p_ac1, bs32, 1, 1, true));
+                        labels.push("conv_out");
+                    }
+                } else {
+                    let p_ac1 = push_pipe(
+                        &mut pipes,
                         pipe_q4_op(
                             gpu,
-                            Q4_OP_DF2_ATTN_RING,
-                            if split_ring { 8 } else { 1 },
-                            &keep[i_blk_q],
-                            &keep[k_ring_idxs[il]],
-                            &keep[v_ring_idxs[il]],
-                            &keep[i_blk_kv_noise],
-                            &keep[i_blk_attn_f16],
-                            &keep[i_propose_frame],
-                        )?
-                    },
-                );
-                pushes.push(q4_op_push(
-                    Q4_OP_DF2_ATTN_RING,
-                    nh as u32,
-                    nkv as u32,
-                    hd as u32,
-                    win as u32,
-                    bs32,
-                    if noncausal { 1.0 } else { 0.0 },
-                    0.0,
-                ));
-                let (ar_gx, ar_gy) = if use_ring_nax {
-                    kernels::qwen4::df2_attn_ring_nax_grid_for(nh as u32, nkv as u32, bs32, 1)
-                } else {
-                    ((if split_ring { nh } else { nkv }) as u32, bs32)
-                };
-                meta.push((p_ar, ar_gx, ar_gy, 1, true));
-
-                add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_out, i_blk_attn_f16, i_blk_sub_f32, true)?;
-                let p_ac1 = push_pipe(
-                    &mut pipes,
-                    pipe_q4_op(
-                        gpu,
+                            Q4_OP_DF2_CONV,
+                            1,
+                            &keep[i_blk_sub_f32],
+                            &keep[lw.i_attn_conv_base],
+                            &keep[i_blk_dyn],
+                            &keep[i_blk_res],
+                            &keep[lw.i_ffn_norm],
+                            &keep[i_blk_norm_f16],
+                        )?,
+                    );
+                    pushes.push(q4_op_push(
                         Q4_OP_DF2_CONV,
+                        h as u32,
+                        cfg.conv_kernel as u32,
+                        cfg.conv_group_size as u32,
                         1,
-                        &keep[i_blk_sub_f32],
-                        &keep[lw.i_attn_conv_base],
-                        &keep[i_blk_dyn],
-                        &keep[i_blk_res],
-                        &keep[lw.i_ffn_norm],
-                        &keep[i_blk_norm_f16],
-                    )?,
-                );
-                pushes.push(q4_op_push(
-                    Q4_OP_DF2_CONV,
-                    h as u32,
-                    cfg.conv_kernel as u32,
-                    cfg.conv_group_size as u32,
-                    1,
-                    1,
-                    cfg.rms_eps,
-                    0.0,
-                ));
-                meta.push((p_ac1, bs32, 1, 1, true));
+                        1,
+                        cfg.rms_eps,
+                        0.0,
+                    ));
+                    meta.push((p_ac1, bs32, 1, 1, true));
+                    labels.push("conv_out");
+                }
 
                 // 2c. ffn_conv_proj -> DF2_CONV(side=0) -> ffn_gate + ffn_up -> SwiGLU -> ffn_down -> DF2_CONV(side=1, +res, +next_norm)
-                add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_ffn_conv_proj, i_blk_norm_f16, i_blk_dyn, true)?;
-                let p_mc0 = push_pipe(
-                    &mut pipes,
-                    pipe_q4_op(
-                        gpu,
+                add_mm8(&mut pipes, &mut pushes, &mut meta, &mut labels, "ffn_conv_proj", &lw.w_ffn_conv_proj, i_blk_norm_f16, i_blk_dyn, true)?;
+                if fast_conv {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let p_mc0 = push_pipe(
+                            &mut pipes,
+                            df2_nax::pipe_conv(
+                                gpu,
+                                0,
+                                &keep[i_blk_norm_f16],
+                                &keep[lw.i_ffn_conv_base],
+                                &keep[i_blk_dyn],
+                                &keep[i_blk_res],
+                                &keep[i_dummy],
+                                &keep[i_blk_conv_f16],
+                                &keep[i_dummy],
+                            )?,
+                        );
+                        let pc = df2_nax::PcDf2Nax { m: h as u32, n: bs32, k: bs32, a3: 16, a4: 0, f0: cfg.rms_eps, f1: 0.0 };
+                        pushes.push(bytemuck::bytes_of(&pc).to_vec());
+                        meta.push((p_mc0, bs32, 1, 1, true));
+                        labels.push("conv_in");
+                    }
+                } else {
+                    let p_mc0 = push_pipe(
+                        &mut pipes,
+                        pipe_q4_op(
+                            gpu,
+                            Q4_OP_DF2_CONV,
+                            1,
+                            &keep[i_blk_norm_f16],
+                            &keep[lw.i_ffn_conv_base],
+                            &keep[i_blk_dyn],
+                            &keep[i_blk_res],
+                            &keep[i_dummy],
+                            &keep[i_blk_conv_f16],
+                        )?,
+                    );
+                    pushes.push(q4_op_push(
                         Q4_OP_DF2_CONV,
-                        1,
-                        &keep[i_blk_norm_f16],
-                        &keep[lw.i_ffn_conv_base],
-                        &keep[i_blk_dyn],
-                        &keep[i_blk_res],
-                        &keep[i_dummy],
-                        &keep[i_blk_conv_f16],
-                    )?,
-                );
-                pushes.push(q4_op_push(
-                    Q4_OP_DF2_CONV,
-                    h as u32,
-                    cfg.conv_kernel as u32,
-                    cfg.conv_group_size as u32,
-                    0,
-                    0,
-                    cfg.rms_eps,
-                    0.0,
-                ));
-                meta.push((p_mc0, bs32, 1, 1, true));
+                        h as u32,
+                        cfg.conv_kernel as u32,
+                        cfg.conv_group_size as u32,
+                        0,
+                        0,
+                        cfg.rms_eps,
+                        0.0,
+                    ));
+                    meta.push((p_mc0, bs32, 1, 1, true));
+                    labels.push("conv_in");
+                }
 
-                add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_gate, i_blk_conv_f16, i_blk_gate, true)?;
-                add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_up, i_blk_conv_f16, i_blk_up, false)?;
-                let p_sw = push_pipe(
-                    &mut pipes,
-                    pipe_q4_op(
-                        gpu,
-                        Q4_OP_DF2_SWIGLU_F16,
-                        1,
-                        &keep[i_blk_gate],
-                        &keep[i_blk_up],
-                        &keep[i_blk_mid_f16],
-                        &keep[i_dummy],
-                        &keep[i_dummy],
-                        &keep[i_dummy],
-                    )?,
-                );
-                let n_pairs = ((bs * inter) / 2) as u32;
-                pushes.push(q4_op_push(Q4_OP_DF2_SWIGLU_F16, n_pairs, 0, 0, 0, 0, 0.0, 0.0));
-                meta.push((p_sw, n_pairs.div_ceil(256), 1, 1, true));
+                #[cfg(target_os = "macos")]
+                let fused_gu = enable_single_nax
+                    && bs32 <= 8
+                    && lw.w_gate.canon == lw.w_up.canon
+                    && df2_nax::supported(gpu, lw.w_gate.canon, lw.w_gate.rows, lw.w_gate.k);
+                #[cfg(not(target_os = "macos"))]
+                let fused_gu = false;
+                if fused_gu {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let p_gu = push_pipe(
+                            &mut pipes,
+                            df2_nax::pipe_gate_up_swiglu(
+                                gpu,
+                                lw.w_gate.canon,
+                                8,
+                                &keep[lw.w_gate.ci],
+                                &keep[lw.w_gate.pi],
+                                &keep[lw.w_up.ci],
+                                &keep[lw.w_up.pi],
+                                &keep[i_blk_conv_f16],
+                                &keep[i_blk_mid_f16],
+                                &keep[i_dummy],
+                            )?,
+                        );
+                        let pc = df2_nax::PcDf2Nax::new(lw.w_gate.rows, bs32, lw.w_gate.k, 0, 0);
+                        pushes.push(bytemuck::bytes_of(&pc).to_vec());
+                        meta.push((p_gu, lw.w_gate.rows.div_ceil(32), 1, 1, true));
+                        labels.push("gate_up_swiglu");
+                        used_fused_nax = true;
+                    }
+                } else {
+                    add_mm8(&mut pipes, &mut pushes, &mut meta, &mut labels, "w_gate", &lw.w_gate, i_blk_conv_f16, i_blk_gate, true)?;
+                    add_mm8(&mut pipes, &mut pushes, &mut meta, &mut labels, "w_up", &lw.w_up, i_blk_conv_f16, i_blk_up, false)?;
+                    let p_sw = push_pipe(
+                        &mut pipes,
+                        pipe_q4_op(
+                            gpu,
+                            Q4_OP_DF2_SWIGLU_F16,
+                            1,
+                            &keep[i_blk_gate],
+                            &keep[i_blk_up],
+                            &keep[i_blk_mid_f16],
+                            &keep[i_dummy],
+                            &keep[i_dummy],
+                            &keep[i_dummy],
+                        )?,
+                    );
+                    let n_pairs = ((bs * inter) / 2) as u32;
+                    pushes.push(q4_op_push(Q4_OP_DF2_SWIGLU_F16, n_pairs, 0, 0, 0, 0, 0.0, 0.0));
+                    meta.push((p_sw, n_pairs.div_ceil(256), 1, 1, true));
+                    labels.push("swiglu");
+                }
 
-                add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_down, i_blk_mid_f16, i_blk_sub_f32, true)?;
+                add_mm8(&mut pipes, &mut pushes, &mut meta, &mut labels, "w_down", &lw.w_down, i_blk_mid_f16, i_blk_sub_f32, true)?;
                 let i_next_norm = if il + 1 < lws.len() { lws[il + 1].i_attn_norm } else { i_out_norm };
-                let p_mc1 = push_pipe(
-                    &mut pipes,
-                    pipe_q4_op(
-                        gpu,
+                if fast_conv {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let p_mc1 = push_pipe(
+                            &mut pipes,
+                            df2_nax::pipe_conv(
+                                gpu,
+                                1,
+                                &keep[i_blk_sub_f32],
+                                &keep[lw.i_ffn_conv_base],
+                                &keep[i_blk_dyn],
+                                &keep[i_blk_res],
+                                &keep[i_next_norm],
+                                &keep[i_blk_norm_f16],
+                                &keep[i_dummy],
+                            )?,
+                        );
+                        let pc = df2_nax::PcDf2Nax { m: h as u32, n: bs32, k: bs32, a3: 16, a4: 0, f0: cfg.rms_eps, f1: 0.0 };
+                        pushes.push(bytemuck::bytes_of(&pc).to_vec());
+                        meta.push((p_mc1, bs32, 1, 1, true));
+                        labels.push("conv_out");
+                    }
+                } else {
+                    let p_mc1 = push_pipe(
+                        &mut pipes,
+                        pipe_q4_op(
+                            gpu,
+                            Q4_OP_DF2_CONV,
+                            1,
+                            &keep[i_blk_sub_f32],
+                            &keep[lw.i_ffn_conv_base],
+                            &keep[i_blk_dyn],
+                            &keep[i_blk_res],
+                            &keep[i_next_norm],
+                            &keep[i_blk_norm_f16],
+                        )?,
+                    );
+                    pushes.push(q4_op_push(
                         Q4_OP_DF2_CONV,
+                        h as u32,
+                        cfg.conv_kernel as u32,
+                        cfg.conv_group_size as u32,
                         1,
-                        &keep[i_blk_sub_f32],
-                        &keep[lw.i_ffn_conv_base],
-                        &keep[i_blk_dyn],
-                        &keep[i_blk_res],
-                        &keep[i_next_norm],
-                        &keep[i_blk_norm_f16],
-                    )?,
-                );
-                pushes.push(q4_op_push(
-                    Q4_OP_DF2_CONV,
-                    h as u32,
-                    cfg.conv_kernel as u32,
-                    cfg.conv_group_size as u32,
-                    1,
-                    1,
-                    cfg.rms_eps,
-                    0.0,
-                ));
-                meta.push((p_mc1, bs32, 1, 1, true));
+                        1,
+                        cfg.rms_eps,
+                        0.0,
+                    ));
+                    meta.push((p_mc1, bs32, 1, 1, true));
+                    labels.push("conv_out");
+                }
             }
 
             // 3. `selector_hidden` + Shortlist LM head in parallel -> TOPK16 on proposal rows `1..bs`!
@@ -1974,8 +2578,47 @@ impl Qwen4DFlash2Gpu {
                 && bs32 == 8
                 && h % 32 == 0
                 && sl_len >= 64;
-            if metal_q8_lm {
-                add_mm8(&mut pipes, &mut pushes, &mut meta, &w_sel_h, i_blk_norm_f16, i_sel_h_out, true)?;
+            #[cfg(target_os = "macos")]
+            let fused_lm_topk = enable_single_nax
+                && !metal_q8_lm
+                && bs32 == 8
+                && topk_parts > 0
+                && df2_nax::supported(gpu, lm_canon, sl_len as u32, h as u32);
+            #[cfg(not(target_os = "macos"))]
+            let fused_lm_topk = false;
+
+            if fused_lm_topk {
+                #[cfg(target_os = "macos")]
+                {
+                    let p_lm = push_pipe(
+                        &mut pipes,
+                        df2_nax::pipe_lm_topk(
+                            gpu,
+                            lm_canon,
+                            8,
+                            4,
+                            &keep[i_lm_codes],
+                            &keep[i_lm_params],
+                            &keep[i_blk_norm_prop],
+                            &keep[i_topk_pvals],
+                            &keep[i_topk_pids],
+                            &keep[i_dummy],
+                        )?,
+                    );
+                    let pc_lm = df2_nax::PcDf2Nax::new(
+                        sl_len as u32,
+                        steps as u32,
+                        h as u32,
+                        topk_parts,
+                        steps as u32,
+                    );
+                    pushes.push(bytemuck::bytes_of(&pc_lm).to_vec());
+                    meta.push((p_lm, topk_parts, 1, 1, true));
+                    labels.push("lm_head_topk");
+                    used_fused_nax = true;
+                }
+            } else if metal_q8_lm {
+                add_mm8(&mut pipes, &mut pushes, &mut meta, &mut labels, "sel_h", &w_sel_h, i_blk_norm_f16, i_sel_h_out, true)?;
                 let w_sel_wrote_q8 = !gpu.has_nax()
                     && bs32 <= 8
                     && w_sel_h.rows <= 1024
@@ -1998,6 +2641,7 @@ impl Qwen4DFlash2Gpu {
                     );
                     pushes.push(q4_op_push(Q4_OP_F16_TO_Q8, h as u32, 0, 0, 0, 0, 0.0, 0.0));
                     meta.push((pq, (h / 256) as u32, bs32, 1, false));
+                    labels.push("lm_f16_to_q8");
                     true
                 } else {
                     false
@@ -2045,6 +2689,7 @@ impl Qwen4DFlash2Gpu {
                 };
                 pushes.push(bytemuck::bytes_of(&pc_lm).to_vec());
                 meta.push((p_lm, lm_gx, 1, 1, lm_bar));
+                labels.push("lm_head");
             } else if gpu.coop_mat_i8_rdna3 && kq_layout(lm_fmt).is_some() && h % 256 == 0 {
                 let (kq_fmt, cb, pb) = kq_layout(lm_fmt).unwrap();
                 let has_asum = u32::from(lm_fmt == Q4_MM_Q4K);
@@ -2064,6 +2709,7 @@ impl Qwen4DFlash2Gpu {
                 );
                 pushes.push(q4_op_push(Q4_OP_F16_TO_Q8, h as u32, has_asum, 0, 0, 0, 0.0, 0.0));
                 meta.push((pq, (h / 256) as u32, bs32, 1, true));
+                labels.push("lm_f16_to_q8");
                 let nb = (h / 256) as u32;
                 let nr = if has_asum == 1 && bs32 <= 8 && sl_len >= 1024 { 2u32 } else { 1u32 };
                 let bufs = [
@@ -2085,6 +2731,7 @@ impl Qwen4DFlash2Gpu {
                 let pc_lm = kernels::PcL4t { n_rows: sl_len as u32, n_blocks: nb };
                 pushes.push(bytemuck::bytes_of(&pc_lm).to_vec());
                 meta.push((p_lm, (sl_len as u32).div_ceil(8 * nr), 1, 1, true));
+                labels.push("lm_head");
             } else if cfg!(target_os = "macos")
                 && !flint
                 && mm_prefill_nax_supported(gpu, lm_canon, 0, sl_len as u32, h as u32, 1)
@@ -2108,6 +2755,7 @@ impl Qwen4DFlash2Gpu {
                 let pc_lm = PcQ4Mm { m: sl_len as u32, n: bs32, k: h as u32, split_k: 1, hc: 1 };
                 pushes.push(bytemuck::bytes_of(&pc_lm).to_vec());
                 meta.push((p_lm, (sl_len as u32).div_ceil(128), bs32.div_ceil(PREFILL_NAX_TOKENS), 1, true));
+                labels.push("lm_head");
             } else {
                 let p_lm = push_pipe(
                     &mut pipes,
@@ -2129,10 +2777,11 @@ impl Qwen4DFlash2Gpu {
                 let pc_lm = PcQ4Mm { m: sl_len as u32, n: bs32, k: h as u32, split_k: 1, hc: 1 };
                 pushes.push(bytemuck::bytes_of(&pc_lm).to_vec());
                 meta.push((p_lm, (sl_len as u32).div_ceil(bm_prop), bs32.div_ceil(bn), 1, true));
+                labels.push("lm_head");
             }
 
             if !metal_q8_lm {
-                add_mm8(&mut pipes, &mut pushes, &mut meta, &w_sel_h, i_blk_norm_f16, i_sel_h_out, false)?;
+                add_mm8(&mut pipes, &mut pushes, &mut meta, &mut labels, "sel_h", &w_sel_h, i_blk_norm_f16, i_sel_h_out, false)?;
             }
 
             let has_sl = u32::from(shortlist.is_some());
@@ -2151,17 +2800,20 @@ impl Qwen4DFlash2Gpu {
                 )?,
             );
             if topk_parts > 0 {
-                pushes.push(q4_op_push(
-                    Q4_OP_DF2_TOPK16,
-                    sl_len as u32,
-                    top_k as u32,
-                    has_sl,
-                    1,
-                    topk_parts,
-                    cfg.logit_scale,
-                    0.0,
-                ));
-                meta.push((p_tk, steps as u32, topk_parts, 1, true));
+                if !fused_lm_topk {
+                    pushes.push(q4_op_push(
+                        Q4_OP_DF2_TOPK16,
+                        sl_len as u32,
+                        top_k as u32,
+                        has_sl,
+                        1,
+                        topk_parts,
+                        cfg.logit_scale,
+                        0.0,
+                    ));
+                    meta.push((p_tk, steps as u32, topk_parts, 1, true));
+                    labels.push("topk_stage0");
+                }
                 pushes.push(q4_op_push(
                     Q4_OP_DF2_TOPK16,
                     sl_len as u32,
@@ -2173,6 +2825,7 @@ impl Qwen4DFlash2Gpu {
                     0.0,
                 ));
                 meta.push((p_tk, steps as u32, 1, 1, true));
+                labels.push("topk_stage1");
             } else {
                 pushes.push(q4_op_push(
                     Q4_OP_DF2_TOPK16,
@@ -2185,6 +2838,7 @@ impl Qwen4DFlash2Gpu {
                     0.0,
                 ));
                 meta.push((p_tk, steps as u32, 1, 1, true));
+                labels.push("topk_1stage");
             }
 
             let items: Vec<Item> = meta
@@ -2197,89 +2851,176 @@ impl Qwen4DFlash2Gpu {
             // On M5+ Metal, also pre-record interleaved `cmd_propose_commit[1..=bs]` overlapping tap commit
             // with layer 0..N-1 pre-attention phases (zero extra barriers; hides L1..4 K/V commit completely).
             let mut cmd_propose_commit: Vec<Option<RecordedCmd>> = std::iter::repeat_with(|| None).take(bs + 1).collect();
+            let mut propose_commit_labels: Vec<Vec<&'static str>> = vec![Vec::new(); bs + 1];
             if enable_single_nax && parallel_kv_commit && !lws.is_empty() && bn == 8 {
+                #[cfg(target_os = "macos")]
+                let commit_ksplit_fc = df2_nax::supported(gpu, w_fc.canon, w_fc.rows, w_fc.k);
+                #[cfg(not(target_os = "macos"))]
+                let commit_ksplit_fc = false;
                 let fc_bm = kernels::qwen4::mm8_tile_rows(gpu, w_fc.rows);
                 let p_fc_mm32 = push_pipe(
                     &mut pipes,
-                    pipe_q4_mm(
-                        gpu,
-                        w_fc.fmt,
-                        true,
-                        0,
-                        fc_bm,
-                        8,
-                        &keep[w_fc.ci],
-                        &keep[w_fc.pi],
-                        &keep[i_taps_f16],
-                        &keep[i_ctx_f32],
-                        &keep[i_tab],
-                        &keep[i_dummy],
-                    )?,
+                    if commit_ksplit_fc {
+                        #[cfg(target_os = "macos")]
+                        {
+                            df2_nax::pipe_mm(
+                                gpu,
+                                w_fc.canon,
+                                8,
+                                8,
+                                false,
+                                &keep[w_fc.ci],
+                                &keep[w_fc.pi],
+                                &keep[i_taps_f16],
+                                &keep[i_ctx_f32],
+                                &keep[i_dummy],
+                            )?
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        unreachable!()
+                    } else {
+                        pipe_q4_mm(
+                            gpu,
+                            w_fc.fmt,
+                            true,
+                            0,
+                            fc_bm,
+                            8,
+                            &keep[w_fc.ci],
+                            &keep[w_fc.pi],
+                            &keep[i_taps_f16],
+                            &keep[i_ctx_f32],
+                            &keep[i_tab],
+                            &keep[i_dummy],
+                        )?
+                    },
                 );
-                let mut kv_mm32: Vec<(usize, usize, u32)> = Vec::with_capacity(lws.len());
+                let mut kv_mm32: Vec<(usize, usize, u32, bool)> = Vec::with_capacity(lws.len());
                 for (il, lw) in lws.iter().enumerate() {
-                    let kbm = kernels::qwen4::mm8_tile_rows(gpu, lw.w_k.rows);
-                    let pk = push_pipe(
-                        &mut pipes,
-                        pipe_q4_mm(
-                            gpu,
-                            lw.w_k.fmt,
-                            true,
-                            0,
-                            kbm,
-                            8,
-                            &keep[lw.w_k.ci],
-                            &keep[lw.w_k.pi],
-                            &keep[i_ctx_f16],
-                            &keep[i_ctx_k_views_start + il],
-                            &keep[i_tab],
-                            &keep[i_dummy],
-                        )?,
-                    );
-                    let pv = push_pipe(
-                        &mut pipes,
-                        pipe_q4_mm(
-                            gpu,
-                            lw.w_v.fmt,
-                            true,
-                            0,
-                            kbm,
-                            8,
-                            &keep[lw.w_v.ci],
-                            &keep[lw.w_v.pi],
-                            &keep[i_ctx_f16],
-                            &keep[i_ctx_v_views_start + il],
-                            &keep[i_tab],
-                            &keep[i_dummy],
-                        )?,
-                    );
-                    kv_mm32.push((pk, pv, kbm));
+                    #[cfg(target_os = "macos")]
+                    let ks_kv = df2_nax::supported(gpu, lw.w_k.canon, lw.w_k.rows, lw.w_k.k)
+                        && df2_nax::supported(gpu, lw.w_v.canon, lw.w_v.rows, lw.w_v.k);
+                    #[cfg(not(target_os = "macos"))]
+                    let ks_kv = false;
+                    let kbm = if ks_kv { 32 } else { kernels::qwen4::mm8_tile_rows(gpu, lw.w_k.rows) };
+                    let (pk, pv) = if ks_kv {
+                        #[cfg(target_os = "macos")]
+                        {
+                            (
+                                push_pipe(
+                                    &mut pipes,
+                                    df2_nax::pipe_mm(
+                                        gpu,
+                                        lw.w_k.canon,
+                                        8,
+                                        8,
+                                        false,
+                                        &keep[lw.w_k.ci],
+                                        &keep[lw.w_k.pi],
+                                        &keep[i_ctx_f16],
+                                        &keep[i_ctx_k_views_start + il],
+                                        &keep[i_dummy],
+                                    )?,
+                                ),
+                                push_pipe(
+                                    &mut pipes,
+                                    df2_nax::pipe_mm(
+                                        gpu,
+                                        lw.w_v.canon,
+                                        8,
+                                        8,
+                                        false,
+                                        &keep[lw.w_v.ci],
+                                        &keep[lw.w_v.pi],
+                                        &keep[i_ctx_f16],
+                                        &keep[i_ctx_v_views_start + il],
+                                        &keep[i_dummy],
+                                    )?,
+                                ),
+                            )
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        unreachable!()
+                    } else {
+                        (
+                            push_pipe(
+                                &mut pipes,
+                                pipe_q4_mm(
+                                    gpu,
+                                    lw.w_k.fmt,
+                                    true,
+                                    0,
+                                    kbm,
+                                    8,
+                                    &keep[lw.w_k.ci],
+                                    &keep[lw.w_k.pi],
+                                    &keep[i_ctx_f16],
+                                    &keep[i_ctx_k_views_start + il],
+                                    &keep[i_tab],
+                                    &keep[i_dummy],
+                                )?,
+                            ),
+                            push_pipe(
+                                &mut pipes,
+                                pipe_q4_mm(
+                                    gpu,
+                                    lw.w_v.fmt,
+                                    true,
+                                    0,
+                                    kbm,
+                                    8,
+                                    &keep[lw.w_v.ci],
+                                    &keep[lw.w_v.pi],
+                                    &keep[i_ctx_f16],
+                                    &keep[i_ctx_v_views_start + il],
+                                    &keep[i_tab],
+                                    &keep[i_dummy],
+                                )?,
+                            ),
+                        )
+                    };
+                    kv_mm32.push((pk, pv, kbm, ks_kv));
                 }
                 for n in 1..=bs {
                     let n32 = n as u32;
-                    let mut extra: Vec<(usize, (usize, u32, u32, u32, bool), Vec<u8>)> = Vec::with_capacity(3 + 3 * lws.len());
-                    if let Some((pq, p_fc_kq, nb, rwg)) = fc_kq_small[n] {
+                    let mut extra: Vec<(usize, (usize, u32, u32, u32, bool), Vec<u8>, &'static str)> = Vec::with_capacity(3 + 3 * lws.len());
+                    if commit_ksplit_fc {
+                        #[cfg(target_os = "macos")]
+                        {
+                            let pc_fc = df2_nax::PcDf2Nax::new(w_fc.rows, n32, w_fc.k, 0, 0);
+                            extra.push((
+                                idx_after_ac_proj[0],
+                                (p_fc_mm32, w_fc.rows.div_ceil(32), 1, 1, false),
+                                bytemuck::bytes_of(&pc_fc).to_vec(),
+                                "commit_fc",
+                            ));
+                        }
+                    } else if let Some((pq, p_fc_kq, nb, rwg)) = fc_kq_small[n] {
                         extra.push((
                             idx_after_init,
                             (pq, w_fc.k / 256, n32, 1, false),
                             q4_op_push(Q4_OP_F16_TO_Q8, w_fc.k, 0, 0, 0, 0, 0.0, 0.0),
+                            "commit_fc_q8",
                         ));
                         extra.push((
                             idx_after_ac_proj[0],
                             (p_fc_kq, w_fc.rows.div_ceil(rwg), 1, 1, false),
                             bytemuck::bytes_of(&kernels::PcL4t { n_rows: w_fc.rows, n_blocks: nb }).to_vec(),
+                            "commit_fc",
                         ));
                     } else {
                         extra.push((
                             idx_after_ac_proj[0],
                             (p_fc_mm32, w_fc.rows.div_ceil(fc_bm), n32.div_ceil(8), 1, false),
                             bytemuck::bytes_of(&PcQ4Mm { m: w_fc.rows, n: n32, k: w_fc.k, split_k: 1, hc: 1 }).to_vec(),
+                            "commit_fc",
                         ));
                     }
                     extra.push((
                         idx_after_ac0[0],
                         (p_enc_norm, 1, n32, 1, false),
                         q4_op_push(PF_OP_RMS_NORM_F16, h as u32, 0, 0, 0, 0, cfg.rms_eps, 0.0),
+                        "commit_enc_norm",
                     ));
                     let kvc_push = q4_op_push(
                         Q4_OP_DF2_KV_COMMIT,
@@ -2291,25 +3032,38 @@ impl Qwen4DFlash2Gpu {
                         cfg.rms_eps,
                         cfg.rope_base,
                     );
-                    for (il, &(pk, pv, kbm)) in kv_mm32.iter().enumerate() {
+                    for (il, &(pk, pv, kbm, ks_kv)) in kv_mm32.iter().enumerate() {
                         let cl = &commit_layers[il];
-                        let pc_kv = bytemuck::bytes_of(&PcQ4Mm { m: cl.k_rows, n: n32, k: cl.k_k, split_k: 1, hc: 1 }).to_vec();
+                        let pc_kv = if ks_kv {
+                            #[cfg(target_os = "macos")]
+                            {
+                                bytemuck::bytes_of(&df2_nax::PcDf2Nax::new(cl.k_rows, n32, cl.k_k, 0, 0)).to_vec()
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            unreachable!()
+                        } else {
+                            bytemuck::bytes_of(&PcQ4Mm { m: cl.k_rows, n: n32, k: cl.k_k, split_k: 1, hc: 1 }).to_vec()
+                        };
+                        let kv_gy = if ks_kv { 1 } else { n32.div_ceil(8) };
                         let kv_at = if il == 0 { idx_after_qkv[0] } else { idx_after_ac_proj[il] };
                         let cm_at = if il == 0 { idx_after_ap[0] } else { idx_after_qkv[il] };
-                        extra.push((kv_at, (pk, cl.k_rows.div_ceil(kbm), n32.div_ceil(8), 1, false), pc_kv.clone()));
-                        extra.push((kv_at, (pv, cl.k_rows.div_ceil(kbm), n32.div_ceil(8), 1, false), pc_kv));
-                        extra.push((cm_at, (p_kv_commit_par[il], nkv as u32, n32, 1, false), kvc_push.clone()));
+                        extra.push((kv_at, (pk, cl.k_rows.div_ceil(kbm), kv_gy, 1, false), pc_kv.clone(), "commit_kv_mm"));
+                        extra.push((kv_at, (pv, cl.k_rows.div_ceil(kbm), kv_gy, 1, false), pc_kv, "commit_kv_mm"));
+                        extra.push((cm_at, (p_kv_commit_par[il], nkv as u32, n32, 1, false), kvc_push.clone(), "commit_kv_ring"));
                     }
                     let mut m_all = Vec::with_capacity(meta.len() + extra.len());
                     let mut p_all = Vec::with_capacity(pushes.len() + extra.len());
+                    let mut l_all = Vec::with_capacity(labels.len() + extra.len());
                     for i in 0..meta.len() {
                         m_all.push(meta[i]);
                         p_all.push(pushes[i].clone());
+                        l_all.push(labels[i]);
                         let next_i = i + 1;
-                        for &(at, ref em, ref ep) in &extra {
+                        for &(at, ref em, ref ep, el) in &extra {
                             if at == next_i {
                                 m_all.push(*em);
                                 p_all.push(ep.clone());
+                                l_all.push(el);
                             }
                         }
                     }
@@ -2319,10 +3073,12 @@ impl Qwen4DFlash2Gpu {
                         .map(|(idx, &(pi, gx, gy, gz, bar))| Item::Dispatch3(&pipes[pi], &p_all[idx], gx, gy, gz, bar))
                         .collect();
                     cmd_propose_commit[n] = Some(gpu.record_items(&items_pc)?);
+                    propose_commit_labels[n] = l_all;
                 }
             }
-            (cmd_propose, cmd_propose_commit)
+            (cmd_propose, cmd_propose_commit, labels, propose_commit_labels)
         };
+        used_single_nax |= used_fused_nax;
 
         Ok(Self {
             cfg,
@@ -2364,8 +3120,12 @@ impl Qwen4DFlash2Gpu {
             p_enc_norm,
             commit_layers,
             cmd_propose,
+            #[cfg(target_os = "macos")]
+            propose_labels,
             cmd_commit_small,
             cmd_propose_commit,
+            #[cfg(target_os = "macos")]
+            propose_commit_labels,
             i_taps_f16,
             i_commit_frame,
             i_propose_frame,
@@ -2430,6 +3190,18 @@ impl Qwen4DFlash2Gpu {
             gpu.write_buf(&self.keep[self.v_ring_idxs[i]], &zeros)?;
         }
         Ok(())
+    }
+
+    /// Returns `true` if any token in `tokens` is missing from the dynamic shortlist and needs a GPU update.
+    /// Callers overlapping async GPU drafting with host work can check this in O(len) with zero GPU touches.
+    pub fn needs_observe(&self, tokens: &[u32]) -> bool {
+        let Some(sl) = &self.shortlist else {
+            return false;
+        };
+        if sl.dyn_cap == 0 {
+            return false;
+        }
+        tokens.iter().any(|&tok| sl.t2d.get(tok as usize) == Some(&u32::MAX))
     }
 
     /// Update dynamic UMA shortlist ring for any newly encountered prompt / generated tokens.
@@ -2988,6 +3760,156 @@ impl Qwen4DFlash2Gpu {
         )
     }
 
+    /// Submit single-lane `[optional state commit + tap commit + DFlash-2 propose]` asynchronously without blocking
+    /// the CPU thread, returning a [`PendingDf2Draft`] handle.
+    ///
+    /// Callers can overlap CPU post-verify work (SSE emission, BurstEdit updates, `policy.stepped`, PLE prefetch)
+    /// behind GPU `commit + draft`, then complete the readback + Markov tree build via [`Self::finish_propose_tree`].
+    /// Do NOT mutate the shortlist (`observe_tokens`) or submit another DFlash-2 command before finishing/draining.
+    pub fn submit_propose_with_commit_async(
+        &mut self,
+        gpu: &Gpu,
+        anchor_tok: u32,
+        anchor_emb_f32: &[f32],
+        ctx_pos: u32,
+        pre_commit: Option<(Option<&RecordedCmd>, usize, u32)>,
+    ) -> Result<PendingDf2Draft> {
+        gpu.write_buf(self.anchor_buf(), bytemuck::cast_slice(anchor_emb_f32))?;
+        let frame = [ctx_pos, anchor_tok, 0, 0];
+        gpu.write_buf(&self.keep[self.i_propose_frame], bytemuck::cast_slice(&frame))?;
+
+        let mut sync_secs = 0.0f64;
+        let ticket = if let Some((state_cmd, n_kept, start_pos)) = pre_commit {
+            #[cfg(target_os = "macos")]
+            {
+                if n_kept > 0 && n_kept < self.cmd_propose_commit.len() {
+                    if let Some(ref cmd_pc) = self.cmd_propose_commit[n_kept] {
+                        let cframe = [start_pos, n_kept as u32, 0, 0];
+                        gpu.write_buf(&self.keep[self.i_commit_frame], bytemuck::cast_slice(&cframe))?;
+                        match state_cmd {
+                            Some(sc) => gpu.submit_recorded_pair_async(sc, cmd_pc)?,
+                            None => gpu.submit_recorded_async(cmd_pc)?,
+                        }
+                    } else {
+                        let df2_cmd = self.prepare_commit_staged_taps(gpu, n_kept, start_pos)?;
+                        if let Some(dc) = df2_cmd {
+                            let mut runs = Vec::with_capacity(3);
+                            if let Some(sc) = state_cmd {
+                                runs.push(vk::Run::whole(sc));
+                            }
+                            runs.push(vk::Run::whole(dc));
+                            runs.push(vk::Run::whole(&self.cmd_propose));
+                            gpu.submit_runs_async(&runs)?
+                        } else {
+                            if let Some(sc) = state_cmd {
+                                sync_secs += gpu.submit_recorded(sc)?;
+                            }
+                            sync_secs += self.commit_staged_taps(gpu, n_kept, start_pos)?;
+                            gpu.submit_recorded_async(&self.cmd_propose)?
+                        }
+                    }
+                } else {
+                    let df2_cmd = self.prepare_commit_staged_taps(gpu, n_kept, start_pos)?;
+                    if df2_cmd.is_some() || n_kept == 0 {
+                        let mut runs = Vec::with_capacity(3);
+                        if let Some(sc) = state_cmd {
+                            runs.push(vk::Run::whole(sc));
+                        }
+                        if let Some(dc) = df2_cmd {
+                            runs.push(vk::Run::whole(dc));
+                        }
+                        runs.push(vk::Run::whole(&self.cmd_propose));
+                        gpu.submit_runs_async(&runs)?
+                    } else {
+                        if let Some(sc) = state_cmd {
+                            sync_secs += gpu.submit_recorded(sc)?;
+                        }
+                        sync_secs += self.commit_staged_taps(gpu, n_kept, start_pos)?;
+                        gpu.submit_recorded_async(&self.cmd_propose)?
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                if let Some(sc) = state_cmd {
+                    sync_secs += gpu.submit_recorded(sc)?;
+                }
+                sync_secs += self.commit_staged_taps(gpu, n_kept, start_pos)?;
+                // SAFETY: `self.cmd_propose` and all buffers in `self.keep` live until `finish_propose_tree`/`drain_pending_draft`.
+                unsafe { gpu.submit_recorded_async(&self.cmd_propose)? }
+            }
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                gpu.submit_recorded_async(&self.cmd_propose)?
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                // SAFETY: `self.cmd_propose` and all buffers in `self.keep` live until `finish_propose_tree`/`drain_pending_draft`.
+                unsafe { gpu.submit_recorded_async(&self.cmd_propose)? }
+            }
+        };
+
+        Ok(PendingDf2Draft { ticket, sync_secs, anchor_tok })
+    }
+
+    /// Wait for an in-flight [`PendingDf2Draft`] without building a tree (for early exit / burst override).
+    pub fn drain_pending_draft(&self, gpu: &Gpu, pending: PendingDf2Draft) -> Result<f64> {
+        Ok(pending.sync_secs + gpu.wait_cmd(pending.ticket)?)
+    }
+
+    /// Wait for an in-flight [`PendingDf2Draft`], read back Top-16 proposals & selector hidden states, and build
+    /// the rooted verification tree into `out_tree`. Returns total GPU seconds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_propose_tree(
+        &mut self,
+        gpu: &Gpu,
+        pending: PendingDf2Draft,
+        max_drafts: usize,
+        policy: &DraftPolicy,
+        verify_all: bool,
+        allow_tree: bool,
+        burst_alt: Option<(&[u32], usize)>,
+        stoch: Option<(&SampleCfg, &mut Rng)>,
+        out_tree: &mut Df2DraftTree,
+    ) -> Result<f64> {
+        let secs = pending.sync_secs + gpu.wait_cmd(pending.ticket)?;
+        let steps = self.cfg.block_size.saturating_sub(1).min(7);
+        let max_k = if steps == 0 {
+            0
+        } else if allow_tree {
+            max_drafts.min(15)
+        } else {
+            max_drafts.min(steps)
+        };
+        out_tree.clear_with_root(pending.anchor_tok);
+        if max_k == 0 {
+            return Ok(secs);
+        }
+
+        gpu.read_buf(&self.keep[self.i_top_vals], bytemuck::cast_slice_mut(&mut self.top_vals_host))?;
+        gpu.read_buf(&self.keep[self.i_top_ids], bytemuck::cast_slice_mut(&mut self.top_ids_host))?;
+        gpu.read_buf(&self.keep[self.i_sel_h_out], bytemuck::cast_slice_mut(&mut self.sel_h_host))?;
+
+        let mut lin_block = Vec::with_capacity(self.cfg.block_size);
+        let mut lin_probs = Vec::with_capacity(self.cfg.block_size);
+        let rows = Proposals { top_vals: &self.top_vals_host, top_ids: &self.top_ids_host, sel_h: &self.sel_h_host };
+        self.walk(rows, pending.anchor_tok, &mut lin_block, Some(&mut lin_probs));
+        self.grow_tree_with_stoch(
+            rows,
+            &lin_block,
+            &lin_probs,
+            max_k,
+            policy,
+            verify_all,
+            allow_tree,
+            burst_alt,
+            stoch,
+            out_tree,
+        );
+        Ok(secs)
+    }
+
     /// Like [`propose_tree_with_commit`], optionally building a stochastic without-replacement tree
     /// with per-node proposal distributions `q(· | u)` for exact multi-child tree rejection sampling
     /// when `stoch` is `Some((cfg, draft_rng))` with `cfg.temp > 0.0`.
@@ -3216,7 +4138,8 @@ impl Qwen4DFlash2Gpu {
                     break;
                 }
                 let tok = draw_from_probs(&prop.ids, &prop.probs, draft_rng);
-                out_tree.push(tok, step as u8, det_cum[step], det_raw[step]);
+                let q_tok = prop.ids.iter().zip(&prop.probs).find(|&(&id, _)| id == tok).map_or(f32::NAN, |(_, &p)| p);
+                out_tree.push_with_meta(tok, step as u8, det_cum[step], det_raw[step], q_tok, 1.0);
                 out_tree.is_deterministic.push(false);
                 let next_prop = if step + 1 < steps {
                     self.node_proposal(rows, tok, step + 1, sample_cfg, &mut pred_vec, &mut q_row, &mut succ_vec)
@@ -3321,24 +4244,27 @@ impl Qwen4DFlash2Gpu {
                 break;
             }
 
-            let (tok, is_det, burst_next) = if let Some((bt, bn)) = best_det {
+            let (tok, is_det, burst_next, node_q, node_cap) = if let Some((bt, bn)) = best_det {
                 metas[best_parent].burst_placed = true;
-                (bt, true, Some(bn))
+                (bt, true, Some(bn), f32::NAN, 1.0f32)
             } else {
                 let prop = &out_tree.proposals[best_parent];
                 let used = &metas[best_parent].used;
                 let mut rem_ids = Vec::with_capacity(prop.ids.len());
                 let mut rem_probs = Vec::with_capacity(prop.probs.len());
+                let mut rem_mass = 0.0f32;
                 for (&id, &p) in prop.ids.iter().zip(&prop.probs) {
                     if p > 0.0 && !used.contains(&id) {
                         rem_ids.push(id);
                         rem_probs.push(p);
+                        rem_mass += p;
                     }
                 }
                 if rem_ids.is_empty() {
                     break;
                 }
                 let drawn = draw_from_probs(&rem_ids, &rem_probs, draft_rng);
+                let q_drawn = rem_ids.iter().zip(&rem_probs).find(|&(&id, _)| id == drawn).map_or(f32::NAN, |(_, &p)| p);
                 metas[best_parent].n_stoch += 1;
                 let bn = match (metas[best_parent].burst_idx, burst_alt) {
                     (Some(bi), Some((btoks, _))) if btoks.get(bi as usize) == Some(&drawn) => {
@@ -3347,11 +4273,11 @@ impl Qwen4DFlash2Gpu {
                     }
                     _ => None,
                 };
-                (drawn, false, bn)
+                (drawn, false, bn, q_drawn, rem_mass.clamp(0.0, 1.0))
             };
 
             metas[best_parent].used.push(tok);
-            out_tree.push(tok, best_parent as u8, det_cum[m - 1], det_raw[m - 1]);
+            out_tree.push_with_meta(tok, best_parent as u8, det_cum[m - 1], det_raw[m - 1], node_q, node_cap);
             out_tree.is_deterministic.push(is_det);
             let nd = out_tree.depths[m] as usize;
             let next_prop = if nd < steps {
@@ -3384,7 +4310,6 @@ impl Qwen4DFlash2Gpu {
         burst_alt: Option<(&[u32], usize)>,
         out_tree: &mut Df2DraftTree,
     ) {
-        let logit_bias = policy.logit_bias();
         let df_toks = if lin_block.len() > 1 { &lin_block[1..] } else { &[] };
         if df_toks.is_empty() {
             return;
@@ -3398,7 +4323,7 @@ impl Qwen4DFlash2Gpu {
                 let mut survive = 1.0f32;
                 let reach: Vec<f32> = (0..avail_k)
                     .map(|j| {
-                        survive *= Self::calibrate_step_prob(lin_probs[j], j, logit_bias);
+                        survive *= policy.step_prob(lin_probs[j], j);
                         survive
                     })
                     .collect();
@@ -3409,10 +4334,10 @@ impl Qwen4DFlash2Gpu {
             let mut prior_surv = 1.0f32;
             for j in 0..take {
                 let p_raw = lin_probs.get(j).copied().unwrap_or(0.5);
-                prior_surv *= Self::calibrate_step_prob(p_raw, j, 0.0);
+                prior_surv *= policy.prior_step_prob(p_raw, j);
                 prior_sum += prior_surv;
-                surv *= Self::calibrate_step_prob(p_raw, j, logit_bias);
-                out_tree.push(df_toks[j], j as u8, surv, prior_surv);
+                surv *= policy.step_prob(p_raw, j);
+                out_tree.push_with_meta(df_toks[j], j as u8, surv, prior_surv, p_raw, 1.0);
             }
             out_tree.raw_pred_acc = prior_sum;
             out_tree.is_linear = true;
@@ -3438,6 +4363,8 @@ impl Qwen4DFlash2Gpu {
             score: f32,
             cal_cum: f32,
             raw_cum: f32,
+            node_raw_q: f32,
+            node_cap: f32,
             parent: u8,
             tok: u32,
             on_vit: bool,
@@ -3542,7 +4469,7 @@ impl Qwen4DFlash2Gpu {
                 };
 
                 let cap = if joins_chain { left + reserved } else { left };
-                let est_cal = Self::calibrate_step_prob(p_raw, d, logit_bias);
+                let est_cal = policy.step_prob(p_raw, d);
                 let raw_own = if joins_chain { est_cal.max(reserved) } else { est_cal };
                 let own = raw_own.min(cap).min(if joins_chain { 1.0 } else { prev_own });
                 if joins_chain {
@@ -3554,7 +4481,7 @@ impl Qwen4DFlash2Gpu {
                 }
 
                 let cap_pr = if joins_chain { left_prior + reserved_prior } else { left_prior };
-                let est_pr = Self::calibrate_step_prob(p_raw, d, 0.0);
+                let est_pr = policy.prior_step_prob(p_raw, d);
                 let raw_own_pr = if joins_chain { est_pr.max(reserved_prior) } else { est_pr };
                 let own_pr = raw_own_pr.min(cap_pr).min(if joins_chain { 1.0 } else { prev_prior_own });
                 if joins_chain {
@@ -3576,6 +4503,8 @@ impl Qwen4DFlash2Gpu {
                     score,
                     cal_cum,
                     raw_cum,
+                    node_raw_q: p_raw,
+                    node_cap: cap.clamp(0.0, 1.0),
                     parent: n_idx as u8,
                     tok: cand_tok,
                     on_vit: is_vit,
@@ -3588,14 +4517,16 @@ impl Qwen4DFlash2Gpu {
                     if !cands_out.iter().any(|c| c.parent == n_idx as u8 && c.tok == vt) {
                         if let Some(vk) = (0..eff_tk).find(|&k| step_sc[k].1 == vt) {
                             let p_raw = (exps[vk] * inv_sum).clamp(0.0, 1.0);
-                            let p_cal = Self::calibrate_step_prob(p_raw, d, logit_bias).min(left);
-                            let p_pr = Self::calibrate_step_prob(p_raw, d, 0.0).min(left_prior);
+                            let p_cal = policy.step_prob(p_raw, d).min(left);
+                            let p_pr = policy.prior_step_prob(p_raw, d).min(left_prior);
                             if p_cal > 0.01 {
                                 let cal_cum = p_cal_cum * p_cal;
                                 cands_out.push(Cand {
                                     score: cal_cum.min(p_meta.score - 1e-5),
                                     cal_cum,
                                     raw_cum: p_meta.raw_cum * p_pr,
+                                    node_raw_q: p_raw,
+                                    node_cap: left.clamp(0.0, 1.0),
                                     parent: n_idx as u8,
                                     tok: vt,
                                     on_vit: true,
@@ -3615,6 +4546,8 @@ impl Qwen4DFlash2Gpu {
                             score: cal_cum.min(p_meta.score - 1e-5),
                             cal_cum,
                             raw_cum: p_meta.raw_cum * rate,
+                            node_raw_q: f32::NAN,
+                            node_cap: 1.0,
                             parent: n_idx as u8,
                             tok: bt,
                             on_vit: false,
@@ -3640,7 +4573,14 @@ impl Qwen4DFlash2Gpu {
                 continue;
             }
             let new_idx = out_tree.tokens.len();
-            out_tree.push(chosen.tok, chosen.parent, chosen.cal_cum, chosen.raw_cum);
+            out_tree.push_with_meta(
+                chosen.tok,
+                chosen.parent,
+                chosen.cal_cum,
+                chosen.raw_cum,
+                chosen.node_raw_q,
+                chosen.node_cap,
+            );
             node_meta.push(NodeMeta {
                 score: chosen.score,
                 raw_cum: chosen.raw_cum,

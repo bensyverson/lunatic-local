@@ -6,8 +6,8 @@ use anyhow::{Context, Result};
 use gguf::Gguf;
 use half::f16;
 use model::qwen4_dflash2_gpu::{Df2DraftTree, Qwen4DFlash2Gpu};
-use model::qwen4_dflash2_lanes::{LaneCommit, LaneDraft};
-use model::qwen4_spec::{DraftPolicy, StepCosts};
+use model::qwen4_dflash2_lanes::{LaneCommit, LaneDraft, LaneDraftAnchor};
+use model::qwen4_spec::{DraftPolicy, StepCosts, VerifyBudget};
 use sidecar::Sidecar;
 use std::path::Path;
 use vk::{Buf, Gpu, Item};
@@ -145,7 +145,7 @@ impl Toy {
         let tensors = [f32_tensor("token_embd.weight", &[h, vocab], 0.0, 0.3, r), q8_tensor("output.weight", &[h, vocab], 0.12, r)];
         write_gguf(&trunk, &[("general.architecture", Kv::Str("qwen4exp"))], &tensors)?;
 
-        let (nh, nkv, hd, rank, layers) = (4u64, 2u64, 128u64, 64u64, 3u32);
+        let (nh, nkv, hd, rank, layers) = (8u64, 2u64, 128u64, 64u64, 3u32);
         let mut t = vec![
             q4k_tensor("fc.weight", &[N_TAPS as u64 * h, h], 0.1, r),
             f32_tensor("enc.output_norm.weight", &[h], 1.0, 0.1, r),
@@ -669,6 +669,114 @@ fn lanes_tap_rows_32_le16_gt16_and_flush_only_match_alone() -> Result<()> {
     Ok(())
 }
 
+/// Async single-lane (`submit_propose_with_commit_async` / `finish_propose_tree`) and async multi-lane
+/// (`submit_lanes_commit_and_draft_async` / `finish_lanes_draft`) must match their synchronous counterparts
+/// bit-for-bit, populate valid `budget_labels` for `VerifyBudget`, and drain cleanly when cancelled.
+#[test]
+fn async_commit_and_draft_matches_sync_bit_for_bit() -> Result<()> {
+    let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(gpu) = Gpu::new() else { return Ok(()) };
+    if !gpu.has_nax() {
+        return Ok(());
+    }
+    let toy = Toy::new()?;
+    let mut d_sync = toy.drafter(&gpu)?;
+    let mut d_async = toy.drafter(&gpu)?;
+    d_sync.enable_lanes(&gpu, 3, 16)?;
+    d_async.enable_lanes(&gpu, 3, 16)?;
+
+    let mut rng = Rng(0xA57C_0001);
+    let init_taps = rng.f16s(16 * N_TAPS * H, 1.0);
+    for d in [&mut d_sync, &mut d_async] {
+        d.reset_state(&gpu)?;
+        write_taps(&gpu, d.taps_buf(), 0, &init_taps)?;
+        d.commit_staged_taps(&gpu, 16, 0)?;
+        for lane in 0..3 {
+            let mut items = Vec::new();
+            d.append_lane_from_live(lane, &mut items);
+            gpu.run_items(&items, 1)?;
+        }
+    }
+
+    let mut pol = policy();
+    let mut budget = VerifyBudget::new();
+    let mut pos = 16u32;
+    for r in 0..6 {
+        let count = 1 + (r % 4);
+        let taps = rng.f16s(count * N_TAPS * H, 1.0);
+        let tok = rng.below(VOCAB) as u32;
+        let emb = rng.f32s(H, 0.0, 0.3);
+
+        write_taps(&gpu, d_sync.taps_buf(), 0, &taps)?;
+        write_taps(&gpu, d_async.taps_buf(), 0, &taps)?;
+        let mut t_sync = Df2DraftTree::default();
+        let mut t_async = Df2DraftTree::default();
+        d_sync.propose_tree_with_commit(&gpu, tok, &emb, pos + count as u32, Some((None, count, pos)), 7, &pol, true, true, None, &mut t_sync)?;
+
+        let pending = d_async.submit_propose_with_commit_async(&gpu, tok, &emb, pos + count as u32, Some((None, count, pos)))?;
+        // Simulate host CPU work overlapped behind in-flight GPU commit+draft.
+        let _host_spin: u64 = (0..1000u64).fold(0, |a, b| a.wrapping_add(b * 3));
+        d_async.finish_propose_tree(&gpu, pending, 7, &pol, true, true, None, None, &mut t_async)?;
+
+        assert!(same_bits(&t_sync, &t_async), "single-lane async mismatch at round {r}");
+        let labels = t_async.budget_labels(&[1], tok.wrapping_add(1));
+        assert!(!labels.is_empty(), "draft tree must emit VerifyBudget labels");
+        budget.observe_one(false, &labels);
+        pol.set_acceptance(budget.acceptance(false));
+
+        // 3-lane async vs sync
+        let ltaps = rng.f16s(12 * N_TAPS * H, 1.0);
+        write_taps(&gpu, d_sync.lane_taps_buf(), 0, &ltaps)?;
+        write_taps(&gpu, d_async.lane_taps_buf(), 0, &ltaps)?;
+        let commits: Vec<_> = (0..3).map(|lane| LaneCommit { lane, taps_row: 4 * lane, count: 4, start_pos: pos }).collect();
+        let embs: Vec<_> = (0..3).map(|_| rng.f32s(H, 0.0, 0.3)).collect();
+        let drafts: Vec<_> = (0..3)
+            .map(|lane| LaneDraft {
+                lane,
+                anchor_tok: tok + lane as u32,
+                anchor_emb: &embs[lane],
+                ctx_pos: pos + 4,
+                max_drafts: 7,
+                policy: &pol,
+                verify_all: true,
+                burst_alt: None,
+                stoch: None,
+            })
+            .collect();
+        let anchors: Vec<_> = drafts
+            .iter()
+            .map(|d| LaneDraftAnchor {
+                lane: d.lane,
+                anchor_tok: d.anchor_tok,
+                anchor_emb: d.anchor_emb,
+                ctx_pos: d.ctx_pos,
+                max_drafts: d.max_drafts,
+            })
+            .collect();
+        let mut tr_sync = vec![Df2DraftTree::default(); 3];
+        let mut tr_async = vec![Df2DraftTree::default(); 3];
+        d_sync.lanes_commit_and_draft(&gpu, &[], &commits, &drafts, &mut tr_sync)?;
+        let lp = d_async.submit_lanes_commit_and_draft_async(&gpu, &[], &commits, &anchors)?;
+        d_async.finish_lanes_draft(&gpu, lp, &drafts, &mut tr_async)?;
+        for lane in 0..3 {
+            assert!(same_bits(&tr_sync[lane], &tr_async[lane]), "3-lane async mismatch round {r} lane {lane}");
+        }
+        pos += 4;
+    }
+    // Verify drain helpers work cleanly on in-flight tickets.
+    let emb = rng.f32s(H, 0.0, 0.3);
+    let p1 = d_async.submit_propose_with_commit_async(&gpu, 7, &emb, pos, None)?;
+    assert!(d_async.drain_pending_draft(&gpu, p1)? >= 0.0);
+    let a = [LaneDraftAnchor { lane: 0, anchor_tok: 7, anchor_emb: &emb, ctx_pos: pos, max_drafts: 7 }];
+    let p2 = d_async.submit_lanes_commit_and_draft_async(&gpu, &[], &[], &a)?;
+    assert!(d_async.drain_pending_lanes_draft(&gpu, p2)? >= 0.0);
+    assert_eq!(rings(&gpu, &d_sync, None)?, rings(&gpu, &d_async, None)?);
+    for lane in 0..3 {
+        assert_eq!(rings(&gpu, &d_sync, Some(lane))?, rings(&gpu, &d_async, Some(lane))?);
+    }
+    Ok(())
+}
+
 /// `QWEN4_GGUF=<trunk> QWEN4_DRAFT=<DFlash 2 drafter> cargo test --release --features metal -p model --test
 /// qwen4_dflash2_lanes -- --ignored --nocapture`: a round of 1 to 4 lanes, each committing 4 random taps and drafting,
 /// against the single-lane drafter doing the same for one. Loads nothing of the trunk but its LM head,
@@ -734,5 +842,148 @@ fn time_lanes_on_a_real_drafter() -> Result<()> {
         let name = if lanes == 0 { "single-lane drafter".into() } else { format!("{lanes} lanes") };
         eprintln!("{name}: median {:.2} ms [{:.2}-{:.2}], GPU {:.2} ms", wall[20], wall[2], wall[37], on_gpu[20]);
     }
+    eprintln!("{}", d.profile_gpu_breakdown(&gpu, 3)?);
+
+    // Exact A/B/A/B benchmark + parity check vs `LUNATIC_DF2_KSPLIT=0` baseline on the real drafter!
+    unsafe { std::env::set_var("LUNATIC_DF2_KSPLIT", "0") };
+    let mut d_base = Qwen4DFlash2Gpu::open(&path("QWEN4_DRAFT")?, &target, &sc, &gpu, 64)?;
+    d_base.enable_lanes(&gpu, 4, 16)?;
+    unsafe { std::env::remove_var("LUNATIC_DF2_KSPLIT") };
+
+    // 1. Parity check: commit 20 taps + 12 rounds of commit(4)+draft on 1-lane and 3-lane.
+    let init_taps = rng.f16s(20 * row, 0.5);
+    for dr in [&mut d, &mut d_base] {
+        dr.reset_state(&gpu)?;
+        write_taps(&gpu, dr.taps_buf(), 0, &init_taps)?;
+        dr.commit_staged_taps(&gpu, 20, 0)?;
+        for lane in 0..3 {
+            let mut items = Vec::new();
+            dr.append_lane_from_live(lane, &mut items);
+            gpu.run_items(&items, 1)?;
+        }
+    }
+    let mut same_1l = 0usize;
+    let mut same_3l = 0usize;
+    let mut max_pdiff_1l = 0.0f32;
+    let mut max_pdiff_3l = 0.0f32;
+    let n_par = 12usize;
+    for r in 0..n_par {
+        let pos = 20 + (r as u32) * 4;
+        let round_taps = rng.f16s(12 * row, 0.5);
+        let tok = 100 + r as u32 * 13;
+        let e = rng.f32s(d.cfg.h, 0.0, 0.05);
+
+        // Single-lane parity
+        let mut t_opt = Df2DraftTree::default();
+        let mut t_bas = Df2DraftTree::default();
+        gpu.write_buf_at(d.taps_buf(), 0, bytemuck::cast_slice(&round_taps[..4 * row]))?;
+        gpu.write_buf_at(d_base.taps_buf(), 0, bytemuck::cast_slice(&round_taps[..4 * row]))?;
+        d.propose_tree_with_commit(&gpu, tok, &e, pos + 4, Some((None, 4, pos)), 7, &policy, true, true, None, &mut t_opt)?;
+        d_base.propose_tree_with_commit(&gpu, tok, &e, pos + 4, Some((None, 4, pos)), 7, &policy, true, true, None, &mut t_bas)?;
+        if t_opt.tokens == t_bas.tokens && t_opt.parents == t_bas.parents {
+            same_1l += 1;
+            let pd = t_opt.cum_probs.iter().zip(&t_bas.cum_probs).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            max_pdiff_1l = max_pdiff_1l.max(pd);
+        }
+
+        // 3-lane parity
+        gpu.write_buf_at(d.lane_taps_buf(), 0, bytemuck::cast_slice(&round_taps))?;
+        gpu.write_buf_at(d_base.lane_taps_buf(), 0, bytemuck::cast_slice(&round_taps))?;
+        let commits: Vec<_> = (0..3).map(|lane| LaneCommit { lane, taps_row: 4 * lane, count: 4, start_pos: pos }).collect();
+        let drafts: Vec<_> = (0..3)
+            .map(|lane| LaneDraft {
+                lane,
+                anchor_tok: tok + lane as u32,
+                anchor_emb: &e,
+                ctx_pos: pos + 4,
+                max_drafts: 7,
+                policy: &policy,
+                verify_all: true,
+                burst_alt: None,
+                stoch: None,
+            })
+            .collect();
+        let mut tr_opt = vec![Df2DraftTree::default(); 3];
+        let mut tr_bas = vec![Df2DraftTree::default(); 3];
+        d.lanes_commit_and_draft(&gpu, &[], &commits, &drafts, &mut tr_opt)?;
+        d_base.lanes_commit_and_draft(&gpu, &[], &commits, &drafts, &mut tr_bas)?;
+        for lane in 0..3 {
+            if tr_opt[lane].tokens == tr_bas[lane].tokens && tr_opt[lane].parents == tr_bas[lane].parents {
+                same_3l += 1;
+                let pd = tr_opt[lane].cum_probs.iter().zip(&tr_bas[lane].cum_probs).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                max_pdiff_3l = max_pdiff_3l.max(pd);
+            }
+        }
+    }
+    let rms = |a: &[u16], b: &[u16]| -> f64 {
+        let f = |x: u16| f16::from_bits(x).to_f64();
+        let (o, s) = a.iter().zip(b).fold((0.0, 0.0), |(o, s), (&a, &b)| (o + (f(a) - f(b)).powi(2), s + f(b).powi(2)));
+        (o / s.max(1e-12)).sqrt()
+    };
+    let ring_rms_1l = rms(&rings(&gpu, &d, None)?, &rings(&gpu, &d_base, None)?);
+    let mut ring_rms_3l = 0.0f64;
+    for lane in 0..3 {
+        ring_rms_3l = ring_rms_3l.max(rms(&rings(&gpu, &d, Some(lane))?, &rings(&gpu, &d_base, Some(lane))?));
+    }
+    eprintln!(
+        "Real drafter parity vs KSPLIT=0: 1-lane {same_1l}/{n_par} exact trees (max prob diff {max_pdiff_1l:.6}, ring RMS {ring_rms_1l:.6}), 3-lane {same_3l}/{} exact trees (max prob diff {max_pdiff_3l:.6}, ring RMS {ring_rms_3l:.6})",
+        n_par * 3
+    );
+    assert!(ring_rms_1l < 0.01 && ring_rms_3l < 0.005, "ring RMS too large: 1l={ring_rms_1l} 3l={ring_rms_3l}");
+    assert!(max_pdiff_1l < 0.05 && max_pdiff_3l < 0.02, "prob diff too large: 1l={max_pdiff_1l} 3l={max_pdiff_3l}");
+
+    // 2. Interleaved A/B/A/B/A/B (3 trials x 20 rounds each) for 1-lane and 3-lane at full 2048-token window!
+    gpu.write_buf(d.lane_taps_buf(), bytemuck::cast_slice(&taps))?;
+    gpu.write_buf_at(d.taps_buf(), 0, bytemuck::cast_slice(&taps))?;
+    gpu.write_buf(d_base.lane_taps_buf(), bytemuck::cast_slice(&taps))?;
+    gpu.write_buf_at(d_base.taps_buf(), 0, bytemuck::cast_slice(&taps))?;
+    let mut ab_1l = ([0.0f64; 3], [0.0f64; 3]); // (base_gpu_ms, opt_gpu_ms)
+    let mut ab_3l = ([0.0f64; 3], [0.0f64; 3]);
+    let mut ab_1l_w = ([0.0f64; 3], [0.0f64; 3]);
+    let mut ab_3l_w = ([0.0f64; 3], [0.0f64; 3]);
+    let run_block = |dr: &mut Qwen4DFlash2Gpu, lanes: usize| -> Result<(f64, f64)> {
+        let mut g = Vec::with_capacity(20);
+        let mut w = Vec::with_capacity(20);
+        for r in 0..22u32 {
+            let pos = 3000 + 4 * r;
+            let t0 = std::time::Instant::now();
+            let gs = if lanes == 0 {
+                let mut tree = Df2DraftTree::default();
+                dr.propose_tree_with_commit(&gpu, 100, &emb, pos + 4, Some((None, 4, pos)), 7, &policy, true, true, None, &mut tree)?
+            } else {
+                let commits: Vec<_> = (0..lanes).map(|lane| LaneCommit { lane, taps_row: 4 * lane, count: 4, start_pos: pos }).collect();
+                let drafts: Vec<_> = (0..lanes)
+                    .map(|lane| LaneDraft {
+                        lane, anchor_tok: 100, anchor_emb: &emb, ctx_pos: pos + 4, max_drafts: 7,
+                        policy: &policy, verify_all: true, burst_alt: None, stoch: None,
+                    })
+                    .collect();
+                let mut trees = vec![Df2DraftTree::default(); lanes];
+                dr.lanes_commit_and_draft(&gpu, &[], &commits, &drafts, &mut trees)?
+            };
+            if r >= 2 {
+                g.push(gs * 1e3);
+                w.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        g.sort_by(f64::total_cmp);
+        w.sort_by(f64::total_cmp);
+        Ok((g[10], w[10]))
+    };
+    for trial in 0..3 {
+        let (bg1, bw1) = run_block(&mut d_base, 0)?;
+        let (og1, ow1) = run_block(&mut d, 0)?;
+        let (bg3, bw3) = run_block(&mut d_base, 3)?;
+        let (og3, ow3) = run_block(&mut d, 3)?;
+        ab_1l.0[trial] = bg1; ab_1l.1[trial] = og1;
+        ab_1l_w.0[trial] = bw1; ab_1l_w.1[trial] = ow1;
+        ab_3l.0[trial] = bg3; ab_3l.1[trial] = og3;
+        ab_3l_w.0[trial] = bw3; ab_3l_w.1[trial] = ow3;
+    }
+    let fmt3 = |mut a: [f64; 3]| { a.sort_by(f64::total_cmp); format!("{:.2} ms [{:.2}-{:.2}]", a[1], a[0], a[2]) };
+    eprintln!("A/B/A/B 1-lane GPU : base {} -> opt {}", fmt3(ab_1l.0), fmt3(ab_1l.1));
+    eprintln!("A/B/A/B 1-lane wall: base {} -> opt {}", fmt3(ab_1l_w.0), fmt3(ab_1l_w.1));
+    eprintln!("A/B/A/B 3-lane GPU : base {} -> opt {}", fmt3(ab_3l.0), fmt3(ab_3l.1));
+    eprintln!("A/B/A/B 3-lane wall: base {} -> opt {}", fmt3(ab_3l_w.0), fmt3(ab_3l_w.1));
     Ok(())
 }

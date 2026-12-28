@@ -249,6 +249,581 @@ pub fn cost_key(files: &[Option<&Path>], rest: &str) -> String {
     format!("{hash:016x}")
 }
 
+/// Number of DFlash-2 proposal depths calibrated by [`VerifyBudget`] (`block_size - 1 = 7`).
+pub const VERIFY_BUDGET_POSITIONS: usize = 7;
+
+/// Online logistic acceptance calibration parameters: for a draft candidate with raw probability `q` at proposal depth
+/// `pos` (`0..7`), its conditional acceptance probability given its parent is accepted is
+/// `sigmoid(slope * logit(q) + intercepts[pos])`, capped at `cap`.
+///
+/// Adapted from Splash 1.9.2 (`runtime/model/VerifyBudget.hpp`, Apache-2.0).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Acceptance {
+    pub slope: f32,
+    pub intercepts: [f32; VERIFY_BUDGET_POSITIONS],
+}
+
+impl Acceptance {
+    /// Prior parameters used before the first online MAP refit (Splash 1.9.2 `VerifyBudget::kPrior`).
+    pub const PRIOR: Self = Self {
+        slope: 0.70,
+        intercepts: [0.0, -0.35, -0.80, -0.75, -0.75, -0.85, -0.45],
+    };
+
+    /// Legacy static calibration curve used when online `VerifyBudget` is not attached.
+    pub const LEGACY: Self = Self {
+        slope: 0.84,
+        intercepts: [0.0, -0.20, -0.38, -0.42, -0.48, -0.52, -0.52],
+    };
+
+    /// Predicted conditional acceptance probability for raw draft probability `q` at depth `pos`, clamped to `<= cap`.
+    #[inline]
+    pub fn predict(&self, q: f32, pos: usize, cap: f32) -> f32 {
+        self.predict_with_bias(q, pos, 0.0, cap)
+    }
+
+    /// Predicted conditional acceptance probability with an additive `logit_bias`, clamped to `<= cap`.
+    #[inline]
+    pub fn predict_with_bias(&self, q: f32, pos: usize, logit_bias: f32, cap: f32) -> f32 {
+        let qc = q.clamp(1.0e-6, 1.0 - 1.0e-6);
+        let lq = (qc / (1.0 - qc)).ln();
+        let z = self.slope * lq + self.intercepts[pos.min(VERIFY_BUDGET_POSITIONS - 1)] + logit_bias;
+        let p = 1.0 / (1.0 + (-z).exp());
+        p.min(cap.clamp(0.0, 1.0))
+    }
+}
+
+/// One observed draft row whose parent lay on the target's accepted path.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BudgetLabel {
+    /// Proposal depth minus one (`0..VERIFY_BUDGET_POSITIONS`).
+    pub position: usize,
+    /// `logit(q)` of the row's raw draft probability `q`.
+    pub feature: f32,
+    /// Whether the target selected this row's token from its parent.
+    pub accepted: bool,
+    /// Upper bound on this row's acceptance probability (`<= 1.0`, from remaining probability mass under its parent).
+    pub cap: f32,
+}
+
+/// Online MAP logistic acceptance calibrator, maintained separately for greedy (`T == 0`) and sampled (`T > 0`) lanes.
+///
+/// Keeps a rolling window of [`Self::MAX_LABELS`] labels per sampling mode and refits `(slope, intercepts[0..7])`
+/// every [`Self::REFIT_CYCLES`] rounds via damped Newton steps under a Gaussian prior around [`Acceptance::PRIOR`].
+///
+/// Adapted from Splash 1.9.2 (`runtime/model/VerifyBudget.hpp`, `VerifyBudget.cpp`, Apache-2.0).
+#[derive(Clone, Debug)]
+pub struct VerifyBudget {
+    acceptance: [Acceptance; 2],
+    labels: [Vec<BudgetLabel>; 2],
+    next: [usize; 2],
+    cycles: u64,
+}
+
+impl Default for VerifyBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VerifyBudget {
+    pub const REFIT_CYCLES: u64 = 64;
+    pub const MAX_LABELS: usize = 4096;
+    pub const SLOPE_PRECISION: f64 = 50.0;
+    pub const INTERCEPT_PRECISION: f64 = 4.0;
+    const PARAMS: usize = 1 + VERIFY_BUDGET_POSITIONS;
+    const NEWTON_ITERS: usize = 16;
+
+    pub fn new() -> Self {
+        Self {
+            acceptance: [Acceptance::PRIOR, Acceptance::PRIOR],
+            labels: [Vec::new(), Vec::new()],
+            next: [0, 0],
+            cycles: 0,
+        }
+    }
+
+    #[inline]
+    pub fn acceptance(&self, sampled: bool) -> Acceptance {
+        self.acceptance[usize::from(sampled)]
+    }
+
+    #[inline]
+    pub fn cycles(&self) -> u64 {
+        self.cycles
+    }
+
+    /// Stored labels for `sampled` mode, oldest first.
+    pub fn labels(&self, sampled: bool) -> Vec<BudgetLabel> {
+        let idx = usize::from(sampled);
+        let kept = &self.labels[idx];
+        let split = self.next[idx].min(kept.len());
+        let mut out = Vec::with_capacity(kept.len());
+        out.extend_from_slice(&kept[split..]);
+        out.extend_from_slice(&kept[..split]);
+        out
+    }
+
+    #[inline]
+    fn logit(p: f64) -> f64 {
+        let pc = p.clamp(1.0e-6, 1.0 - 1.0e-6);
+        (pc / (1.0 - pc)).ln()
+    }
+
+    #[inline]
+    fn valid_label(l: &BudgetLabel) -> bool {
+        l.position < VERIFY_BUDGET_POSITIONS && l.feature.is_finite() && (0.0..=1.0).contains(&l.cap)
+    }
+
+    #[inline]
+    fn prior_precision(param: usize) -> f64 {
+        if param == 0 {
+            Self::SLOPE_PRECISION
+        } else {
+            Self::INTERCEPT_PRECISION
+        }
+    }
+
+    #[inline]
+    fn is_capped(l: &BudgetLabel, z: f64) -> bool {
+        l.cap < 1.0 && z > Self::logit(f64::from(l.cap))
+    }
+
+    /// Extract calibration labels from one verified draft tree.
+    ///
+    /// - `tokens[0..n]`, `parents[0..n]`: rooted tree in topological order (`parents[row] < row` for `row > 0`).
+    /// - `raw_probs[0..n]`: each node's raw draft probability `q in [0, 1]`, or `NaN` / `< 0` for non-draft lookup nodes.
+    /// - `caps[0..n]`: each node's acceptance cap in `[0, 1]`.
+    /// - `accepted_path`: accepted node indices `> 0` along the target's walk (as returned by `verify_draft_tree`).
+    /// - `bonus_tok`: the target's next token sampled at the end of `accepted_path`.
+    pub fn tree_labels(
+        tokens: &[u32],
+        parents: &[u8],
+        raw_probs: &[f32],
+        caps: &[f32],
+        accepted_path: &[usize],
+        bonus_tok: u32,
+    ) -> Vec<BudgetLabel> {
+        let n = tokens.len();
+        if n <= 1 || parents.len() != n || raw_probs.len() != n || caps.len() != n {
+            return Vec::new();
+        }
+        let mut selections = Vec::with_capacity(accepted_path.len() + 1);
+        for &node in accepted_path {
+            if node >= n {
+                return Vec::new();
+            }
+            selections.push(tokens[node]);
+        }
+        selections.push(bonus_tok);
+
+        const OFF: usize = usize::MAX;
+        let mut place = vec![OFF; n];
+        place[0] = 0;
+        let mut out = Vec::new();
+        for row in 1..n {
+            let parent = usize::from(parents[row]);
+            if parent >= row {
+                return Vec::new();
+            }
+            let at = place[parent];
+            if at == OFF || at >= selections.len() {
+                continue;
+            }
+            let accepted = tokens[row] == selections[at];
+            if accepted {
+                place[row] = at + 1;
+            }
+            let q = raw_probs[row];
+            let cap = caps[row];
+            if q.is_finite() && (0.0..=1.0).contains(&q) && cap.is_finite() && (0.0..=1.0).contains(&cap) {
+                out.push(BudgetLabel {
+                    position: at.min(VERIFY_BUDGET_POSITIONS - 1),
+                    feature: Self::logit(f64::from(q)) as f32,
+                    accepted,
+                    cap,
+                });
+            }
+        }
+        out
+    }
+
+    /// Record one round's labels across active lanes (`(sampled, labels)` per lane) and refit every [`Self::REFIT_CYCLES`].
+    pub fn observe(&mut self, lanes: &[(bool, &[BudgetLabel])]) {
+        if lanes.is_empty() {
+            return;
+        }
+        for &(sampled, batch) in lanes {
+            let idx = usize::from(sampled);
+            let kept = &mut self.labels[idx];
+            let next = &mut self.next[idx];
+            for &label in batch {
+                if !Self::valid_label(&label) {
+                    continue;
+                }
+                if kept.len() < Self::MAX_LABELS {
+                    kept.push(label);
+                } else {
+                    kept[*next] = label;
+                    *next = (*next + 1) % Self::MAX_LABELS;
+                }
+            }
+        }
+        self.cycles += 1;
+        if self.cycles % Self::REFIT_CYCLES == 0 {
+            self.refit();
+        }
+    }
+
+    /// Convenience wrapper for single-lane decode.
+    pub fn observe_one(&mut self, sampled: bool, labels: &[BudgetLabel]) {
+        self.observe(&[(sampled, labels)]);
+    }
+
+    /// Force an immediate MAP refit for any mode that has collected labels.
+    pub fn refit(&mut self) {
+        for sampled in [false, true] {
+            let idx = usize::from(sampled);
+            if !self.labels[idx].is_empty() {
+                let ordered = self.labels(sampled);
+                self.acceptance[idx] = Self::fit(&ordered, self.acceptance[idx]);
+            }
+        }
+    }
+
+    /// Maximum a posteriori logistic fit of `labels` under the Gaussian prior around [`Acceptance::PRIOR`],
+    /// using damped Newton steps from `start`.
+    pub fn fit(labels: &[BudgetLabel], start: Acceptance) -> Acceptance {
+        const P: usize = VerifyBudget::PARAMS;
+        let to_params = |a: Acceptance| -> [f64; P] {
+            let mut v = [0.0f64; P];
+            v[0] = f64::from(a.slope);
+            for i in 0..VERIFY_BUDGET_POSITIONS {
+                v[1 + i] = f64::from(a.intercepts[i]);
+            }
+            v
+        };
+        let objective = |theta: &[f64; P], prior: &[f64; P]| -> f64 {
+            let mut val = 0.0f64;
+            for l in labels {
+                if !Self::valid_label(l) {
+                    continue;
+                }
+                let z = theta[0] * f64::from(l.feature) + theta[1 + l.position];
+                if Self::is_capped(l, z) {
+                    let c = f64::from(l.cap).clamp(1.0e-6, 1.0 - 1.0e-6);
+                    val -= if l.accepted { c.ln() } else { (-c).ln_1p() };
+                    continue;
+                }
+                let margin = if l.accepted { z } else { -z };
+                val += if margin > 0.0 {
+                    (-margin).exp().ln_1p()
+                } else {
+                    -margin + margin.exp().ln_1p()
+                };
+            }
+            for i in 0..P {
+                let d = theta[i] - prior[i];
+                val += 0.5 * Self::prior_precision(i) * d * d;
+            }
+            val
+        };
+        let solve = |mut h: [[f64; P]; P], mut g: [f64; P]| -> [f64; P] {
+            for col in 0..P {
+                let mut pivot = col;
+                for row in (col + 1)..P {
+                    if h[row][col].abs() > h[pivot][col].abs() {
+                        pivot = row;
+                    }
+                }
+                h.swap(col, pivot);
+                g.swap(col, pivot);
+                let diag = h[col][col];
+                if diag.abs() < 1e-18 {
+                    continue;
+                }
+                for row in (col + 1)..P {
+                    let factor = h[row][col] / diag;
+                    for k in col..P {
+                        h[row][k] -= factor * h[col][k];
+                    }
+                    g[row] -= factor * g[col];
+                }
+            }
+            let mut x = [0.0f64; P];
+            for row in (0..P).rev() {
+                let mut sum = g[row];
+                for k in (row + 1)..P {
+                    sum -= h[row][k] * x[k];
+                }
+                x[row] = if h[row][row].abs() >= 1e-18 { sum / h[row][row] } else { 0.0 };
+            }
+            x
+        };
+
+        let prior = to_params(Acceptance::PRIOR);
+        let mut theta = to_params(start);
+        let mut current = objective(&theta, &prior);
+        for _ in 0..Self::NEWTON_ITERS {
+            let mut grad = [0.0f64; P];
+            let mut hess = [[0.0f64; P]; P];
+            for l in labels {
+                if !Self::valid_label(l) {
+                    continue;
+                }
+                let b = 1 + l.position;
+                let x = f64::from(l.feature);
+                let z = theta[0] * x + theta[b];
+                if Self::is_capped(l, z) {
+                    continue;
+                }
+                let p = 1.0 / (1.0 + (-z).exp());
+                let resid = p - if l.accepted { 1.0 } else { 0.0 };
+                let w = p * (1.0 - p);
+                grad[0] += resid * x;
+                grad[b] += resid;
+                hess[0][0] += w * x * x;
+                hess[0][b] += w * x;
+                hess[b][0] += w * x;
+                hess[b][b] += w;
+            }
+            for i in 0..P {
+                let pr = Self::prior_precision(i);
+                grad[i] += pr * (theta[i] - prior[i]);
+                hess[i][i] += pr;
+            }
+            let step = solve(hess, grad);
+            let mut next = [0.0f64; P];
+            let mut val = current;
+            let mut scale = 1.0f64;
+            let mut moved = false;
+            for _ in 0..30 {
+                for i in 0..P {
+                    next[i] = theta[i] - scale * step[i];
+                }
+                val = objective(&next, &prior);
+                if val <= current {
+                    moved = true;
+                    break;
+                }
+                scale *= 0.5;
+            }
+            if !moved {
+                break;
+            }
+            let largest = (0..P).map(|i| (next[i] - theta[i]).abs()).fold(0.0f64, f64::max);
+            theta = next;
+            current = val;
+            if largest < 1.0e-9 {
+                break;
+            }
+        }
+        let mut intercepts = [0.0f32; VERIFY_BUDGET_POSITIONS];
+        for i in 0..VERIFY_BUDGET_POSITIONS {
+            intercepts[i] = theta[1 + i] as f32;
+        }
+        Acceptance { slope: theta[0] as f32, intercepts }
+    }
+
+    /// Merge descending draft-tree chances and host-lookup chain chances, returning up to `depth.min(15)` best chances.
+    pub fn lane_chances(tree: &[f32], chain: &[f32], depth: usize) -> Vec<f32> {
+        let cap = depth.min(15);
+        let mut out = Vec::with_capacity((tree.len() + chain.len()).min(cap));
+        let (mut i, mut j) = (0usize, 0usize);
+        while out.len() < cap && (i < tree.len() || j < chain.len()) {
+            let take_tree = match (tree.get(i), chain.get(j)) {
+                (Some(&a), Some(&b)) => a >= b,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            if take_tree {
+                out.push(tree[i]);
+                i += 1;
+            } else {
+                out.push(chain[j]);
+                j += 1;
+            }
+        }
+        out
+    }
+}
+
+/// Pass-width timing model for multi-lane row budgeting ([`share_rows_calibrated`]).
+///
+/// Models a multi-lane decode round's wall time for recorded pass width `W in {4, 8, 12, 16, 20, 24, 28, 32}` and
+/// `active_rows <= W` active rows as:
+/// `round_ms = draft_ms + pass_base_ms[W / 4 - 1] + (active_rows - n_lanes) * per_active_row_ms`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LanePassCosts {
+    /// Fixed per-round draft + commit + host overhead (ms).
+    pub draft_ms: f32,
+    /// Base target pass time (ms) for recorded pass widths `[4, 8, 12, 16, 20, 24, 28, 32]` at anchor-only active rows.
+    pub pass_base_ms: [f32; 8],
+    /// Marginal target pass time (ms) per additional active draft row (e.g. unique MoE experts).
+    pub per_active_row_ms: f32,
+}
+
+impl LanePassCosts {
+    /// Construct a multi-lane cost model from the single-lane timed [`StepCosts`].
+    ///
+    /// Preserves the real M5+ `FRAGS=1` (`<= 16` rows) vs `FRAGS=2` (`20..32` rows) dense/QSA step jump while
+    /// separating per-active-row MoE expert marginal cost so widening two lanes together (`16 -> 24`) properly
+    /// amortizes the `FRAGS=2` step.
+    pub fn from_step_costs(c: StepCosts) -> Self {
+        // Estimate per-active-row MoE marginal cost from M=4 -> M=8 -> M=16 single-lane timings.
+        let slope_4_8 = ((c.verify[2] - c.verify[1]) / 4.0).max(0.05);
+        let slope_8_16 = ((c.verify[3] - c.verify[2]) / 8.0).max(0.05);
+        // Multi-lane tokens share more experts as batch grows; ~65% of single-lane slope is marginal per active row.
+        let per_row = (0.5 * (slope_4_8 + slope_8_16) * 0.65).clamp(0.15, 2.5);
+        let b4 = (c.verify[1] - 3.0 * per_row).max(c.plain * 0.7);
+        let b8 = (c.verify[2] - 7.0 * per_row).max(b4);
+        let b16 = (c.verify[3] - 15.0 * per_row).max(b8);
+        let b12 = 0.5 * (b8 + b16);
+        // Crossing 16 -> 20 switches NAX dense tiles from FRAGS=1 to FRAGS=2 (~13% of b16 on M5 Pro).
+        // Going 20 -> 24 -> 28 -> 32 stays inside FRAGS=2 and adds only small fixed tile overhead (~2.5% per 4 rows).
+        let frags2_jump = (b16 * 0.13).max(1.0);
+        let step_over16 = (b16 * 0.025).max(0.2);
+        let b20 = b16 + frags2_jump;
+        let b24 = b20 + step_over16;
+        let b28 = b24 + step_over16;
+        let b32 = b28 + step_over16;
+        Self {
+            draft_ms: c.draft,
+            pass_base_ms: [b4, b8, b12, b16, b20, b24, b28, b32],
+            per_active_row_ms: per_row,
+        }
+    }
+
+    /// Reference M5 Pro Qwen4-35B-A3B UD-Q4_K_M + optimized DFlash-2 multi-lane costs.
+    pub fn m5_pro_default() -> Self {
+        Self {
+            draft_ms: 3.1,
+            // Pass base costs (ms) for W = 4, 8, 12, 16, 20, 24, 28, 32 (anchors only; active rows add per_active_row_ms).
+            pass_base_ms: [18.5, 20.5, 22.0, 23.0, 26.8, 27.6, 28.4, 29.2],
+            per_active_row_ms: 0.52,
+        }
+    }
+
+    /// Predicted total round wall time (ms) for recorded pass width `pass_width` (multiple of 4 in `4..=32`)
+    /// with `n_lanes` anchors and `extra_rows` active draft rows.
+    #[inline]
+    pub fn round_ms(&self, pass_width: usize, extra_rows: usize) -> f32 {
+        let idx = (pass_width / 4).saturating_sub(1).min(7);
+        self.draft_ms + self.pass_base_ms[idx] + (extra_rows as f32) * self.per_active_row_ms
+    }
+
+    /// Update the base cost of `pass_width` and `draft_ms` online from a measured round (`alpha = 1/16`),
+    /// clamping outlier stalls at `2.0x` predicted so background stalls do not distort budgeting.
+    pub fn observe_round(&mut self, pass_width: usize, n_lanes: usize, active_rows: usize, draft_ms: f32, pass_ms: f32) {
+        if !(draft_ms.is_finite() && draft_ms > 0.0 && pass_ms.is_finite() && pass_ms > 0.0) {
+            return;
+        }
+        let idx = (pass_width / 4).saturating_sub(1).min(7);
+        let extra = active_rows.saturating_sub(n_lanes);
+        let pred_pass = self.pass_base_ms[idx] + (extra as f32) * self.per_active_row_ms;
+        let clamped_pass = pass_ms.min(2.0 * pred_pass);
+        let implied_base = (clamped_pass - (extra as f32) * self.per_active_row_ms).max(1.0);
+        const ALPHA: f32 = 1.0 / 16.0;
+        self.pass_base_ms[idx] += ALPHA * (implied_base - self.pass_base_ms[idx]);
+        let clamped_draft = draft_ms.min(2.0 * self.draft_ms.max(0.5));
+        self.draft_ms += ALPHA * (clamped_draft - self.draft_ms);
+    }
+}
+
+/// Calibrated multi-lane row allocator: chooses the exact number of rows (`1..=8`, anchor included) for each lane
+/// that globally maximizes expected tokens per millisecond (`E[tokens] / E[round_ms]`) across all valid lane-slot
+/// assignments `{4, 8}^L` (`sum <= max_pass_rows`).
+///
+/// Unlike a greedy one-lane-at-a-time threshold (which blocks `16 -> 20` on the `FRAGS=2` step and never sees that
+/// widening two lanes jointly to `24` rows amortizes the step), exact enumeration over all `<= 16` width masks
+/// (`L <= 4`) finds the global `tok/ms` optimum in `< 1 us`.
+///
+/// Each lane's `reach[i]` holds the calibrated acceptance probabilities of its draft rows (`<= 7`), ordered best-first.
+pub fn share_rows_calibrated(
+    reach: &[&[f32]],
+    costs: &LanePassCosts,
+    max_pass_rows: usize,
+    verify_all: bool,
+) -> Vec<usize> {
+    let n_lanes = reach.len();
+    if n_lanes == 0 {
+        return Vec::new();
+    }
+    if verify_all {
+        let mut rows: Vec<usize> = reach.iter().map(|r| 1 + r.len().min(7)).collect();
+        let mut total_w: usize = rows.iter().map(|&r| if r > 4 { 8 } else { 4 }).sum();
+        for r in rows.iter_mut().rev() {
+            if total_w <= max_pass_rows {
+                break;
+            }
+            if *r > 4 {
+                *r = 4;
+                total_w -= 4;
+            }
+        }
+        return rows;
+    }
+
+    // Clamp to max 4 lanes for exact bitmask enumeration (if >4 ever passed, cap wide slots greedily).
+    let max_mask: usize = if n_lanes <= 4 { 1usize << n_lanes } else { 1 };
+    let mut best_rate = -1.0f32;
+    let mut best_rows = vec![1usize; n_lanes];
+
+    // Pre-collect sanitized probabilities per lane (prefix order preserved, max 7 drafts/lane).
+    let mut cands: Vec<(f32, usize)> = Vec::with_capacity(n_lanes * 7);
+    let mut cur_rows = vec![1usize; n_lanes];
+
+    for mask in 0..max_mask {
+        let mut pass_w = 0usize;
+        let mut mask_redundant = false;
+        for i in 0..n_lanes {
+            let wide = (mask >> i) & 1 != 0;
+            if wide && reach[i].len() <= 3 {
+                // Giving an 8-row slot to a lane with <=3 drafts can never use rows 5..8.
+                mask_redundant = true;
+                break;
+            }
+            pass_w += if wide { 8 } else { 4 };
+        }
+        if mask_redundant || pass_w > max_pass_rows {
+            continue;
+        }
+
+        cands.clear();
+        for (i, r) in reach.iter().enumerate() {
+            let cap = if (mask >> i) & 1 != 0 { 7 } else { 3 };
+            for &p in r.iter().take(cap) {
+                let pc = if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 };
+                cands.push((pc, i));
+            }
+        }
+        // Sort descending by probability (tie-break by lane index for determinism).
+        cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        cur_rows.fill(1);
+        let mut expected = n_lanes as f32;
+        let base_rate = expected / costs.round_ms(pass_w, 0).max(1e-6);
+        if base_rate > best_rate {
+            best_rate = base_rate;
+            best_rows.copy_from_slice(&cur_rows);
+        }
+
+        for (k_idx, &(p, lane)) in cands.iter().enumerate() {
+            expected += p;
+            cur_rows[lane] += 1;
+            // Compute actual required pass width for `cur_rows` (a lane with <=4 rows only needs a 4-row slot).
+            let eff_w: usize = cur_rows.iter().map(|&r| if r > 4 { 8 } else { 4 }).sum();
+            let rate = expected / costs.round_ms(eff_w, k_idx + 1).max(1e-6);
+            if rate > best_rate {
+                best_rate = rate;
+                best_rows.copy_from_slice(&cur_rows);
+            }
+        }
+    }
+    best_rows
+}
+
 /// Decides, for one request, whether to draft and how many drafts to verify.
 ///
 /// A finished draft has been paid for, so the width is the `k` with the largest `tokens(k) - rate * ms(k)`: time spent
@@ -274,6 +849,8 @@ pub struct DraftPolicy {
     /// Accepted and predicted drafts per round, averaged; their ratio corrects the draft probabilities.
     accepted: f32,
     predicted: f32,
+    /// Optional online-calibrated logistic acceptance model from [`VerifyBudget`].
+    acceptance: Option<Acceptance>,
 }
 
 impl DraftPolicy {
@@ -299,6 +876,37 @@ impl DraftPolicy {
             plain_left: 0,
             accepted: 2.2,
             predicted: 2.2,
+            acceptance: None,
+        }
+    }
+
+    /// Attach or update an online-calibrated [`Acceptance`] model from [`VerifyBudget`].
+    pub fn set_acceptance(&mut self, acceptance: Acceptance) {
+        self.acceptance = Some(acceptance);
+    }
+
+    /// The attached online-calibrated [`Acceptance`] model, if any.
+    pub fn acceptance(&self) -> Option<Acceptance> {
+        self.acceptance
+    }
+
+    /// Calibrated conditional acceptance probability for raw draft probability `q` at proposal depth `pos` (`0..7`).
+    /// Uses the attached [`VerifyBudget`] [`Acceptance`] model when present (avoiding double-counting `logit_bias`),
+    /// otherwise falls back to [`Acceptance::LEGACY`] shifted by `self.logit_bias()`.
+    #[inline]
+    pub fn step_prob(&self, q: f32, pos: usize) -> f32 {
+        match self.acceptance {
+            Some(acc) => acc.predict(q, pos, 1.0),
+            None => Acceptance::LEGACY.predict_with_bias(q, pos, self.logit_bias(), 1.0),
+        }
+    }
+
+    /// Unbiased prior conditional acceptance probability for raw draft probability `q` at proposal depth `pos`.
+    #[inline]
+    pub fn prior_step_prob(&self, q: f32, pos: usize) -> f32 {
+        match self.acceptance {
+            Some(_) => Acceptance::PRIOR.predict(q, pos, 1.0),
+            None => Acceptance::LEGACY.predict(q, pos, 1.0),
         }
     }
 
@@ -473,5 +1081,109 @@ mod tests {
         std::fs::write(&file, "a garbage\n").unwrap();
         assert_eq!(CostTable::load(&file, "a"), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn verify_budget_tree_labels_walk_and_skip_non_draft() {
+        // Tree: 0 -> 1 (tok 10, accepted), 0 -> 2 (tok 20, rejected sibling),
+        //       1 -> 3 (tok 30, rejected child of 1), 1 -> 4 (tok 40, accepted),
+        //       2 -> 5 (tok 50, off-path — must NOT emit a label!),
+        //       4 -> 6 (tok 60, lookup node raw_prob=NaN — must NOT emit a label!).
+        let tokens = [1, 10, 20, 30, 40, 50, 60];
+        let parents = [0, 0, 0, 1, 1, 2, 4];
+        let raw_probs = [f32::NAN, 0.8, 0.15, 0.3, 0.6, 0.5, f32::NAN];
+        let caps = [1.0, 1.0, 0.5, 1.0, 0.7, 1.0, 1.0];
+        let path = [1usize, 4usize];
+        let bonus = 99u32;
+
+        let labels = VerifyBudget::tree_labels(&tokens, &parents, &raw_probs, &caps, &path, bonus);
+        assert_eq!(labels.len(), 4, "expected labels for rows 1, 2, 3, 4 only: {labels:?}");
+        assert_eq!((labels[0].position, labels[0].accepted, labels[0].cap), (0, true, 1.0));
+        assert_eq!((labels[1].position, labels[1].accepted, labels[1].cap), (0, false, 0.5));
+        assert_eq!((labels[2].position, labels[2].accepted, labels[2].cap), (1, false, 1.0));
+        assert_eq!((labels[3].position, labels[3].accepted, labels[3].cap), (1, true, 0.7));
+    }
+
+    #[test]
+    fn verify_budget_newton_fit_recovers_separable_regime_and_keeps_modes_separate() {
+        let mut budget = VerifyBudget::new();
+        assert_eq!(budget.acceptance(false), Acceptance::PRIOR);
+        assert_eq!(budget.acceptance(true), Acceptance::PRIOR);
+
+        // Greedy sees very high acceptance at pos 0..3; sampled sees low acceptance.
+        let mut greedy_labels = Vec::new();
+        let mut sampled_labels = Vec::new();
+        for i in 0..40 {
+            let pos = i % 4;
+            greedy_labels.push(BudgetLabel { position: pos, feature: 0.5, accepted: i % 10 != 0, cap: 1.0 });
+            sampled_labels.push(BudgetLabel { position: pos, feature: 0.5, accepted: i % 5 == 0, cap: 1.0 });
+        }
+        // Observe 64 cycles so automatic refit fires once (cycling through all 40 labels across pos 0..3).
+        for c in 0..VerifyBudget::REFIT_CYCLES as usize {
+            let i = (c * 2) % greedy_labels.len();
+            budget.observe(&[(false, &greedy_labels[i..i + 2]), (true, &sampled_labels[i..i + 2])]);
+        }
+        let g = budget.acceptance(false);
+        let s = budget.acceptance(true);
+        assert!(g.predict(0.6, 0, 1.0) > Acceptance::PRIOR.predict(0.6, 0, 1.0) + 0.05, "greedy should calibrate up: {g:?}");
+        assert!(s.predict(0.6, 0, 1.0) < Acceptance::PRIOR.predict(0.6, 0, 1.0) - 0.05, "sampled should calibrate down: {s:?}");
+        // Verify ring buffer wrap at MAX_LABELS preserves oldest-first order.
+        for _ in 0..120 {
+            budget.observe(&[(false, &greedy_labels)]);
+        }
+        assert_eq!(budget.labels(false).len(), VerifyBudget::MAX_LABELS);
+    }
+
+    #[test]
+    fn verify_budget_fit_respects_capped_labels() {
+        // Labels capped at 0.25 with high feature logit should not push intercept/slope unboundedly.
+        let labels: Vec<BudgetLabel> = (0..200)
+            .map(|i| BudgetLabel { position: 0, feature: 4.0, accepted: i % 4 == 0, cap: 0.25 })
+            .collect();
+        let fitted = VerifyBudget::fit(&labels, Acceptance::PRIOR);
+        assert_eq!(fitted, Acceptance::PRIOR, "fully capped labels must leave prior unchanged");
+    }
+
+    #[test]
+    fn share_rows_calibrated_widens_3_lanes_to_24_when_jointly_profitable() {
+        let costs = LanePassCosts::m5_pro_default();
+        // Realistic code_gen / concurrent_3 reach where each lane has ~1.35 extra expected tokens in rows 5..8:
+        // 16 rows (8+4+4) = (3.95 + 2.60 + 2.60) / (3.1 + 23.0 + 13*0.52) = 9.15 / 32.86 = 0.2785 tok/ms
+        // 20 rows (8+8+4) = (3.95 + 3.95 + 2.60) / (3.1 + 26.8 + 17*0.52) = 10.50 / 38.74 = 0.2710 tok/ms (loses!)
+        // 24 rows (8+8+8) = (3.95 + 3.95 + 3.95) / (3.1 + 27.6 + 21*0.52) = 11.85 / 41.62 = 0.2847 tok/ms (WINS!)
+        let lane = [0.75, 0.50, 0.35, 0.40, 0.36, 0.32, 0.27];
+        let rows = share_rows_calibrated(&[&lane, &lane, &lane], &costs, 32, false);
+        assert_eq!(rows, vec![8, 8, 8], "joint 16->24 widening must beat 8+4+4 even though 8+8+4 loses: got {rows:?}");
+    }
+
+    #[test]
+    fn share_rows_calibrated_stays_compact_on_low_confidence_and_packs_8_4_4_in_frags1() {
+        let costs = LanePassCosts::m5_pro_default();
+        // Low-confidence prose: stays compact inside FRAGS=1 (<= 16 rows).
+        let low = [0.40, 0.15, 0.05, 0.02, 0.01, 0.01, 0.01];
+        let r_low = share_rows_calibrated(&[&low, &low, &low], &costs, 32, false);
+        let w_low: usize = r_low.iter().map(|&r| if r > 4 { 8 } else { 4 }).sum();
+        assert!(w_low <= 12, "low-confidence 3 lanes must stay <= 12 pass width, got {r_low:?}");
+        assert!(r_low.iter().all(|&r| r <= 3), "low tail rows must be pruned, got {r_low:?}");
+
+        // One confident lane + two weak lanes: widens ONLY the confident lane into free FRAGS=1 slots (8+4+4 = 16).
+        let high = [0.90, 0.80, 0.70, 0.55, 0.45, 0.35, 0.25];
+        let r_mix = share_rows_calibrated(&[&high, &low, &low], &costs, 32, false);
+        assert!(r_mix[0] >= 7, "confident lane should widen inside FRAGS=1, got {r_mix:?}");
+        assert!(r_mix[1] <= 3 && r_mix[2] <= 3, "weak lanes stay compact, got {r_mix:?}");
+
+        // verify_all honors max_pass_rows.
+        assert_eq!(share_rows_calibrated(&[&low, &low, &low], &costs, 32, true), vec![8, 8, 8]);
+        assert_eq!(share_rows_calibrated(&[&low, &low, &low], &costs, 16, true), vec![8, 4, 4]);
+    }
+
+    #[test]
+    fn lane_pass_costs_from_step_costs_and_observe_round_stable() {
+        let mut c = LanePassCosts::from_step_costs(M5);
+        assert!(c.pass_base_ms[4] > c.pass_base_ms[3], "FRAGS=2 jump at W=20");
+        let before = c.pass_base_ms[3];
+        // A huge 500 ms stall must be clamped and not blow up the cost table.
+        c.observe_round(16, 3, 14, 3.0, 500.0);
+        assert!(c.pass_base_ms[3] < before * 1.15, "stall must be damped: {before} -> {}", c.pass_base_ms[3]);
     }
 }
