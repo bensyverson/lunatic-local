@@ -17,7 +17,11 @@ fn try_gpu() -> Option<Gpu> {
     if std::env::var_os("LUNATIC_FORCE_NO_GPU").is_some() {
         return None;
     }
-    Gpu::new().ok().filter(verify_nax_ok)
+    let g = Gpu::new().ok().filter(verify_nax_ok);
+    if g.is_none() && std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1") {
+        panic!("LUNATIC_REQUIRE_GPU=1 but verify_nax_ok(Gpu::new()) failed");
+    }
+    g
 }
 
 /// Uniform in `-scale ..= scale`.
@@ -58,7 +62,7 @@ fn hyper_connection_mix_matches_cpu() {
     let Some(gpu) = try_gpu() else { return };
     let mut rnd = rng();
     let (n, k) = (96usize, 256usize);
-    for m in [2usize, 4, 7, 8] {
+    for m in [2usize, 4, 7, 8, 16, 24] {
         let codes: Vec<i8> = (0..4 * n * k).map(|_| rnd(127.0) as i8).collect();
         let scales: Vec<half::f16> = (0..4 * n * k / 32).map(|_| half::f16::from_f32(6e-4 + rnd(3e-4))).collect();
         let x: Vec<i8> = (0..m * k).map(|_| rnd(127.0) as i8).collect();
@@ -86,6 +90,56 @@ fn hyper_connection_mix_matches_cpu() {
         gpu.run_items(&[Item::Dispatch2(&p, &q4_op_push(Q4_OP_HC_UP_MIX_VERIFY, n as u32, k as u32, 0, 0, 0, 0.25, 0.0), n as u32 / 32, 1, false)], 1).unwrap();
         let got: Vec<f32> = read(&gpu, &cur, m * n);
         check(&format!("hyper-connection mix m={m}"), &got, &want, 2e-6, &read(&gpu, &q8, m * n), &read(&gpu, &qs, m * n / 32));
+
+        // Also test fused `lo_silu` + `inject_w` path (`pc.a2 = stride = k + 4`, `pc.a3 = 4`).
+        let stride = k + 4;
+        let lo_inj: Vec<f32> = (0..m * stride).map(|_| rnd(2.0)).collect();
+        let mut x_f = vec![0i8; m * k];
+        let mut sa_f = vec![0.0f32; m * k / 32];
+        let mut want_inj = vec![0.0f32; m * 4];
+        for t in 0..m {
+            for b in 0..k / 32 {
+                let mut vals = [0.0f32; 32];
+                let mut amax = 0.0f32;
+                for i in 0..32 {
+                    let v = lo_inj[t * stride + b * 32 + i] * 0.25;
+                    vals[i] = v / (1.0 + (-v).exp());
+                    amax = amax.max(vals[i].abs());
+                }
+                let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                sa_f[t * (k / 32) + b] = amax / 127.0;
+                for i in 0..32 {
+                    x_f[t * k + b * 32 + i] = (vals[i] * inv).round().clamp(-127.0, 127.0) as i8;
+                }
+            }
+            for s in 0..4 {
+                let iv = lo_inj[t * stride + k + s] * 0.25;
+                want_inj[t * 4 + s] = 2.0 / (1.0 + (-iv).exp());
+            }
+        }
+        let mut want_f = vec![0.0f32; m * n];
+        for (i, w) in want_f.iter_mut().enumerate() {
+            let (t, c) = (i / n, i % n);
+            *w = (0..4).map(|s| {
+                let r = s * n + c;
+                let g: f64 = (0..k).map(|j| {
+                    let (a, b) = (codes[r * k + j] as f64 * scales[(r * k + j) / 32].to_f64(), x_f[t * k + j] as f64 * sa_f[(t * k + j) / 32] as f64);
+                    a * b
+                }).sum();
+                xn[(t * 4 + s) * n + c] / (1.0 + (-g as f32).exp())
+            }).sum::<f32>() * 0.25;
+        }
+        let b_lo = upload(&gpu, bytemuck::cast_slice(&lo_inj));
+        let b_inj = nan(m * 4 * 4);
+        let (cur2, q82, qs2) = (nan(m * n * 4), nan(m * n), nan(m * n / 8));
+        let p2 = pipe_q4_hc_mix_verify_nax(&gpu, m as u32, &input[0], &input[1], &b_lo, &b_inj, &input[4], &cur2, &q82, &qs2).unwrap();
+        gpu.run_items(&[Item::Dispatch2(&p2, &q4_op_push(Q4_OP_HC_UP_MIX_VERIFY, n as u32, k as u32, stride as u32, 4, 0, 0.25, 0.0), n as u32 / 32, 1, false)], 1).unwrap();
+        let got_f: Vec<f32> = read(&gpu, &cur2, m * n);
+        check(&format!("hyper-connection fused mix m={m}"), &got_f, &want_f, 5e-5, &read(&gpu, &q82, m * n), &read(&gpu, &qs2, m * n / 32));
+        let got_inj: Vec<f32> = read(&gpu, &b_inj, m * 4);
+        for (i, (g, w)) in got_inj.iter().zip(&want_inj).enumerate() {
+            assert!((g - w).abs() < 1e-5, "inject_w m={m}[{i}]: got {g}, want {w}");
+        }
     }
 }
 
@@ -368,6 +422,150 @@ fn sparse_attention_matches_cpu() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn gdn_conv_qk_gb_verify_matches_cpu() {
+    let Some(gpu) = try_gpu() else { return };
+    let mut rnd = rng();
+    let (nk, nv, hd, eps) = (4usize, 8usize, 128usize, 1e-6f32);
+    let conv_dim = (2 * nk + nv) * hd;
+    let qkvz_dim = conv_dim + nv * hd;
+    let conv_elems = conv_dim * 3;
+    for &(m, used, tree, replay) in &[
+        (1usize, 1usize, false, false),
+        (4, 3, false, false),
+        (8, 8, true, false),
+        (8, 5, true, true),
+        (16, 12, true, false),
+        (16, 10, true, true),
+    ] {
+        let qkvz: Vec<f32> = (0..m * qkvz_dim).map(|_| rnd(1.5)).collect();
+        let conv_w: Vec<f32> = (0..conv_dim * 4).map(|_| rnd(0.5)).collect();
+        let gdn_conv_init: Vec<f32> = (0..2 * conv_elems).map(|_| rnd(1.0)).collect();
+        let ba: Vec<f32> = (0..m * 2 * nv).map(|_| rnd(2.0)).collect();
+        let ssm_dt: Vec<f32> = (0..nv).map(|_| rnd(0.5)).collect();
+        let ssm_a: Vec<f32> = (0..nv).map(|_| -0.1 - rnd(0.1).abs()).collect();
+        let mut fr = vec![0u32; 16];
+        fr[1] = 1; // src_slot
+        fr[2] = 2; // n_slots
+        fr[6] = (if replay { 0x4000_0000 } else if m > 1 { 0x2000_0000 } else { 0 })
+            | (if tree { Q4_RMODE_TREE } else { 0 })
+            | (used as u32);
+        // Valid tree parents & depths for m=8 / m=16, and path for replay.
+        let parents: [usize; 16] = [0, 0, 0, 1, 1, 2, 3, 6, 4, 5, 7, 8, 9, 10, 11, 12];
+        let depths: [usize; 16] = [0, 1, 1, 2, 2, 2, 3, 4, 3, 3, 5, 4, 4, 6, 5, 5];
+        let path: [usize; 16] = [0, 1, 3, 6, 7, 10, 13, 2, 5, 9, 12, 15, 4, 8, 11, 14];
+        if m <= 8 {
+            fr[8] = (0..8).map(|i| ((parents[i] & 7) as u32) << (4 * i)).sum();
+            fr[9] = (0..8).map(|i| ((depths[i] & 7) as u32) << (4 * i)).sum();
+            fr[12] = (0..8).map(|i| ((path[i] & 7) as u32) << (4 * i)).sum();
+        } else {
+            fr[8] = (0..8).map(|i| ((parents[i] & 15) as u32) << (4 * i)).sum();
+            fr[13] = (0..8).map(|i| ((parents[8 + i] & 15) as u32) << (4 * i)).sum();
+            fr[9] = (0..8).map(|i| ((depths[i] & 15) as u32) << (4 * i)).sum();
+            fr[14] = (0..8).map(|i| ((depths[8 + i] & 15) as u32) << (4 * i)).sum();
+            fr[12] = (0..8).map(|i| ((path[i] & 15) as u32) << (4 * i)).sum();
+            fr[15] = (0..8).map(|i| ((path[8 + i] & 15) as u32) << (4 * i)).sum();
+        }
+        let b_qkvz = upload(&gpu, bytemuck::cast_slice(&qkvz));
+        let b_cw = upload(&gpu, bytemuck::cast_slice(&conv_w));
+        let b_ba = upload(&gpu, bytemuck::cast_slice(&ba));
+        let b_dt = upload(&gpu, bytemuck::cast_slice(&ssm_dt));
+        let b_a = upload(&gpu, bytemuck::cast_slice(&ssm_a));
+        let b_fr = upload(&gpu, bytemuck::cast_slice(&fr));
+        let b_dummy = upload(&gpu, &[0u8; 64]);
+
+        // Reference: existing 2-dispatch path (`Q4_OP_GDN_CONV_SILU` + `Q4_OP_GDN_QK_NORM_GB`).
+        let b_conv_ref = upload(&gpu, bytemuck::cast_slice(&gdn_conv_init));
+        let b_silu_ref = upload(&gpu, bytemuck::cast_slice(&vec![f32::NAN; m * conv_dim]));
+        let b_gb_ref = upload(&gpu, bytemuck::cast_slice(&vec![f32::NAN; m * 2 * nv]));
+        let p_cs = pipe_q4_op(&gpu, Q4_OP_GDN_CONV_SILU, m as u32, &b_qkvz, &b_cw, &b_conv_ref, &b_silu_ref, &b_dummy, &b_fr).unwrap();
+        let p_qk = pipe_q4_op(&gpu, Q4_OP_GDN_QK_NORM_GB, m as u32, &b_silu_ref, &b_ba, &b_dt, &b_a, &b_gb_ref, if replay { &b_fr } else { &b_dummy }).unwrap();
+        gpu.run_items(
+            &[
+                Item::Dispatch2(&p_cs, &q4_op_push(Q4_OP_GDN_CONV_SILU, conv_dim as u32, 0, qkvz_dim as u32, conv_elems as u32, 0, 0.0, 0.0), (conv_dim as u32).div_ceil(256), 1, false),
+                Item::Dispatch2(&p_qk, &q4_op_push(Q4_OP_GDN_QK_NORM_GB, nk as u32, hd as u32, nv as u32, conv_dim as u32, replay as u32, eps, 0.0), (2 * nk + 1) as u32, m as u32, true),
+            ],
+            1,
+        ).unwrap();
+
+        // Fused single-dispatch path (`pipe_q4_gdn_conv_qk_gb_verify`).
+        let b_conv_got = upload(&gpu, bytemuck::cast_slice(&gdn_conv_init));
+        let b_silu_got = upload(&gpu, bytemuck::cast_slice(&vec![f32::NAN; m * conv_dim]));
+        let b_gb_got = upload(&gpu, bytemuck::cast_slice(&vec![f32::NAN; m * 2 * nv]));
+        let p_fused = pipe_q4_gdn_conv_qk_gb_verify(&gpu, m as u32, &b_qkvz, &b_cw, &b_conv_got, &b_silu_got, &b_ba, &b_dt, &b_a, &b_gb_got, &b_fr).unwrap();
+        let pc = PcQ4GdnConvQk {
+            conv_dim: conv_dim as u32,
+            layer_conv_off: 0,
+            qkvz_dim: qkvz_dim as u32,
+            gdn_conv_elems: conv_elems as u32,
+            nk: nk as u32,
+            nv: nv as u32,
+            flags: replay as u32,
+            eps,
+        };
+        gpu.run_items(&[Item::Dispatch2(&p_fused, bytemuck::bytes_of(&pc), (2 * nk + nv + 1) as u32, 1, false)], 1).unwrap();
+
+        let (silu_ref, silu_got): (Vec<f32>, Vec<f32>) = (read(&gpu, &b_silu_ref, used * conv_dim), read(&gpu, &b_silu_got, used * conv_dim));
+        for (i, (g, w)) in silu_got.iter().zip(&silu_ref).enumerate() {
+            assert!((g - w).abs() < 2e-6, "gdn_conv_qk_gb silu m={m} used={used} tree={tree} replay={replay} [{i}]: got {g}, want {w}");
+        }
+        let (gb_ref, gb_got): (Vec<f32>, Vec<f32>) = (read(&gpu, &b_gb_ref, used * 2 * nv), read(&gpu, &b_gb_got, used * 2 * nv));
+        for (i, (g, w)) in gb_got.iter().zip(&gb_ref).enumerate() {
+            assert!((g - w).abs() < 2e-6, "gdn_conv_qk_gb gb m={m} used={used} tree={tree} replay={replay} [{i}]: got {g}, want {w}");
+        }
+        let (conv_ref, conv_got): (Vec<f32>, Vec<f32>) = (read(&gpu, &b_conv_ref, 2 * conv_elems), read(&gpu, &b_conv_got, 2 * conv_elems));
+        assert_eq!(conv_got, conv_ref, "gdn_conv state mismatch m={m} used={used} tree={tree} replay={replay}");
+    }
+}
+
+#[test]
+fn sh_gu_swiglu_verify_matches_cpu() {
+    let Some(gpu) = try_gpu() else { return };
+    let mut rnd = rng();
+    let (n_ff, k) = (512usize, 2048usize);
+    let codes: Vec<i8> = (0..2 * n_ff * k).map(|_| rnd(127.0) as i8).collect();
+    let scales: Vec<half::f16> = (0..2 * n_ff * k / 32).map(|_| half::f16::from_f32(5e-4 + rnd(2e-4))).collect();
+    let scale_bits: Vec<u16> = scales.iter().map(|v| v.to_bits()).collect();
+    let b_c = upload(&gpu, bytemuck::cast_slice(&codes));
+    let b_p = upload(&gpu, bytemuck::cast_slice(&scale_bits));
+    for m in [2usize, 4, 8, 16, 24] {
+        let x: Vec<i8> = (0..m * k).map(|_| rnd(127.0) as i8).collect();
+        let sa: Vec<f32> = (0..m * k / 32).map(|_| 0.01 + rnd(0.005)).collect();
+        let mut want = vec![0.0f32; m * n_ff];
+        for t in 0..m {
+            for r in 0..n_ff {
+                let dot = |row: usize| -> f32 {
+                    let mut sum = 0.0f64;
+                    for b in 0..k / 32 {
+                        let mut isum = 0i32;
+                        for e in 0..32 {
+                            isum += codes[row * k + b * 32 + e] as i32 * x[t * k + b * 32 + e] as i32;
+                        }
+                        sum += isum as f64 * scales[row * (k / 32) + b].to_f64() * sa[t * (k / 32) + b] as f64;
+                    }
+                    sum as f32
+                };
+                let g = dot(r);
+                let u = dot(n_ff + r);
+                want[t * n_ff + r] = g / (1.0 + (-g).exp()) * u;
+            }
+        }
+        let b_x = upload(&gpu, bytemuck::cast_slice(&x));
+        let b_sa = upload(&gpu, bytemuck::cast_slice(&sa));
+        let out_q8 = upload(&gpu, &vec![0xFFu8; m * n_ff]);
+        let out_sa = upload(&gpu, bytemuck::cast_slice(&vec![f32::NAN; m * n_ff / 32]));
+        let p = pipe_q4_sh_gu_swiglu_verify_nax(&gpu, m as u32, 4, &b_c, &b_p, &b_x, &b_sa, &out_q8, &out_sa).unwrap();
+        let pc = PcQ4ShGu { n_ff: n_ff as u32, n_blocks: (k / 32) as u32, pad0: 0, pad1: 0 };
+        gpu.run_items(&[Item::Dispatch2(&p, bytemuck::bytes_of(&pc), (n_ff / 32) as u32, 1, false)], 1).unwrap();
+        let (gq, gsa): (Vec<i8>, Vec<f32>) = (read(&gpu, &out_q8, m * n_ff), read(&gpu, &out_sa, m * n_ff / 32));
+        let top = want.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+        for (i, &w) in want.iter().enumerate() {
+            let d = gsa[i / 32];
+            assert!((gq[i] as f32 * d - w).abs() <= 0.501 * d + 2e-5 * top, "sh_gu_swiglu m={m}[{i}]: got {} * {d}, want {w}", gq[i]);
         }
     }
 }

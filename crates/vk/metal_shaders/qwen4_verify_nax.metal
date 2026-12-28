@@ -52,7 +52,7 @@ inline uint lane_row(uint lane) { return ((lane >> 4u) & 1u) * 4u + ((lane >> 1u
 constexpr constant float LOW = 4096.0f;
 inline half4 low4(float4 v, half4 rounded) { return half4((v - float4(rounded)) * LOW); }
 
-#if SPEC_0 == 0 || SPEC_0 == 5
+#if SPEC_0 == 0 || SPEC_0 == 5 || SPEC_0 == 11
 #if SPEC_1 == 0
 typedef int8_t X;  // int8 activations directly into Apple10 INT8 NAX
 typedef int8_t W;
@@ -226,7 +226,7 @@ inline void dense_sums(
 }
 #endif
 
-#if SPEC_0 == 4 || SPEC_0 == 5
+#if SPEC_0 == 4 || SPEC_0 == 5 || SPEC_0 == 11
 // One Q8_0 block, a value a lane (`warp_quant_store` of qwen4_ops.metal).
 inline void quant_store(float v, uint lane, uint blk, device char4* q8, device float* sa) {
     const float amax = simd_max(fabs(v));
@@ -400,36 +400,38 @@ kernel void main0(
 ) {
     constexpr uint CHUNK = (M < 8u) ? M : 8u;
     constexpr uint OWN = COLS / 16u;
-    constexpr uint PARTS_F = 8u * CHUNK * COLS;
+    constexpr uint PARTS_F = 4u * CHUNK * COLS;
     constexpr uint STAGE_F = (PARTS_F > M * 72u) ? PARTS_F : (M * 72u);
     alignas(16) threadgroup float raw_tg[STAGE_F];
     threadgroup float (*parts)[CHUNK * COLS] = reinterpret_cast<threadgroup float (*)[CHUNK * COLS]>(raw_tg);
     const uint n = pc.a0, col = tgid.x * COLS;
     float4 acc[HALVES * OWN];
     if (pc.a2 != 0u) {
-        const uint lr = pc.a1, stride = pc.a2;
+        const uint lr = pc.a1, stride = pc.a2, n_blk = lr / 32u;
         device const float* lo_inj = reinterpret_cast<device const float*>(act);
         threadgroup char4* tg_q8 = reinterpret_cast<threadgroup char4*>(raw_tg);
         threadgroup float* tg_sa = raw_tg + M * 64u;
         for (uint t = 0u; t < M; ++t) {
-            const float v = lo_inj[t * stride + sg * 32u + lane] * pc.f0;
-            const float yv = v / (1.0f + exp(-v));
-            const float amax = simd_max(fabs(yv));
-            const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-            const int q = clamp(int(rint(yv * inv)), -127, 127);
-            const int4 four = int4(q, simd_shuffle_xor(q, 1u), simd_shuffle_xor(q, 2u), simd_shuffle_xor(q, 3u));
-            if ((lane & 3u) == 0u) { tg_q8[(t * 8u + sg) * 8u + (lane >> 2u)] = char4(four); }
-            if (lane == 0u) { tg_sa[t * 8u + sg] = amax * (1.0f / 127.0f); }
+            for (uint bk = sg; bk < n_blk; bk += 4u) {
+                const float v = lo_inj[t * stride + bk * 32u + lane] * pc.f0;
+                const float yv = v / (1.0f + exp(-v));
+                const float amax = simd_max(fabs(yv));
+                const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                const int q = clamp(int(rint(yv * inv)), -127, 127);
+                const int4 four = int4(q, simd_shuffle_xor(q, 1u), simd_shuffle_xor(q, 2u), simd_shuffle_xor(q, 3u));
+                if ((lane & 3u) == 0u) { tg_q8[(t * n_blk + bk) * 8u + (lane >> 2u)] = char4(four); }
+                if (lane == 0u) { tg_sa[t * n_blk + bk] = amax * (1.0f / 127.0f); }
+            }
             if (tgid.x == 0u && pc.a3 != 0u && sg == 0u && lane < pc.a3) {
                 const float iv = (stride >= lr + pc.a3) ? (lo_inj[t * stride + lr + lane] * pc.f0) : 0.0f;
                 asc[t * pc.a3 + lane] = 2.0f / (1.0f + exp(-iv));
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        dense_sums_tg(codes, params, reinterpret_cast<threadgroup const char*>(raw_tg), tg_sa, lr / 32u, (sg & 3u) * n + col, sg >> 2u, 2u, lane, acc);
+        dense_sums_tg(codes, params, reinterpret_cast<threadgroup const char*>(raw_tg), tg_sa, n_blk, sg * n + col, 0u, 1u, lane, acc);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     } else {
-        dense_sums(codes, params, act, asc, pc.a1 / 32u, (sg & 3u) * n + col, sg >> 2u, 2u, lane, acc);
+        dense_sums(codes, params, act, asc, pc.a1 / 32u, sg * n + col, 0u, 1u, lane, acc);
     }
     const uint y = lane_row(lane), k0 = lane_k(lane);
     #pragma unroll
@@ -446,12 +448,12 @@ kernel void main0(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg < cnt) {
-            const uint t = t0 + sg;
+        for (uint tl = sg; tl < cnt; tl += 4u) {
+            const uint t = t0 + tl;
             float mix = 0.0f;
             #pragma unroll
             for (uint s = 0u; s < 4u; ++s) {
-                const float g = parts[s][sg * COLS + lane] + parts[4u + s][sg * COLS + lane];
+                const float g = parts[s][tl * COLS + lane];
                 mix += xn[(t * 4u + s) * n + col + lane] / (1.0f + exp(-g));
             }
             const float v = mix * pc.f0;
@@ -898,75 +900,16 @@ kernel void main0(
 
 #elif SPEC_0 == 4
 // Read-only delta rule of a verify pass (M <= 16): `qwen4_gdn` with rmode bit 29, for F16 states of 128 x 128 a head.
-// After token m the state is D_m S + sum over m's ancestors i of c_mi k_i, so the saved state S is only needed in
-// S k_m and S q_m. Matmuls give those for all tokens, and the recurrence runs on scalars (O(M) registers via ancestor walk).
+// Adjoint path transform (adapted from Splash 1.9.2 `runtime/metal/kernels/common/gdn_decode.h`, commit 9b9c018,
+// Apache-2.0): walking backwards along token m's ancestor chain from z = q_m with c_{m,a} = beta_a (k_a . z) and
+// z <- d_a (z - c_{m,a} k_a) yields o_m = (S z_m^* + sum_a c_{m,a} v_a) / sqrt(128). Eliminates the sg0-only Gram
+// matmul and halves TG memory (`4.4 KiB` for M<=8, `9.4 KiB` for M=9..16) across all 30 GDN layers.
 // Then `Q4_OP_GDN_NORM_GATE_Q`: the head's RMS norm, its sigmoid gate and Q8_0.
 struct Pc { uint block; uint n_v_heads; uint n_k_heads; uint z_stride; uint conv_dim; uint snap_stride; float eps; };
-constexpr constant uint GDN_Q_OFF = (M <= 8u) ? 8u : 16u;
 
 inline uint gdn_parent(uint m, uint p0, uint p1) {
     return (M <= 8u) ? ((p0 >> (m * 4u)) & 7u) : (((m < 8u ? p0 : p1) >> ((m & 7u) * 4u)) & 15u);
 }
-
-#if SPEC_2 <= 8
-template <bool Tree>
-inline void recur(
-    device const float* qkv, device const float* gb, thread float (&out)[M], uint p0, uint p1, constant Pc& pc,
-    uint h, uint row, uint m_lim, threadgroup const float (&sv)[16][COLS], threadgroup const float (&kv)[16][16], uint lane
-) {
-    const uint S = 128u;
-    const float scale = rsqrt(float(S));
-    if (!Tree) {
-        float c[M];
-        float decay = 1.0f;
-        for (uint m = 0u; m < M; ++m) {
-            if (m >= m_lim) { break; }
-            const float d = exp(gb[2u * m * pc.n_v_heads + h]);
-            decay = (m == 0u) ? d : d * decay;
-            float dk = decay * sv[m][lane], dq = decay * sv[8u + m][lane];
-            for (uint i = 0u; i < m; ++i) {
-                c[i] *= d;
-                dk = fma(c[i], kv[m][i], dk);
-                dq = fma(c[i], kv[8u + m][i], dq);
-            }
-            const float dl = (qkv[m * pc.conv_dim + 2u * pc.n_k_heads * S + h * S + row] - dk) * gb[(2u * m + 1u) * pc.n_v_heads + h];
-            c[m] = dl;
-            out[m] = fma(dl, kv[8u + m][m], dq) * scale;
-        }
-    } else {
-        float decay[M], d_arr[M], dl_arr[M];
-        for (uint m = 0u; m < M; ++m) {
-            if (m >= m_lim) { break; }
-            const uint p = (m == 0u) ? 0u : gdn_parent(m, p0, p1);
-            const float d = exp(gb[2u * m * pc.n_v_heads + h]);
-            d_arr[m] = d;
-            decay[m] = (m == 0u) ? d : d * decay[p];
-            float dk = decay[m] * sv[m][lane], dq = decay[m] * sv[8u + m][lane];
-            if (m > 0u) {
-                uint a = p;
-                float prod = d;
-                for (uint st = 0u; st < m; ++st) {
-                    const float v = prod * dl_arr[a];
-                    dk = fma(v, kv[m][a], dk);
-                    dq = fma(v, kv[8u + m][a], dq);
-                    if (a == 0u) { break; }
-                    prod *= d_arr[a];
-                    a = gdn_parent(a, p0, p1);
-                }
-            }
-            const float dl = (qkv[m * pc.conv_dim + 2u * pc.n_k_heads * S + h * S + row] - dk) * gb[(2u * m + 1u) * pc.n_v_heads + h];
-            dl_arr[m] = dl;
-            out[m] = fma(dl, kv[8u + m][m], dq) * scale;
-        }
-    }
-}
-#else
-// Adjoint path transform for M in 9..16 (adapted from Splash 1.9.2 `runtime/metal/kernels/common/gdn_decode.h`,
-// commit 9b9c018, Apache-2.0): walking backwards along token m's ancestor chain from z = q_m with
-// c_{m,a} = beta_a (k_a . z) and z <- d_a (z - c_{m,a} k_a) yields o_m = (S z_m^* + sum_a c_{m,a} v_a) / sqrt(128).
-// Halves state matmuls (`S * z^*` only: 2 matmul2d/step instead of 4), cuts M=16 TG memory from 18.8 KiB to 9.4 KiB
-// (reusing the 8 KiB `z_tg` buffer for `sv_` once Phase 2 completes), and eliminates `dl_arr`/`c` register spills.
-#endif
 
 kernel void main0(
     device const float* qkv [[buffer(0)]],
@@ -983,6 +926,8 @@ kernel void main0(
     uint3 tgid [[threadgroup_position_in_grid]]
 ) {
     constexpr uint S = 128u;
+    constexpr uint CAP = (M <= 8u) ? 8u : 16u;
+    constexpr uint HH_LIM = (M <= 8u) ? 1u : 2u;
     const uint h = tgid.x, j0 = sg * COLS;
     const uint key_dim = pc.n_k_heads * S, khead = h % pc.n_k_heads;
     const uint m_lim = (fr[6] & 0xFFu) != 0u ? min(M, fr[6] & 0xFFu) : M;
@@ -993,127 +938,12 @@ kernel void main0(
     matmul2d<desc, execution_simdgroup> op;
     st += ulong(fr[1]) * ((pc.snap_stride & 0x7FFFFFFFu) >> 2u) + ((pc.block * pc.n_v_heads + h) * S + j0 + y) * (S / 4u) + k0 / 4u;
 
-#if SPEC_2 <= 8
-    constexpr auto desc_g = matmul2d_descriptor(int(TILE), 16, int(STEP), false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<desc_g, execution_simdgroup> op_g;
-
-    threadgroup float sv_[4][2u * GDN_Q_OFF][COLS];
-    threadgroup float kv[2u * GDN_Q_OFF][16];       // shared across all 4 simdgroups (1 KB for M<=8)
-    threadgroup float squares[4][M];
-    threadgroup float (&sv)[2u * GDN_Q_OFF][COLS] = sv_[sg];
-
-    device const float4* q = reinterpret_cast<device const float4*>(qkv + y * pc.conv_dim + khead * S + k0);
-    device const float4* k = q + key_dim / 4u;
-    const bool live = y < m_lim;
-    // Phase 1: Gram matrix `kv` computed ONCE by sg 0 (instead of redundantly by all 4 simdgroups).
-    if (sg == 0u) {
-        auto xg = op_g.template get_left_input_cooperative_tensor<half, half, float>();
-        auto xgl = op_g.template get_left_input_cooperative_tensor<half, half, float>();
-        auto kg = op_g.template get_right_input_cooperative_tensor<half, half, float>();
-        auto kgl = op_g.template get_right_input_cooperative_tensor<half, half, float>();
-        auto gram = op_g.template get_destination_cooperative_tensor<decltype(xg), decltype(kg), float>();
-        auto gram_l = op_g.template get_destination_cooperative_tensor<decltype(xg), decltype(kg), float>();
-        #pragma unroll
-        for (ushort e = 0; e < 16; ++e) { xg[e] = 0.0f; xgl[e] = 0.0f; kg[e] = 0.0f; kgl[e] = 0.0f; }
-        #pragma unroll
-        for (ushort e = 0; e < 8; ++e) { gram[e] = 0.0f; gram_l[e] = 0.0f; }
-        for (uint b = 0u; b < S / STEP; ++b) {
-            #pragma unroll
-            for (uint t = 0u; t < 2u; ++t) {
-                const uint at = b * 8u + t * 4u;
-                if (live) {
-                    const half4 kvv = half4(k[at]), qvv = half4(q[at]), kl = low4(k[at], kvv), ql = low4(q[at], qvv);
-                    #pragma unroll
-                    for (uint i = 0u; i < 4u; ++i) {
-                        xg[8u * t + i] = kvv[i];
-                        xg[8u * t + 4u + i] = qvv[i];
-                        xgl[8u * t + i] = kl[i];
-                        xgl[8u * t + 4u + i] = ql[i];
-                        kg[8u * t + i] = kvv[i];
-                        kgl[8u * t + i] = kl[i];
-                    }
-                }
-            }
-            op_g.run(xg, kg, gram);
-            op_g.run(xg, kgl, gram_l);
-            op_g.run(xgl, kg, gram_l);
-        }
-        #pragma unroll
-        for (ushort e = 0; e < 8; ++e) {
-            const auto at = gram.get_multidimensional_index(e);
-            kv[uint(at[1])][uint(at[0])] = float(gram[e]) + float(gram_l[e]) * (1.0f / LOW);
-        }
-    }
-    // Phase 2: State projection `sv` (all 4 simdgroups, only 5 cooperative tensors live).
-    {
-        auto x = op.template get_left_input_cooperative_tensor<half, half, float>();
-        auto w = op.template get_right_input_cooperative_tensor<half, half, float>();
-        auto xl = op.template get_left_input_cooperative_tensor<half, half, float>();
-        auto sums = op.template get_destination_cooperative_tensor<decltype(x), decltype(w), float>();
-        auto sums_l = op.template get_destination_cooperative_tensor<decltype(x), decltype(w), float>();
-        #pragma unroll
-        for (ushort e = 0; e < 16; ++e) { sums[e] = 0.0f; sums_l[e] = 0.0f; x[e] = 0.0f; xl[e] = 0.0f; }
-        for (uint b = 0u; b < S / STEP; ++b) {
-            #pragma unroll
-            for (uint t = 0u; t < 2u; ++t) {
-                const uint at = b * 8u + t * 4u;
-                if (live) {
-                    const half4 kvv = half4(k[at]), qvv = half4(q[at]), kl = low4(k[at], kvv), ql = low4(q[at], qvv);
-                    #pragma unroll
-                    for (uint i = 0u; i < 4u; ++i) {
-                        x[8u * t + i] = kvv[i];
-                        x[8u * t + 4u + i] = qvv[i];
-                        xl[8u * t + i] = kl[i];
-                        xl[8u * t + 4u + i] = ql[i];
-                    }
-                }
-                #pragma unroll
-                for (uint j = 0u; j < RUNS; ++j) {
-                    const half4 v = st[8u * j * (S / 4u) + at];
-                    #pragma unroll
-                    for (uint i = 0u; i < 4u; ++i) { w[4u * (RUNS * t + j) + i] = v[i]; }
-                }
-            }
-            op.run(x, w, sums);
-            op.run(xl, w, sums_l);
-        }
-        #pragma unroll
-        for (ushort e = 0; e < 16; ++e) {
-            const auto at = sums.get_multidimensional_index(e);
-            sv[uint(at[1])][uint(at[0])] = float(sums[e]) + float(sums_l[e]) * (1.0f / LOW);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float out[M];
-    if (tree) {
-        recur<true>(qkv, gb, out, fr[8], 0u, pc, h, j0 + lane, m_lim, sv, kv, lane);
-    } else {
-        recur<false>(qkv, gb, out, 0u, 0u, pc, h, j0 + lane, m_lim, sv, kv, lane);
-    }
-
-    #pragma unroll
-    for (uint m = 0u; m < M; ++m) {
-        if (m >= m_lim) { break; }
-        const float ss = simd_sum(out[m] * out[m]);
-        if (lane == 0u) { squares[sg][m] = ss; }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    #pragma unroll
-    for (uint m = 0u; m < M; ++m) {
-        if (m >= m_lim) { break; }
-        const float sc = rsqrt(((squares[0][m] + squares[1][m]) + (squares[2][m] + squares[3][m])) / float(S) + pc.eps);
-        const float z = qkvz[m * pc.z_stride + pc.conv_dim + h * S + j0 + lane];
-        quant_store(out[m] * sc * norm[j0 + lane] / (1.0f + exp(-z)), lane, (m * pc.n_v_heads + h) * 4u + sg, out_q8, out_sa);
-    }
-#else
-    constexpr uint CAP = 16u;
     const uint q_off = khead * S, k_off = key_dim + khead * S, v_off = 2u * key_dim + h * S;
     const uint p0 = tree ? fr[8] : 0u;
-    const uint p1 = tree ? fr[13] : 0u;
+    const uint p1 = (tree && M > 8u) ? fr[13] : 0u;
     const float scale = rsqrt(float(S));
 
-    // Shared 8 KiB TG buffer: holds `z_tg[16][128]` in Phase 1-2, then `sv_[4][16][32]` in Phase 3.
+    // Shared TG buffer (`4 KiB` for M<=8, `8 KiB` for M=9..16): holds `z_tg[CAP][128]` in Phase 1-2, then `sv_[4][CAP][32]` in Phase 3.
     alignas(16) threadgroup float raw_tg[CAP * S];
     threadgroup float (*z_tg)[S] = reinterpret_cast<threadgroup float (*)[S]>(raw_tg);
     threadgroup float (*sv_)[CAP][COLS] = reinterpret_cast<threadgroup float (*)[CAP][COLS]>(raw_tg);
@@ -1158,7 +988,7 @@ kernel void main0(
         for (uint t = 0u; t < 2u; ++t) {
             const uint col = b * STEP + 16u * t + k0;
             #pragma unroll
-            for (uint hh = 0u; hh < 2u; ++hh) {
+            for (uint hh = 0u; hh < HH_LIM; ++hh) {
                 const uint tok = y + 8u * hh;
                 if (tok < m_lim) {
                     const float4 fv = *reinterpret_cast<threadgroup const float4*>(&z_tg[tok][col]);
@@ -1184,7 +1014,7 @@ kernel void main0(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Phase 3: Reuse `raw_tg` as `sv_[4][16][32]`, add `sum_a coeffs[m][a] * v[a][j]`, RMSNorm + sigmoid gate + Q8_0.
+    // Phase 3: Reuse `raw_tg` as `sv_[4][CAP][32]`, add `sum_a coeffs[m][a] * v[a][j]`, RMSNorm + sigmoid gate + Q8_0.
     threadgroup float (&sv)[CAP][COLS] = sv_[sg];
     #pragma unroll
     for (ushort e = 0; e < 16; ++e) {
@@ -1216,7 +1046,6 @@ kernel void main0(
         const float z = qkvz[m * pc.z_stride + pc.conv_dim + h * S + j0 + lane];
         quant_store(sv[m][lane] * sc * norm[j0 + lane] / (1.0f + exp(-z)), lane, (m * pc.n_v_heads + h) * 4u + sg, out_q8, out_sa);
     }
-#endif
 }
 
 #elif SPEC_0 == 9
@@ -1689,7 +1518,7 @@ kernel void main0(
     }
 }
 
-#else
+#elif SPEC_0 == 3
 // Writes, per lane, input | row << 8 of each element: 16 of the left operand, 32 of the right, 16 of the destination.
 // SPEC_1: the operand types in use (0 half x half, 1 half x bfloat, 2 bfloat x half, 4 bfloat x bfloat,
 // 5 int8_t x int8_t -> int32_t), or 3 for half x half with the right operand by columns (kind 8), whose index is
@@ -1732,6 +1561,210 @@ kernel void main0(
     #pragma unroll
     for (ushort e = 0; e < 32; ++e) {
         if (e < w.get_capacity()) { const auto at = w.get_multidimensional_index(e); out[16u + e] = uint(at[0]) | (uint(at[1]) << 8u); }
+    }
+}
+
+#elif SPEC_0 == 10
+// Fused `Q4_OP_GDN_CONV_SILU` + `Q4_OP_GDN_QK_NORM_GB` for `d_state = 128` (`M <= 16`).
+// Grid: `(2 * nk + nv + 1, 1, 1)`, 128 threads/TG (4 simdgroups).
+// TGs `0..2*nk`: depthwise conv1d + SiLU + immediate in-TG L2 norm -> `qkv_silu`.
+// TGs `2*nk..2*nk+nv`: depthwise conv1d + SiLU -> `qkv_silu`.
+// TG `2*nk+nv`: `gb` decay/beta for all `nv` heads across `0..m_lim`.
+struct Pc {
+    uint conv_dim;
+    uint layer_conv_off;
+    uint qkvz_dim;
+    uint gdn_conv_elems;
+    uint nk;
+    uint nv;
+    uint flags; // bit 0: replay_mode
+    float eps;
+};
+
+constexpr constant uint Q4_RMODE_TREE_BIT = 0x08000000u;
+
+inline uint gdn_nib(uint lo, uint hi, uint idx) {
+    return (M <= 8u)
+        ? ((lo >> (idx * 4u)) & 7u)
+        : ((((idx < 8u) ? lo : hi) >> ((idx & 7u) * 4u)) & 15u);
+}
+
+kernel void main0(
+    device const float* qkvz [[buffer(0)]],
+    device const float* conv_w [[buffer(1)]],
+    device float* gdn_conv [[buffer(2)]],
+    device float* qkv_silu [[buffer(3)]],
+    device const float* ba [[buffer(4)]],
+    device const float* ssm_dt [[buffer(5)]],
+    device const float* ssm_a [[buffer(6)]],
+    device float* gb [[buffer(7)]],
+    device const uint* frame [[buffer(8)]],
+    constant Pc& pc [[buffer(30)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    const uint tid = sg * 32u + lane;
+    const uint wg = tgid.x;
+    const uint rmode = frame[6];
+    const bool ro_verify = (rmode & 0x20000000u) != 0u;
+    const bool replay_commit = (rmode & 0x40000000u) != 0u;
+    const bool tree_mode = (rmode & Q4_RMODE_TREE_BIT) != 0u;
+    const uint m_lim = ((rmode & 0xFFu) > 0u) ? min(M, rmode & 0xFFu) : M;
+
+    if (wg == 2u * pc.nk + pc.nv) {
+        if (tid < pc.nv) {
+            const uint path_lo = ((pc.flags & 1u) != 0u && tree_mode && replay_commit) ? frame[12] : 0u;
+            const uint path_hi = ((pc.flags & 1u) != 0u && tree_mode && replay_commit && M > 8u) ? frame[15] : 0u;
+            const bool map_path = ((pc.flags & 1u) != 0u) && tree_mode && replay_commit;
+            const float dt = ssm_dt[tid];
+            const float a_val = ssm_a[tid];
+            for (uint m = 0u; m < m_lim; ++m) {
+                const uint ba_tok = map_path ? gdn_nib(path_lo, path_hi, m) : m;
+                const uint ba_in = ba_tok * (2u * pc.nv);
+                const uint ba_out = m * (2u * pc.nv);
+                const float b_raw = ba[ba_in + tid];
+                const float a_raw = ba[ba_in + pc.nv + tid] + dt;
+                const float sp = (a_raw > 20.0f) ? a_raw : log(1.0f + exp(a_raw));
+                gb[ba_out + tid] = a_val * sp;
+                gb[ba_out + pc.nv + tid] = 1.0f / (1.0f + exp(-b_raw));
+            }
+        }
+        return;
+    }
+
+    const uint c = wg * 128u + tid;
+    if (c >= pc.conv_dim) { return; }
+    const bool is_qk = wg < 2u * pc.nk;
+    const uint src_slot = frame[1];
+    const uint n_slots = max(frame[2], 1u);
+    const uint so = pc.layer_conv_off + c * 3u;
+    const uint sso = src_slot * pc.gdn_conv_elems + so;
+    float h0 = gdn_conv[sso], h1 = gdn_conv[sso + 1u], h2 = gdn_conv[sso + 2u];
+    const uint wo = c * 4u;
+    const float w0 = conv_w[wo], w1 = conv_w[wo + 1u], w2 = conv_w[wo + 2u], w3 = conv_w[wo + 3u];
+    threadgroup float sm[4];
+
+    if (tree_mode && ro_verify) {
+        const uint p0 = frame[8], p1 = (M > 8u) ? frame[13] : 0u;
+        const uint d0 = frame[9], d1 = (M > 8u) ? frame[14] : 0u;
+        for (uint m = 0u; m < m_lim; ++m) {
+            const float x = qkvz[m * pc.qkvz_dim + c];
+            const uint d = gdn_nib(d0, d1, m);
+            float p0v, p1v, p2v;
+            if (d == 0u) {
+                p0v = h0; p1v = h1; p2v = h2;
+            } else if (d == 1u) {
+                const uint a1 = gdn_nib(p0, p1, m);
+                p0v = h1; p1v = h2; p2v = qkvz[a1 * pc.qkvz_dim + c];
+            } else if (d == 2u) {
+                const uint a1 = gdn_nib(p0, p1, m);
+                const uint a2 = gdn_nib(p0, p1, a1);
+                p0v = h2; p1v = qkvz[a2 * pc.qkvz_dim + c]; p2v = qkvz[a1 * pc.qkvz_dim + c];
+            } else {
+                const uint a1 = gdn_nib(p0, p1, m);
+                const uint a2 = gdn_nib(p0, p1, a1);
+                const uint a3 = gdn_nib(p0, p1, a2);
+                p0v = qkvz[a3 * pc.qkvz_dim + c]; p1v = qkvz[a2 * pc.qkvz_dim + c]; p2v = qkvz[a1 * pc.qkvz_dim + c];
+            }
+            float y = p0v * w0 + p1v * w1 + p2v * w2 + x * w3;
+            y = y / (1.0f + exp(-y));
+            if (is_qk) {
+                const float ss = simd_sum(y * y);
+                if (lane == 0u) { sm[sg] = ss; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const float inv = rsqrt((sm[0] + sm[1]) + (sm[2] + sm[3]) + pc.eps);
+                qkv_silu[m * pc.conv_dim + c] = y * inv;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            } else {
+                qkv_silu[m * pc.conv_dim + c] = y;
+            }
+        }
+        return;
+    }
+
+    const uint path_lo = (tree_mode && replay_commit) ? frame[12] : 0u;
+    const uint path_hi = (tree_mode && replay_commit && M > 8u) ? frame[15] : 0u;
+    for (uint m = 0u; m < m_lim; ++m) {
+        const uint src_m = (tree_mode && replay_commit) ? gdn_nib(path_lo, path_hi, m) : m;
+        const float x = qkvz[src_m * pc.qkvz_dim + c];
+        float y = h0 * w0 + h1 * w1 + h2 * w2 + x * w3;
+        y = y / (1.0f + exp(-y));
+        if (is_qk) {
+            const float ss = simd_sum(y * y);
+            if (lane == 0u) { sm[sg] = ss; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float inv = rsqrt((sm[0] + sm[1]) + (sm[2] + sm[3]) + pc.eps);
+            qkv_silu[m * pc.conv_dim + c] = y * inv;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
+            qkv_silu[m * pc.conv_dim + c] = y;
+        }
+        h0 = h1; h1 = h2; h2 = x;
+        if (!ro_verify && !replay_commit) {
+            const uint dst_slot = (M == 1u) ? src_slot : ((src_slot + m + 1u) % n_slots);
+            const uint dso = dst_slot * pc.gdn_conv_elems + so;
+            gdn_conv[dso] = h0; gdn_conv[dso + 1u] = h1; gdn_conv[dso + 2u] = h2;
+        }
+    }
+    if (replay_commit) {
+        gdn_conv[sso] = h0; gdn_conv[sso + 1u] = h1; gdn_conv[sso + 2u] = h2;
+    }
+}
+
+#elif SPEC_0 == 11
+// Fused shared-expert Q8_0 gate + up + SwiGLU + Q8_0 quantization (`w_sh_gate_up` of `[2 * n_ff, K]`).
+// Grid: `(n_ff / 32, 1, 1)`, `2 * SPLITS` simdgroups (`side = sg & 1`: 0 gate, 1 up; `part = sg >> 1`).
+constexpr constant uint SPLITS = SPEC_4;
+struct Pc { uint n_ff; uint n_blocks; uint pad0; uint pad1; };
+
+kernel void main0(
+    device const Code* codes [[buffer(0)]],
+    device const half* params [[buffer(1)]],
+    device const Act* act [[buffer(2)]],
+    device const float* asc [[buffer(3)]],
+    device char4* out_q8 [[buffer(4)]],
+    device float* out_sa [[buffer(5)]],
+    constant Pc& pc [[buffer(30)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    static_assert(COLS == 32u && SPEC_1 == 0, "fused shared gate+up is Q8_0 COLS=32");
+    constexpr uint CHUNK = (M < 8u) ? M : 8u;
+    constexpr uint OWN = COLS / 16u;
+    constexpr uint NSG = 2u * SPLITS;
+    threadgroup float parts[NSG][CHUNK * COLS];
+    const uint side = sg & 1u, part = sg >> 1u;
+    const uint row0 = side * pc.n_ff + tgid.x * COLS;
+    float4 acc[HALVES * OWN];
+    dense_sums(codes, params, act, asc, pc.n_blocks, row0, part, SPLITS, lane, acc);
+    const uint y = lane_row(lane), k0 = lane_k(lane);
+    #pragma unroll
+    for (uint h = 0u; h < HALVES; ++h) {
+        const uint t0 = 8u * h, cnt = min(8u, M - t0);
+        if (h > 0u) { threadgroup_barrier(mem_flags::mem_threadgroup); }
+        if (y < cnt) {
+            #pragma unroll
+            for (uint c = 0u; c < OWN; ++c) {
+                #pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    parts[sg][y * COLS + 16u * c + k0 + i] = acc[h * OWN + c][i];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint tl = sg; tl < cnt; tl += NSG) {
+            const uint t = t0 + tl;
+            float g = 0.0f, u = 0.0f;
+            #pragma unroll
+            for (uint p = 0u; p < SPLITS; ++p) {
+                g += parts[2u * p][tl * COLS + lane];
+                u += parts[2u * p + 1u][tl * COLS + lane];
+            }
+            const float v = g / (1.0f + exp(-g)) * u;
+            quant_store(v, lane, t * (pc.n_ff / 32u) + tgid.x, out_q8, out_sa);
+        }
     }
 }
 #endif

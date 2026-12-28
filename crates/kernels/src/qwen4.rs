@@ -1166,7 +1166,7 @@ pub fn pipe_q4_moe_verify_nax(
     verify_pipe(gpu, &bufs, 12, 64 * splits, &spec)
 }
 
-/// A hyper-connection's Q8_0 up projection (`[4 n, 256]`) fused with `Q4_OP_HC_GATE_MIX_Q`. Push `q4_op_push(op, n, 256, 0, 0, 0, 1 / 4, 0)`, 256 threads, `gx = n / 32`.
+/// A hyper-connection's Q8_0 up projection (`[4 n, 256]`) fused with `Q4_OP_HC_GATE_MIX_Q`. Push `q4_op_push(op, n, 256, 0, 0, 0, 1 / 4, 0)`, 128 threads (4 simdgroups, 1 per stream), `gx = n / 32`.
 #[allow(clippy::too_many_arguments)]
 pub fn pipe_q4_hc_mix_verify_nax(
     gpu: &Gpu,
@@ -1182,7 +1182,7 @@ pub fn pipe_q4_hc_mix_verify_nax(
 ) -> Result<Pipe> {
     anyhow::ensure!((1..=VERIFY_NAX_TOKENS).contains(&m) && verify_nax_ok(gpu), "pipe_q4_hc_mix_verify_nax: m={m}");
     let bufs = [codes, params, q8, sa, xn, cur, cur_q8, cur_sa];
-    verify_pipe(gpu, &bufs, 32, 256, &[(0, 5), (1, 0), (2, m), (3, 32)])
+    verify_pipe(gpu, &bufs, 32, 128, &[(0, 5), (1, 0), (2, m), (3, 32)])
 }
 
 /// `Q4_OP_MOE_COMBINE_NORM_Q` (10 buffers) or `Q4_OP_HC_COMBINE_NORM_Q` (7) for `n = 2048`, four columns a lane. Same
@@ -1241,6 +1241,73 @@ pub fn pipe_q4_gdn_verify_nax(gpu: &Gpu, m: u32, qkv: &Buf, gb: &Buf, state: &Bu
     anyhow::ensure!((1..=16).contains(&m) && verify_nax_ok(gpu), "pipe_q4_gdn_verify_nax: m={m}");
     let bufs = [qkv, gb, state, out_q8, frame, qkvz, norm, out_sa, out_sa, out_sa];
     verify_pipe(gpu, &bufs, 28, 128, &[(0, 4), (1, 0), (2, m), (3, 32)])
+}
+
+/// Push constants for `pipe_q4_gdn_conv_qk_gb_verify` (`SPEC_0 == 10` in `qwen4_verify_nax.metal`).
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PcQ4GdnConvQk {
+    pub conv_dim: u32,
+    pub layer_conv_off: u32,
+    pub qkvz_dim: u32,
+    pub gdn_conv_elems: u32,
+    pub nk: u32,
+    pub nv: u32,
+    pub flags: u32,
+    pub eps: f32,
+}
+
+/// Fused `Q4_OP_GDN_CONV_SILU` + `Q4_OP_GDN_QK_NORM_GB` for `d_state = 128` (`m <= 16`).
+/// Grid: `(2 * nk + nv + 1, 1, 1)`, 128 threads/TG.
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_gdn_conv_qk_gb_verify(
+    gpu: &Gpu,
+    m: u32,
+    qkvz: &Buf,
+    conv_w: &Buf,
+    gdn_conv: &Buf,
+    qkv_silu: &Buf,
+    ba: &Buf,
+    ssm_dt: &Buf,
+    ssm_a: &Buf,
+    gb: &Buf,
+    frame: &Buf,
+) -> Result<Pipe> {
+    anyhow::ensure!((1..=16).contains(&m) && verify_nax_ok(gpu), "pipe_q4_gdn_conv_qk_gb_verify: m={m}");
+    let bufs = [qkvz, conv_w, gdn_conv, qkv_silu, ba, ssm_dt, ssm_a, gb, frame, frame];
+    verify_pipe(gpu, &bufs, 32, 128, &[(0, 10), (1, 0), (2, m), (3, 32)])
+}
+
+/// Push constants for `pipe_q4_sh_gu_swiglu_verify_nax` (`SPEC_0 == 11` in `qwen4_verify_nax.metal`).
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PcQ4ShGu {
+    pub n_ff: u32,
+    pub n_blocks: u32,
+    pub pad0: u32,
+    pub pad1: u32,
+}
+
+/// Fused shared-expert `Q8_0` gate + up + SwiGLU + `Q8_0` quantization (`m <= 32`, `splits = 1|2|4`).
+/// Grid: `(n_ff / 32, 1, 1)`, `64 * splits` threads/TG.
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_sh_gu_swiglu_verify_nax(
+    gpu: &Gpu,
+    m: u32,
+    splits: u32,
+    codes: &Buf,
+    params: &Buf,
+    act_q8: &Buf,
+    act_sa: &Buf,
+    out_q8: &Buf,
+    out_sa: &Buf,
+) -> Result<Pipe> {
+    anyhow::ensure!(
+        (1..=VERIFY_NAX_TOKENS).contains(&m) && matches!(splits, 1 | 2 | 4) && verify_nax_ok(gpu),
+        "pipe_q4_sh_gu_swiglu_verify_nax: m={m} splits={splits}"
+    );
+    let bufs = [codes, params, act_q8, act_sa, out_q8, out_sa, out_sa, out_sa, out_sa, out_sa];
+    verify_pipe(gpu, &bufs, 16, 64 * splits, &[(0, 11), (1, 0), (2, m), (3, 32), (4, splits)])
 }
 
 /// `Q4_OP_ROUTER_TOP8` without a bias and `PF_OP_MOE_SORT_TILES` in one, for `m <= 32` tokens, 8 of 256 experts each and

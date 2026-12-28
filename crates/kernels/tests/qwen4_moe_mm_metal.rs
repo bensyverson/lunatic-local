@@ -305,7 +305,8 @@ fn run_verify_nax(gpu: &Gpu, c: Canonical, m: usize, splits: u32) {
 fn moe_verify_nax_tiles_match_cpu() {
     let Some(gpu) = try_gpu().filter(|g| g.has_nax()) else { return };
     for c in [Canonical::Q4K, Canonical::Q5K, Canonical::Iq4Xs, Canonical::Q6K, Canonical::Q8] {
-        for (m, splits) in [(2, 2), (4, 2), (8, 1), (8, 2)] {
+        // Covers cnt=1,2 (column fast path), cnt=3,4,7,8 (single-frag NAX), and cnt=17,18 (second-frag flive=1,2 tail).
+        for (m, splits) in [(2, 2), (3, 1), (4, 2), (8, 1), (8, 2), (18, 1), (18, 2)] {
             run_verify_nax(&gpu, c, m, splits);
         }
     }

@@ -115,25 +115,62 @@ pub(super) fn gdn_state_steps(
     replay: bool,
 ) -> Result<()> {
     let (qkvz, ba) = (b.qkvz[gdn_idx as usize], b.ba[gdn_idx as usize]);
-    let p_cs = push_pipe(pipes, pipe_q4_op(gpu, Q4_OP_GDN_CONV_SILU, m, qkvz, conv_w, b.gdn_conv, b.qkv_silu, b.dummy, b.frame)?);
     let layer_conv_off = gdn_idx * s.conv_dim * s.conv_hist;
-    steps.push(q4_step(
-        p_cs,
-        q4_op_push(Q4_OP_GDN_CONV_SILU, s.conv_dim, layer_conv_off, s.qkvz_dim, s.gdn_conv_elems, 0, 0.0, 0.0),
-        s.conv_dim.div_ceil(256),
-        1,
-        true,
-    ));
+    let fuse_conv_qk = !s.exact
+        && (1..=16).contains(&m)
+        && s.d_state == 128
+        && s.conv_hist == 3
+        && s.nv <= 128
+        && s.conv_dim == (2 * s.nk + s.nv) * 128
+        && kernels::qwen4::verify_nax_ok(gpu);
+    if fuse_conv_qk {
+        let p_fused = push_pipe(
+            pipes,
+            kernels::qwen4::pipe_q4_gdn_conv_qk_gb_verify(
+                gpu,
+                m,
+                qkvz,
+                conv_w,
+                b.gdn_conv,
+                b.qkv_silu,
+                ba,
+                ssm_dt,
+                ssm_a,
+                b.gb,
+                b.frame,
+            )?,
+        );
+        let pc = kernels::qwen4::PcQ4GdnConvQk {
+            conv_dim: s.conv_dim,
+            layer_conv_off,
+            qkvz_dim: s.qkvz_dim,
+            gdn_conv_elems: s.gdn_conv_elems,
+            nk: s.nk,
+            nv: s.nv,
+            flags: u32::from(replay),
+            eps: s.eps,
+        };
+        steps.push(q4_step(p_fused, bytemuck::bytes_of(&pc).to_vec(), 2 * s.nk + s.nv + 1, 1, true));
+    } else {
+        let p_cs = push_pipe(pipes, pipe_q4_op(gpu, Q4_OP_GDN_CONV_SILU, m, qkvz, conv_w, b.gdn_conv, b.qkv_silu, b.dummy, b.frame)?);
+        steps.push(q4_step(
+            p_cs,
+            q4_op_push(Q4_OP_GDN_CONV_SILU, s.conv_dim, layer_conv_off, s.qkvz_dim, s.gdn_conv_elems, 0, 0.0, 0.0),
+            s.conv_dim.div_ceil(256),
+            1,
+            true,
+        ));
 
-    let last = if replay { b.frame } else { b.dummy };
-    let p_qk = push_pipe(pipes, pipe_q4_op(gpu, Q4_OP_GDN_QK_NORM_GB, m, b.qkv_silu, ba, ssm_dt, ssm_a, b.gb, last)?);
-    steps.push(q4_step(
-        p_qk,
-        q4_op_push(Q4_OP_GDN_QK_NORM_GB, s.nk, s.d_state, s.nv, s.conv_dim, replay as u32, s.eps, 0.0),
-        2 * s.nk + 1,
-        m,
-        true,
-    ));
+        let last = if replay { b.frame } else { b.dummy };
+        let p_qk = push_pipe(pipes, pipe_q4_op(gpu, Q4_OP_GDN_QK_NORM_GB, m, b.qkv_silu, ba, ssm_dt, ssm_a, b.gb, last)?);
+        steps.push(q4_step(
+            p_qk,
+            q4_op_push(Q4_OP_GDN_QK_NORM_GB, s.nk, s.d_state, s.nv, s.conv_dim, replay as u32, s.eps, 0.0),
+            2 * s.nk + 1,
+            m,
+            true,
+        ));
+    }
 
     // Verify passes only read the state when a replay commits it afterwards. The fused kernel does not
     // round the state to F16 after each token as M=1 decode does, so two tokens, where every other
