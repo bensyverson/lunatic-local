@@ -884,9 +884,34 @@ pub fn share_rows_calibrated(
     }
     let cap_k = max_pass_rows.max(n_lanes);
     if verify_all {
-        let mut rows: Vec<usize> = reach.iter().map(|r| 1 + r.len().min(7)).collect();
+        let max_r: Vec<usize> = reach.iter().map(|r| 1 + r.len().min(7)).collect();
+        let templates = canonical_templates(n_lanes);
+        if !templates.is_empty() {
+            let mut order: Vec<usize> = (0..n_lanes).collect();
+            order.sort_by_key(|&i| (std::cmp::Reverse(max_r[i]), i));
+            // Pick the canonical template with `sum <= cap_k` that verifies the most total rows
+            // (tie-breaking toward more balanced per-lane caps, i.e. smaller max slot).
+            if let Some(best_tmpl) = templates
+                .iter()
+                .copied()
+                .filter(|tmpl| tmpl.iter().sum::<usize>() <= cap_k)
+                .max_by_key(|tmpl| {
+                    let covered: usize = order.iter().zip(tmpl.iter()).map(|(&i, &cap)| max_r[i].min(cap)).sum();
+                    let max_cap = tmpl.iter().copied().max().unwrap_or(0);
+                    (covered, std::cmp::Reverse(max_cap))
+                })
+            {
+                let mut rows = vec![1usize; n_lanes];
+                for (&i, &cap) in order.iter().zip(best_tmpl.iter()) {
+                    rows[i] = max_r[i].min(cap);
+                }
+                return rows;
+            }
+        }
+        // Fallback (`L > 4` or `cap_k < 4 * L`): bound raw active rows to `cap_k` (and slot width when possible).
+        let mut rows = max_r;
         let mut total: usize = rows.iter().sum();
-        while total > cap_k {
+        while total > cap_k || (cap_k >= 4 * n_lanes && lane_slot_widths(&rows).iter().sum::<usize>() > cap_k) {
             let Some((idx, _)) = rows
                 .iter()
                 .enumerate()
@@ -1341,8 +1366,8 @@ mod tests {
         // Low-confidence prose: stays compact inside FRAGS=1 (<= 12 pass width).
         let low = [0.40, 0.15, 0.05, 0.02, 0.01, 0.01, 0.01];
         let r_low = share_rows_calibrated(&[&low, &low, &low], &costs, 32, false);
-        let w_low: usize = r_low.iter().sum::<usize>().next_multiple_of(4);
-        assert!(w_low <= 12, "low-confidence 3 lanes must stay <= 12 pass width, got {r_low:?}");
+        let w_low: usize = lane_slot_widths(&r_low).iter().sum();
+        assert!(w_low <= 12, "low-confidence 3 lanes must stay <= 12 pass width, got {r_low:?} (w={w_low})");
         assert!(r_low.iter().all(|&r| r <= 3), "low tail rows must be pruned, got {r_low:?}");
 
         // One confident lane + two weak lanes: widens ONLY the confident lane into free FRAGS=1 slots.
@@ -1554,5 +1579,50 @@ mod tests {
         let l2 = [0.82, 0.65, 0.48, 0.06, 0.03, 0.02, 0.01];
         let rows = share_rows_calibrated(&[&l0, &l1, &l2], &costs, 32, false);
         assert_eq!(rows, vec![7, 5, 4], "uneven lanes must pack 7+5+4=16 in FRAGS=1, got {rows:?}");
+    }
+
+    #[test]
+    fn share_rows_calibrated_verify_all_and_slot_widths_respect_max_pass_rows() {
+        let costs = LanePassCosts::m5_pro_default();
+        let d7 = [0.5f32; 7];
+        let d6 = [0.5f32; 6];
+        let d4 = [0.5f32; 4];
+        let d0: [f32; 0] = [];
+        // All 5 reviewer counterexamples for `verify_all = true`:
+        let cases: &[(&[&[f32]], usize)] = &[
+            (&[&d7, &d7, &d0], 16),
+            (&[&d7, &d7, &d7, &d7], 20),
+            (&[&d7, &d7, &d7, &d0], 16),
+            (&[&d7, &d4], 12),
+            (&[&d7, &d6, &d4], 20),
+            (&[&d7], 4),
+            (&[&d7], 8),
+            (&[&d7, &d7, &d7, &d7, &d7], 24),
+        ];
+        for &(reach, max_pass) in cases {
+            for verify_all in [false, true] {
+                let rows = share_rows_calibrated(reach, &costs, max_pass, verify_all);
+                assert_eq!(rows.len(), reach.len());
+                let slots = lane_slot_widths(&rows);
+                let pass_w: usize = slots.iter().sum();
+                assert!(
+                    pass_w <= max_pass,
+                    "L={} max_pass={max_pass} verify_all={verify_all}: rows={rows:?} slots={slots:?} pass_w={pass_w} > {max_pass}",
+                    reach.len()
+                );
+                assert!(
+                    rows.iter().zip(&slots).all(|(&r, &s)| r >= 1 && r <= s),
+                    "rows {rows:?} exceeded slots {slots:?}"
+                );
+            }
+        }
+        // Edge cases: empty, NaN/negative reach, max_pass_rows < 4 * L.
+        assert!(share_rows_calibrated(&[], &costs, 32, false).is_empty());
+        assert!(lane_slot_widths(&[]).is_empty());
+        let bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0];
+        let r_bad = share_rows_calibrated(&[&bad, &bad], &costs, 16, false);
+        assert_eq!(r_bad, vec![1, 1]);
+        let r_tiny = share_rows_calibrated(&[&d7, &d7, &d7], &costs, 8, true);
+        assert!(r_tiny.iter().sum::<usize>() <= 8 && r_tiny.iter().all(|&r| r >= 1));
     }
 }

@@ -2579,7 +2579,7 @@ impl Qwen4Gpu {
 
 #[cfg(test)]
 mod tests {
-    use super::{share_rows_calibrated, LanePassCosts, PASS_ROWS};
+    use super::{lane_slot_widths, share_rows_calibrated, LanePassCosts, PASS_ROWS};
 
     fn share_rows(reach: &[&[f32]], verify_all: bool) -> Vec<usize> {
         share_rows_calibrated(reach, &LanePassCosts::m5_pro_default(), PASS_ROWS, verify_all)
@@ -2593,8 +2593,8 @@ mod tests {
         let rows = share_rows(&[&l0, &l1, &l2], false);
         assert!(rows[0] > 4, "best of 3 lanes should widen into free FRAGS=1 rows, got {rows:?}");
         assert!(rows[1] <= 4 && rows[2] <= 4, "weak lanes should stay <= 4, got {rows:?}");
-        let pass_width = rows.iter().sum::<usize>().next_multiple_of(4);
-        assert!(pass_width <= 16, "3 lanes should stay inside FRAGS=1 (<=16 rows), got {rows:?}");
+        let pass_width: usize = lane_slot_widths(&rows).iter().sum();
+        assert_eq!(pass_width, 16, "3 lanes should pack inside 16-row FRAGS=1, got {rows:?}");
     }
 
     #[test]
@@ -2603,17 +2603,16 @@ mod tests {
         let l1 = [0.85, 0.70, 0.55, 0.20, 0.15, 0.10, 0.05];
         let l2 = [0.60, 0.40, 0.20, 0.08, 0.04, 0.02, 0.01];
         let rows = share_rows(&[&l0, &l1, &l2], false);
-        assert!(rows[0] > 4, "first lane should widen to 8, got {rows:?}");
-        assert!(
-            rows.iter().sum::<usize>().next_multiple_of(4) <= 16,
-            "weak extra rows should not cross FRAGS=2 (<=16 total rows), got {rows:?}"
-        );
+        assert!(rows[0] > 4, "first lane should widen to >4, got {rows:?}");
+        let pass_width: usize = lane_slot_widths(&rows).iter().sum();
+        assert!(pass_width <= 16, "weak extra rows should not cross FRAGS=2 (<=16 slot width), got {rows:?} (w={pass_width})");
 
         // High-confidence burst on lane 1 justifies crossing 16 rows.
         let l1_burst = [0.99, 0.98, 0.97, 0.95, 0.92, 0.90, 0.88];
         let rows_burst = share_rows(&[&l0, &l1_burst, &l2], false);
         assert!(rows_burst[0] > 4 && rows_burst[1] > 4, "high-gain burst should cross 16, got {rows_burst:?}");
-        assert!(rows_burst.iter().sum::<usize>().next_multiple_of(4) > 16, "burst should cross FRAGS=2, got {rows_burst:?}");
+        let burst_w: usize = lane_slot_widths(&rows_burst).iter().sum();
+        assert!(burst_w > 16, "burst should cross FRAGS=2, got {rows_burst:?} (w={burst_w})");
         assert!(rows_burst[2] <= 4);
     }
 
@@ -2627,8 +2626,8 @@ mod tests {
         let c = [0.85, 0.70, 0.55, 0.20, 0.15, 0.10, 0.05];
         let d = [0.50, 0.30, 0.20, 0.05, 0.02, 0.01, 0.01];
         let r4 = share_rows(&[&c, &a, &b, &d], false);
-        let pass_width = r4.iter().sum::<usize>().next_multiple_of(4);
-        assert!(pass_width <= 20, "4 lanes with modest gain should stay bounded, got {r4:?}");
+        let pass_width: usize = lane_slot_widths(&r4).iter().sum();
+        assert!(pass_width <= 24, "4 lanes with modest gain should stay bounded, got {r4:?} (w={pass_width})");
     }
 
     #[test]

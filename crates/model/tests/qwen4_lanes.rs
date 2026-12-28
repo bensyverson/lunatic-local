@@ -1907,6 +1907,9 @@ fn tight_variable_widths_match_single_conversation() -> Result<()> {
         [8, 6, 6],
         [5, 5, 6],
     ];
+    // Mix short (18) and sparse (>64 = short_limit, exercising SPEC_0==7 / QSA_OP_IDX_TOPK / sparse SPEC_0==8)
+    // prompts across 3 lanes with DFlash-2 enabled (`drafter = true`) so taps compaction & CommitLe16/Gt16 are covered.
+    let prompt_lens = [18usize, 80, 96];
     let scripts: Vec<Script> = (0..3)
         .map(|lane_idx| {
             let rounds = schedule
@@ -1919,10 +1922,10 @@ fn tight_variable_widths_match_single_conversation() -> Result<()> {
                     (tree, path, w)
                 })
                 .collect();
-            Script { prompt: r.tokens(18 + lane_idx * 3), rounds }
+            Script { prompt: r.tokens(prompt_lens[lane_idx]), rounds }
         })
         .collect();
-    let mut eng = s.engine(512, false, 4, 3)?;
+    let mut eng = s.engine(512, true, 4, 3)?;
     let refs: Vec<&Script> = scripts.iter().collect();
     let got_outs = run_lanes(&s, &mut eng, &refs, |_| vec![0, 1, 2])?;
     let safe_math = std::env::var("LUNATIC_MTL_MATH").ok().as_deref() == Some("safe");
@@ -1936,9 +1939,23 @@ fn tight_variable_widths_match_single_conversation() -> Result<()> {
                 assert_eq!(w, g, "lane {j} round {ri} (w={}) must be bit-exact under safe math", schedule[ri][j]);
             }
         }
+        let target_diff: Vec<&str> = differing(&want_st, got_st)
+            .into_iter()
+            .filter(|&name| name != "drafter rings")
+            .collect();
         if safe_math {
-            let diff = differing(&want_st, got_st);
-            assert!(diff.is_empty(), "lane {j} committed state differed under safe math in {diff:?}");
+            assert!(target_diff.is_empty(), "lane {j} committed target state differed under safe math in {target_diff:?}");
+        }
+        // DFlash-2 multi-lane commit uses NAX FP16 matmul2d while single-lane commit uses FP32 GEMV,
+        // so check high cosine similarity on `drafter rings` (proving `taps_row` & compaction match!).
+        if let (Some((_, w_dr)), Some((_, g_dr))) = (
+            want_st.iter().find(|(n, _)| *n == "drafter rings"),
+            got_st.iter().find(|(n, _)| *n == "drafter rings"),
+        ) {
+            let wf: &[f32] = bytemuck::cast_slice(w_dr);
+            let gf: &[f32] = bytemuck::cast_slice(g_dr);
+            let cos = cosine(wf, gf);
+            assert!(cos > 0.9999, "lane {j} drafter rings cosine too low: {cos}");
         }
     }
     Ok(())
