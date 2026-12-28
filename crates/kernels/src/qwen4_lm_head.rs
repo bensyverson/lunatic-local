@@ -20,6 +20,8 @@ pub const LM_HEAD_RANKED_MAX_K: u32 = 64;
 pub const LM_HEAD_RANKED_ROW_BYTES: u64 = 272;
 /// `cfg_stats` buffer: `[most, row_mask (0 = all active), tiles_survived, tiles_total]`.
 pub const LM_HEAD_CFG_STATS_BYTES: u64 = 16;
+/// Sentinel stored in `survived_tiles[0]` when `most == 0` (full dense logits written to `out_logits`).
+pub const LM_HEAD_TILES_FULL_SENTINEL: u32 = u32::MAX;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -64,6 +66,25 @@ pub fn norms_bytes(vocab: u32) -> u64 {
 }
 
 #[inline]
+pub fn survived_tiles_bytes(vocab: u32) -> u64 {
+    // `[count, tile_0, tile_1, ...]` where `count == LM_HEAD_TILES_FULL_SENTINEL` signals full dense logits.
+    u64::from(1 + n_tiles(vocab)) * 4
+}
+
+/// Decode the GPU `survived_tiles` header buffer (`[count, t0, t1, ...]`).
+/// Returns `None` when full dense logits were written (`count == LM_HEAD_TILES_FULL_SENTINEL` or empty buffer),
+/// or `Some(&buf[1..1 + count])` for the compact list of surviving tile indices.
+#[inline]
+pub fn decode_survived_tiles(buf: &[u32]) -> Option<&[u32]> {
+    let &count = buf.first()?;
+    if count == LM_HEAD_TILES_FULL_SENTINEL {
+        return None;
+    }
+    let n = (count as usize).min(buf.len().saturating_sub(1));
+    Some(&buf[1..1 + n])
+}
+
+#[inline]
 pub fn ranked_rows_bytes(max_m: u32) -> u64 {
     u64::from(max_m.max(1)) * LM_HEAD_RANKED_ROW_BYTES
 }
@@ -97,7 +118,7 @@ pub fn pipe_repack_split_q8(
         QWEN4_LM_HEAD_NAX,
         &[
             src_codes, src_params, dst_w0, dst_norms, dst_norms, dst_norms,
-            dst_norms, dst_norms, dst_norms, dst_norms, dst_norms,
+            dst_norms, dst_norms, dst_norms, dst_norms, dst_norms, dst_norms,
         ],
         16,
         256,
@@ -115,21 +136,49 @@ pub fn pipe_rank_rows(
     sum_a: &Buf,
     cfg_stats: &Buf,
 ) -> Result<Pipe> {
+    pipe_rank_rows_inner(gpu, false, act_q8, act_sa, ranked, sum_a, cfg_stats, cfg_stats)
+}
+
+/// Per-step ranked-row prep that also resets `survived_tiles[0] = 0` for zero-write compact tile emission.
+pub fn pipe_rank_rows_compact(
+    gpu: &Gpu,
+    act_q8: &Buf,
+    act_sa: &Buf,
+    ranked: &Buf,
+    sum_a: &Buf,
+    cfg_stats: &Buf,
+    survived_tiles: &Buf,
+) -> Result<Pipe> {
+    pipe_rank_rows_inner(gpu, true, act_q8, act_sa, ranked, sum_a, cfg_stats, survived_tiles)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pipe_rank_rows_inner(
+    gpu: &Gpu,
+    compact_tiles: bool,
+    act_q8: &Buf,
+    act_sa: &Buf,
+    ranked: &Buf,
+    sum_a: &Buf,
+    cfg_stats: &Buf,
+    survived_tiles: &Buf,
+) -> Result<Pipe> {
     ensure!(cfg!(target_os = "macos"), "pipe_rank_rows is macOS Metal only");
     gpu.new_pipe_sg(
         QWEN4_LM_HEAD_NAX,
         &[
             act_q8, act_sa, ranked, sum_a, cfg_stats, cfg_stats,
-            cfg_stats, cfg_stats, cfg_stats, cfg_stats, cfg_stats,
+            cfg_stats, cfg_stats, cfg_stats, cfg_stats, cfg_stats, survived_tiles,
         ],
         16,
         256,
-        &[(0, 1)],
+        &[(0, 1), (5, u32::from(compact_tiles))],
         32,
     )
 }
 
 /// Apple10 INT8 NAX bit-plane split ranked/full `Q8_0` LM head (`M = 1..=32`, `splits = 4 | 8`).
+/// Legacy mode (`COMPACT_TILES = 0`): rejected tiles write `-inf` to `out_logits`.
 #[allow(clippy::too_many_arguments)]
 pub fn pipe_lm_head_split_nax(
     gpu: &Gpu,
@@ -149,6 +198,95 @@ pub fn pipe_lm_head_split_nax(
     out_am: &Buf,
     cfg_stats: &Buf,
 ) -> Result<Pipe> {
+    pipe_lm_head_split_nax_inner(
+        gpu,
+        m,
+        splits,
+        write_logits,
+        dynamic_cfg,
+        false,
+        w0,
+        src_codes,
+        src_params,
+        norms,
+        act_q8,
+        act_sa,
+        sum_a,
+        ranked,
+        out_logits,
+        out_am,
+        cfg_stats,
+        cfg_stats,
+    )
+}
+
+/// Apple10 INT8 NAX bit-plane split ranked/full `Q8_0` LM head with zero-write compact `survived_tiles`.
+/// Rejected tiles perform ZERO writes to `out_logits` (only `out_am` is set to `-inf`); surviving tiles
+/// atomically append their tile ID to `survived_tiles` (`[count, t0, t1, ...]`); full passes (`most == 0`)
+/// write `LM_HEAD_TILES_FULL_SENTINEL` to `survived_tiles[0]`.
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_lm_head_split_nax_compact(
+    gpu: &Gpu,
+    m: u32,
+    splits: u32,
+    write_logits: bool,
+    dynamic_cfg: bool,
+    w0: &Buf,
+    src_codes: &Buf,
+    src_params: &Buf,
+    norms: &Buf,
+    act_q8: &Buf,
+    act_sa: &Buf,
+    sum_a: &Buf,
+    ranked: &Buf,
+    out_logits: &Buf,
+    out_am: &Buf,
+    cfg_stats: &Buf,
+    survived_tiles: &Buf,
+) -> Result<Pipe> {
+    pipe_lm_head_split_nax_inner(
+        gpu,
+        m,
+        splits,
+        write_logits,
+        dynamic_cfg,
+        true,
+        w0,
+        src_codes,
+        src_params,
+        norms,
+        act_q8,
+        act_sa,
+        sum_a,
+        ranked,
+        out_logits,
+        out_am,
+        cfg_stats,
+        survived_tiles,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pipe_lm_head_split_nax_inner(
+    gpu: &Gpu,
+    m: u32,
+    splits: u32,
+    write_logits: bool,
+    dynamic_cfg: bool,
+    compact_tiles: bool,
+    w0: &Buf,
+    src_codes: &Buf,
+    src_params: &Buf,
+    norms: &Buf,
+    act_q8: &Buf,
+    act_sa: &Buf,
+    sum_a: &Buf,
+    ranked: &Buf,
+    out_logits: &Buf,
+    out_am: &Buf,
+    cfg_stats: &Buf,
+    survived_tiles: &Buf,
+) -> Result<Pipe> {
     ensure!(
         split_lm_head_supported(gpu)
             && (1..=crate::qwen4::VERIFY_NAX_TOKENS).contains(&m)
@@ -157,7 +295,10 @@ pub fn pipe_lm_head_split_nax(
     );
     gpu.new_pipe_sg(
         QWEN4_LM_HEAD_NAX,
-        &[w0, src_codes, src_params, norms, act_q8, act_sa, sum_a, ranked, out_logits, out_am, cfg_stats],
+        &[
+            w0, src_codes, src_params, norms, act_q8, act_sa, sum_a, ranked, out_logits, out_am, cfg_stats,
+            survived_tiles,
+        ],
         16,
         splits * 32,
         &[
@@ -166,6 +307,7 @@ pub fn pipe_lm_head_split_nax(
             (2, splits),
             (3, u32::from(write_logits)),
             (4, u32::from(dynamic_cfg)),
+            (5, u32::from(compact_tiles)),
         ],
         32,
     )

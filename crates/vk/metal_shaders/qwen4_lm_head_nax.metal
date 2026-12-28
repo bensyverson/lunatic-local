@@ -1,4 +1,4 @@
-// LMTL_SLOTS: 0,1,2,3,4,5,6,7,8,9,10
+// LMTL_SLOTS: 0,1,2,3,4,5,6,7,8,9,10,11
 // LMTL_PUSH: 30
 // Lossless bit-plane split ranked Q8_0 LM head for Apple10 (M5+, Metal 4) Qwen4 decode & verify (M = 1..32).
 //
@@ -31,9 +31,15 @@ using namespace mpp::tensor_ops;
 #endif
 using namespace metal;
 
-constexpr constant uint W0_BLK_BYTES = 640u; // 512 (low4) + 128 (hi1_pack), 5 x 128 B
-constexpr constant uint RANKED_MAX_K = 64u;
-constexpr constant uint kNoKey       = 0u;
+#ifndef SPEC_5
+#define SPEC_5 0u
+#endif
+
+constexpr constant uint COMPACT_TILES = SPEC_5;
+constexpr constant uint W0_BLK_BYTES  = 640u; // 512 (low4) + 128 (hi1_pack), 5 x 128 B
+constexpr constant uint RANKED_MAX_K  = 64u;
+constexpr constant uint kNoKey        = 0u;
+constexpr constant uint kTilesFull    = 0xFFFFFFFFu;
 
 // Sortable unsigned key preserving IEEE-754 float order above kNoKey; -0 and +0 share one key.
 inline uint logit_key(float value) {
@@ -166,16 +172,17 @@ struct PcPrep {
 };
 
 kernel void main0(
-    device const char*   act_q8    [[buffer(0)]],
-    device const float*  act_sa    [[buffer(1)]],
-    device RankedRow*    ranked    [[buffer(2)]],
-    device float*        sum_a     [[buffer(3)]],
-    device atomic_uint*  cfg_stats [[buffer(4)]],
-    constant PcPrep&     pc        [[buffer(30)]],
-    uint tid                       [[thread_index_in_threadgroup]],
-    uint lane                      [[thread_index_in_simdgroup]],
-    uint sg                        [[simdgroup_index_in_threadgroup]],
-    uint3 tgid                     [[threadgroup_position_in_grid]]
+    device const char*   act_q8         [[buffer(0)]],
+    device const float*  act_sa         [[buffer(1)]],
+    device RankedRow*    ranked         [[buffer(2)]],
+    device float*        sum_a          [[buffer(3)]],
+    device atomic_uint*  cfg_stats      [[buffer(4)]],
+    device atomic_uint*  survived_tiles [[buffer(11)]],
+    constant PcPrep&     pc             [[buffer(30)]],
+    uint tid                            [[thread_index_in_threadgroup]],
+    uint lane                           [[thread_index_in_simdgroup]],
+    uint sg                             [[simdgroup_index_in_threadgroup]],
+    uint3 tgid                          [[threadgroup_position_in_grid]]
 ) {
     threadgroup float sh_sq[8];
     const uint row = tgid.x;
@@ -209,6 +216,9 @@ kernel void main0(
         if (row == 0u) {
             atomic_store_explicit(&cfg_stats[2], 0u, memory_order_relaxed);
             atomic_store_explicit(&cfg_stats[3], 0u, memory_order_relaxed);
+            if constexpr (COMPACT_TILES != 0u) {
+                atomic_store_explicit(&survived_tiles[0], 0u, memory_order_relaxed);
+            }
         }
     }
 }
@@ -413,22 +423,23 @@ struct PcLm {
 };
 
 kernel void main0(
-    device const uchar*  w0         [[buffer(0)]],
-    device const char*   src_codes  [[buffer(1)]],
-    device const half*   src_params [[buffer(2)]],
-    device const float*  norms      [[buffer(3)]],
-    device const char*   act_q8     [[buffer(4)]],
-    device const float*  act_sa     [[buffer(5)]],
-    device const float*  sum_a      [[buffer(6)]],
-    device RankedRow*    ranked     [[buffer(7)]],
-    device float*        out_logits [[buffer(8)]],
-    device float*        out_am     [[buffer(9)]],
-    device atomic_uint*  cfg_stats  [[buffer(10)]],
-    constant PcLm&       pc         [[buffer(30)]],
-    uint tid                        [[thread_index_in_threadgroup]],
-    uint lane                       [[thread_index_in_simdgroup]],
-    uint sg                         [[simdgroup_index_in_threadgroup]],
-    uint3 tgid                      [[threadgroup_position_in_grid]]
+    device const uchar*  w0             [[buffer(0)]],
+    device const char*   src_codes      [[buffer(1)]],
+    device const half*   src_params     [[buffer(2)]],
+    device const float*  norms          [[buffer(3)]],
+    device const char*   act_q8         [[buffer(4)]],
+    device const float*  act_sa         [[buffer(5)]],
+    device const float*  sum_a          [[buffer(6)]],
+    device RankedRow*    ranked         [[buffer(7)]],
+    device float*        out_logits     [[buffer(8)]],
+    device float*        out_am         [[buffer(9)]],
+    device atomic_uint*  cfg_stats      [[buffer(10)]],
+    device atomic_uint*  survived_tiles [[buffer(11)]],
+    constant PcLm&       pc             [[buffer(30)]],
+    uint tid                            [[thread_index_in_threadgroup]],
+    uint lane                           [[thread_index_in_simdgroup]],
+    uint sg                             [[simdgroup_index_in_threadgroup]],
+    uint3 tgid                          [[threadgroup_position_in_grid]]
 ) {
     static_assert(SPLITS == 4u || SPLITS == 8u, "SPLITS must be 4 or 8");
     threadgroup float parts[SPLITS][CHUNK * COLS];
@@ -500,7 +511,9 @@ kernel void main0(
 
         if (any_reached == 0u) {
             // Rejected tile: skip reading full Q8_0 weights completely!
-            if constexpr (WRITE_LOGITS != 0u) {
+            // In COMPACT_TILES mode, skip writing out_logits completely (0 DRAM writes to out_logits);
+            // only out_am is set to -inf so OP_ARGMAX_REDUCE stays exact.
+            if constexpr (WRITE_LOGITS != 0u && COMPACT_TILES == 0u) {
                 for (uint i = tid; i < M * COLS; i += SPLITS * 32u) {
                     const uint t   = i >> 5u;
                     const uint col = i & 31u;
@@ -516,12 +529,27 @@ kernel void main0(
             }
             return;
         }
-        if (track && tid == 0u) {
-            atomic_fetch_add_explicit(&cfg_stats[2], 1u, memory_order_relaxed);
+        if (tid == 0u) {
+            if (track) {
+                atomic_fetch_add_explicit(&cfg_stats[2], 1u, memory_order_relaxed);
+            }
+            if constexpr (COMPACT_TILES != 0u && WRITE_LOGITS != 0u) {
+                const uint slot = atomic_fetch_add_explicit(&survived_tiles[0], 1u, memory_order_relaxed);
+                atomic_store_explicit(&survived_tiles[1u + slot], tile, memory_order_relaxed);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-    } else if (track && tid == 0u) {
-        atomic_fetch_add_explicit(&cfg_stats[2], 1u, memory_order_relaxed);
+    } else {
+        if (tid == 0u) {
+            if (track) {
+                atomic_fetch_add_explicit(&cfg_stats[2], 1u, memory_order_relaxed);
+            }
+            if constexpr (COMPACT_TILES != 0u && WRITE_LOGITS != 0u) {
+                if (tile == 0u) {
+                    atomic_store_explicit(&survived_tiles[0], kTilesFull, memory_order_relaxed);
+                }
+            }
+        }
     }
 
     // Pass 2 (or sole pass when most == 0): Exact full 8-bit Q8_0 matmul directly from zero-copy src_codes.

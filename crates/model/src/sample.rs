@@ -44,31 +44,8 @@ impl SampleCfg {
 /// more, and it keeps sampling off the iteration profile
 const MAX_K: usize = 64;
 
-/// Exact normalized sampling distribution matching `sample()` (`MAX_K=64` cap, `temp`, `min_p`, `top_p`).
-pub fn target_distribution(logits: &[f32], cfg: &SampleCfg) -> (Vec<u32>, Vec<f32>) {
-    let k = if cfg.top_k == 0 { MAX_K } else { cfg.top_k as usize }.min(MAX_K);
-    let mut top: Vec<(f32, u32)> = Vec::with_capacity(k);
-    let mut rest = 0;
-    while top.len() < k && rest < logits.len() {
-        if logits[rest].is_finite() {
-            top.push((logits[rest], rest as u32));
-        }
-        rest += 1;
-    }
-    top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    // Few values make the top k, so look for them in blocks, which the compiler turns into vector compares.
-    for (b, block) in logits[rest..].chunks(64).enumerate() {
-        let floor = top[k - 1].0;
-        if !block.iter().fold(false, |any, &v| any | (v > floor)) {
-            continue;
-        }
-        for (j, &v) in block.iter().enumerate() {
-            if v > top[k - 1].0 && v.is_finite() {
-                top[k - 1] = (v, (rest + b * 64 + j) as u32);
-                top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            }
-        }
-    }
+/// Shared softmax + `min_p` + `top_p` + normalization over a descending-sorted top-k candidate list.
+fn finalize_top_k(top: &[(f32, u32)], cfg: &SampleCfg) -> (Vec<u32>, Vec<f32>) {
     if top.is_empty() {
         return (Vec::new(), Vec::new());
     }
@@ -113,6 +90,248 @@ pub fn target_distribution(logits: &[f32], cfg: &SampleCfg) -> (Vec<u32>, Vec<f3
         probs[0] = 1.0;
     }
     (ids, probs)
+}
+
+/// Exact normalized sampling distribution matching `sample()` (`MAX_K=64` cap, `temp`, `min_p`, `top_p`).
+pub fn target_distribution(logits: &[f32], cfg: &SampleCfg) -> (Vec<u32>, Vec<f32>) {
+    let k = if cfg.top_k == 0 { MAX_K } else { cfg.top_k as usize }.min(MAX_K);
+    let mut top: Vec<(f32, u32)> = Vec::with_capacity(k);
+    let mut rest = 0;
+    while top.len() < k && rest < logits.len() {
+        if logits[rest].is_finite() {
+            top.push((logits[rest], rest as u32));
+        }
+        rest += 1;
+    }
+    top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    // Few values make the top k, so look for them in blocks, which the compiler turns into vector compares.
+    for (b, block) in logits[rest..].chunks(64).enumerate() {
+        let floor = top[k - 1].0;
+        if !block.iter().fold(false, |any, &v| any | (v > floor)) {
+            continue;
+        }
+        for (j, &v) in block.iter().enumerate() {
+            if v > top[k - 1].0 && v.is_finite() {
+                top[k - 1] = (v, (rest + b * 64 + j) as u32);
+                top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            }
+        }
+    }
+    finalize_top_k(&top, cfg)
+}
+
+/// Sort and deduplicate a mutable slice of GPU `survived_tiles` in place once per verify step,
+/// returning the unique tile count. Passing `&buf[..n]` to `target_distribution_sparse_tiles`
+/// or `sample_logits_sparse_tiles` across all `M` rows skips per-row allocation and sorting.
+pub fn sort_survived_tiles(tiles: &mut [u32]) -> usize {
+    if tiles.len() <= 1 {
+        return tiles.len();
+    }
+    // Fast O(N + W) stack-bitset sort+dedup for dense/medium surviving lists (`tile < 16384`, covering V <= 524,288).
+    const BITSET_WORDS: usize = 256; // 16,384 bits = 2 KiB on stack
+    const BITSET_MAX: u32 = (BITSET_WORDS * 64) as u32;
+    if tiles.len() > 256 && tiles.iter().all(|&t| t < BITSET_MAX) {
+        let mut bits = [0u64; BITSET_WORDS];
+        let mut max_w = 0usize;
+        for &t in tiles.iter() {
+            let w = (t >> 6) as usize;
+            bits[w] |= 1u64 << (t & 63);
+            if w > max_w {
+                max_w = w;
+            }
+        }
+        let mut write = 0usize;
+        for (w, &word_init) in bits[..=max_w].iter().enumerate() {
+            let mut word = word_init;
+            let base = (w as u32) << 6;
+            while word != 0 {
+                let b = word.trailing_zeros();
+                tiles[write] = base + b;
+                write += 1;
+                word &= word - 1;
+            }
+        }
+        return write;
+    }
+    tiles.sort_unstable();
+    let mut write = 1usize;
+    for read in 1..tiles.len() {
+        if tiles[read] != tiles[write - 1] {
+            tiles[write] = tiles[read];
+            write += 1;
+        }
+    }
+    write
+}
+
+#[inline]
+fn is_strictly_ascending(tiles: &[u32]) -> bool {
+    tiles.windows(2).all(|w| w[0] < w[1])
+}
+
+#[inline]
+fn scan_span_top_k(
+    slice: &[f32],
+    start: usize,
+    k: usize,
+    top: &mut Vec<(f32, u32)>,
+    is_sorted: &mut bool,
+) {
+    let mut off = 0usize;
+    if !*is_sorted {
+        while top.len() < k && off < slice.len() {
+            let v = slice[off];
+            if v.is_finite() {
+                top.push((v, (start + off) as u32));
+            }
+            off += 1;
+        }
+        if top.len() < k {
+            return;
+        }
+        top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        *is_sorted = true;
+    }
+    let rem = &slice[off..];
+    let base = start + off;
+    // Scan contiguous runs in 64-float SIMD blocks (matching `target_distribution` throughput on dense runs)
+    // and fast 32-float SIMD checks on single surviving tiles.
+    let mut pos = 0usize;
+    while pos + 64 <= rem.len() {
+        let block = &rem[pos..pos + 64];
+        let floor = top[k - 1].0;
+        if block.iter().fold(false, |any, &v| any | (v > floor)) {
+            for (j, &v) in block.iter().enumerate() {
+                if v > top[k - 1].0 && v.is_finite() {
+                    top[k - 1] = (v, (base + pos + j) as u32);
+                    top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                }
+            }
+        }
+        pos += 64;
+    }
+    if pos < rem.len() {
+        let tail = &rem[pos..];
+        let floor = top[k - 1].0;
+        let any_above = if let Ok(arr) = <&[f32; 32]>::try_from(tail) {
+            arr.iter().fold(false, |any, &v| any | (v > floor))
+        } else {
+            tail.iter().fold(false, |any, &v| any | (v > floor))
+        };
+        if any_above {
+            for (j, &v) in tail.iter().enumerate() {
+                if v > top[k - 1].0 && v.is_finite() {
+                    top[k - 1] = (v, (base + pos + j) as u32);
+                    top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                }
+            }
+        }
+    }
+}
+
+/// Exact normalized sampling distribution scanning ONLY the surviving `tiles` of a ranked LM head row.
+///
+/// Sorts and deduplicates `tiles` in ascending order (zero-copy fast path if already strictly ascending,
+/// e.g. after calling `sort_survived_tiles` once per step) and coalesces adjacent surviving tiles into
+/// contiguous spans so tie-breaking and FP32/FP64 accumulation are **bit-for-bit identical** to
+/// `target_distribution` over a dense row where non-surviving tiles are `-inf`, while never reading
+/// non-surviving (potentially stale) slices of `logits`.
+pub fn target_distribution_sparse_tiles(
+    logits: &[f32],
+    tiles: &[u32],
+    tile_cols: usize,
+    vocab: usize,
+    cfg: &SampleCfg,
+) -> (Vec<u32>, Vec<f32>) {
+    let limit = vocab.min(logits.len());
+    if limit == 0 || tile_cols == 0 || tiles.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let owned: Vec<u32>;
+    let ordered: &[u32] = if is_strictly_ascending(tiles) {
+        tiles
+    } else {
+        let mut v = tiles.to_vec();
+        let n = sort_survived_tiles(&mut v);
+        v.truncate(n);
+        owned = v;
+        &owned
+    };
+
+    let k = if cfg.top_k == 0 { MAX_K } else { cfg.top_k as usize }.min(MAX_K);
+    let mut top: Vec<(f32, u32)> = Vec::with_capacity(k);
+    let mut is_sorted = false;
+
+    let mut idx = 0usize;
+    while idx < ordered.len() {
+        let t0 = ordered[idx];
+        let start = (t0 as usize).saturating_mul(tile_cols);
+        if start >= limit {
+            break;
+        }
+        // Coalesce consecutive surviving tiles `[t0, t0+1, ..., t_end]` into one contiguous SIMD span.
+        let mut t_end = t0;
+        idx += 1;
+        while idx < ordered.len() && ordered[idx] == t_end + 1 {
+            t_end = ordered[idx];
+            idx += 1;
+        }
+        let end = ((t_end as usize).saturating_add(1)).saturating_mul(tile_cols).min(limit);
+        scan_span_top_k(&logits[start..end], start, k, &mut top, &mut is_sorted);
+    }
+    if !is_sorted {
+        top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    }
+    finalize_top_k(&top, cfg)
+}
+
+/// Sample one token ID scanning ONLY the surviving `tiles` of a ranked LM head row.
+/// Bit-for-bit identical (output token and RNG state) to `sample()` over a dense row with `-inf` elsewhere.
+pub fn sample_logits_sparse_tiles(
+    logits: &[f32],
+    tiles: &[u32],
+    tile_cols: usize,
+    vocab: usize,
+    cfg: &SampleCfg,
+    rng: &mut Rng,
+) -> u32 {
+    if cfg.temp <= 0.0 {
+        let limit = vocab.min(logits.len());
+        if limit == 0 || tile_cols == 0 || tiles.is_empty() {
+            return 0;
+        }
+        let owned: Vec<u32>;
+        let ordered: &[u32] = if is_strictly_ascending(tiles) {
+            tiles
+        } else {
+            let mut v = tiles.to_vec();
+            let n = sort_survived_tiles(&mut v);
+            v.truncate(n);
+            owned = v;
+            &owned
+        };
+        let mut best = 0u32;
+        let mut bv = f32::NEG_INFINITY;
+        for &tile in ordered {
+            let start = (tile as usize).saturating_mul(tile_cols);
+            if start >= limit {
+                break;
+            }
+            let end = start.saturating_add(tile_cols).min(limit);
+            for (j, &v) in logits[start..end].iter().enumerate() {
+                if v > bv {
+                    bv = v;
+                    best = (start + j) as u32;
+                }
+            }
+        }
+        return best;
+    }
+    let (ids, probs) = target_distribution_sparse_tiles(logits, tiles, tile_cols, vocab, cfg);
+    if ids.is_empty() {
+        return 0;
+    }
+    draw_from_probs(&ids, &probs, rng)
 }
 
 /// Sample one token ID from unnormalized or normalized nonnegative `probs`.
@@ -1445,5 +1664,97 @@ mod tests {
             }
         }
         assert_eq!(rej_hits, 200, "with q == p, spec_reject=true must accept 100% of drafts");
+    }
+
+    #[test]
+    fn sparse_tiles_matches_dense_bit_for_bit() {
+        let mut rng = Rng::new(0x5A17_C0DE_2026);
+        let tile_cols = 32usize;
+        for &vocab in &[1usize, 17, 32, 33, 128, 1000, 4099, 20_000] {
+            let n_tiles = vocab.div_ceil(tile_cols);
+            for case in 0..16 {
+                // Build a subset of surviving tiles in shuffled order, with occasional duplicates and out-of-range IDs.
+                // At vocab = 20_000 (625 tiles), case 0 & case 2 (> 256 surviving tiles) exercise the stack-bitset path
+                // and contiguous-run coalescing.
+                let mut surviving = Vec::new();
+                for t in 0..n_tiles {
+                    if case == 0 || (case == 2 && t % 2 == 0) || (rng.next_u64() % 5 == 0) {
+                        surviving.push(t as u32);
+                    }
+                }
+                if case == 1 {
+                    surviving.clear(); // empty surviving tiles edge case
+                }
+                let mut shuffled = surviving.clone();
+                if !shuffled.is_empty() {
+                    // Add a duplicate and an OOB tile id on odd cases.
+                    if case % 2 == 1 {
+                        let dup = shuffled[0];
+                        shuffled.push(dup);
+                        shuffled.push((n_tiles + 7) as u32);
+                    }
+                    // Fisher-Yates shuffle so GPU atomic arrival order is completely scrambled.
+                    for i in (1..shuffled.len()).rev() {
+                        let j = (rng.next_u64() as usize) % (i + 1);
+                        shuffled.swap(i, j);
+                    }
+                }
+
+                // `dense`: `-inf` on non-surviving tiles; `stale`: poisoned `+999.0` on non-surviving tiles
+                // to prove sparse scanning NEVER reads rejected tiles!
+                let mut dense = vec![f32::NEG_INFINITY; vocab];
+                let mut stale = vec![999.0f32; vocab];
+                for &t in &surviving {
+                    let start = (t as usize) * tile_cols;
+                    let end = (start + tile_cols).min(vocab);
+                    for i in start..end {
+                        // Mix coarse tied values, continuous floats, NaN, +inf, -inf.
+                        let v = match (rng.next_u64() % 30) as u32 {
+                            0 => f32::NAN,
+                            1 => f32::INFINITY,
+                            2 => f32::NEG_INFINITY,
+                            3..=10 => ((rng.next_u64() % 7) as f32) - 3.0, // heavy ties across tiles!
+                            _ => (rng.next_f64() as f32) * 20.0 - 10.0,
+                        };
+                        dense[i] = v;
+                        stale[i] = v;
+                    }
+                }
+
+                let cfgs = [
+                    SampleCfg::greedy(),
+                    SampleCfg { temp: 0.7, top_k: 0, top_p: 1.0, min_p: 0.0 },
+                    SampleCfg { temp: 0.8, top_k: 1, top_p: 0.9, min_p: 0.0 },
+                    SampleCfg { temp: 0.7, top_k: 20, top_p: 0.95, min_p: 0.05 },
+                    SampleCfg { temp: 1.2, top_k: 64, top_p: 0.85, min_p: 0.01 },
+                    SampleCfg { temp: 1e-8, top_k: 40, top_p: 1.0, min_p: 0.0 },
+                ];
+                for cfg in &cfgs {
+                    let (want_ids, want_probs) = target_distribution(&dense, cfg);
+                    let (got_ids, got_probs) =
+                        target_distribution_sparse_tiles(&stale, &shuffled, tile_cols, vocab, cfg);
+                    assert_eq!(got_ids, want_ids, "ids mismatch vocab={vocab} case={case} cfg={cfg:?}");
+                    let got_bits: Vec<u32> = got_probs.iter().map(|v| v.to_bits()).collect();
+                    let want_bits: Vec<u32> = want_probs.iter().map(|v| v.to_bits()).collect();
+                    assert_eq!(got_bits, want_bits, "probs bits mismatch vocab={vocab} case={case} cfg={cfg:?}");
+                    // Also verify pre-sorted zero-copy fast path (`sort_survived_tiles`).
+                    let mut presorted = shuffled.clone();
+                    let n_u = sort_survived_tiles(&mut presorted);
+                    let (ps_ids, ps_probs) =
+                        target_distribution_sparse_tiles(&stale, &presorted[..n_u], tile_cols, vocab, cfg);
+                    assert_eq!(ps_ids, want_ids);
+                    assert_eq!(ps_probs.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want_bits);
+
+                    let mut r1 = Rng::new(0x1234_5678 ^ (vocab as u64));
+                    let mut r2 = r1.clone();
+                    for draw_i in 0..8 {
+                        let tok_dense = sample(&dense, cfg, &mut r1);
+                        let tok_sparse = sample_logits_sparse_tiles(&stale, &shuffled, tile_cols, vocab, cfg, &mut r2);
+                        assert_eq!(tok_sparse, tok_dense, "sample mismatch vocab={vocab} case={case} draw={draw_i}");
+                        assert_eq!(r2.0, r1.0, "rng mismatch vocab={vocab} case={case} draw={draw_i}");
+                    }
+                }
+            }
+        }
     }
 }
