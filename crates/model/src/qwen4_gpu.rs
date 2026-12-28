@@ -5411,7 +5411,7 @@ impl Qwen4Gpu {
             self.reset_region_state(gpu, region)?;
             self.clear_sequence_bookkeeping();
             self.live_slot = region;
-            let res = self.prefill_fast_ex(gpu, ids, false, true, false);
+            let res = self.prefill_fast_ex(gpu, ids, false, true, false, None);
             self.live_slot = saved_live;
             let (pred, _secs) = res?;
             self.copy_region(gpu, 0, region)?;
