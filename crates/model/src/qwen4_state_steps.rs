@@ -77,6 +77,16 @@ impl StateShape {
         (2..=16).contains(&m) && !self.exact && kernels::qwen4::verify_nax_ok(gpu)
     }
 
+    pub(super) fn fuse_conv_qk(&self, gpu: &Gpu, m: u32) -> bool {
+        !self.exact
+            && (1..=16).contains(&m)
+            && self.d_state == 128
+            && self.conv_hist == 3
+            && self.nv <= 128
+            && self.conv_dim == (2 * self.nk + self.nv) * 128
+            && kernels::qwen4::verify_nax_ok(gpu)
+    }
+
     fn qsa(&self, op: u32, layer: u32, rows: u32) -> PcQ4Qsa {
         PcQ4Qsa {
             op,
@@ -116,14 +126,7 @@ pub(super) fn gdn_state_steps(
 ) -> Result<()> {
     let (qkvz, ba) = (b.qkvz[gdn_idx as usize], b.ba[gdn_idx as usize]);
     let layer_conv_off = gdn_idx * s.conv_dim * s.conv_hist;
-    let fuse_conv_qk = !s.exact
-        && (1..=16).contains(&m)
-        && s.d_state == 128
-        && s.conv_hist == 3
-        && s.nv <= 128
-        && s.conv_dim == (2 * s.nk + s.nv) * 128
-        && kernels::qwen4::verify_nax_ok(gpu);
-    if fuse_conv_qk {
+    if s.fuse_conv_qk(gpu, m) {
         let p_fused = push_pipe(
             pipes,
             kernels::qwen4::pipe_q4_gdn_conv_qk_gb_verify(
@@ -212,8 +215,56 @@ pub(super) fn gdn_state_steps(
     Ok(())
 }
 
-/// Wave-split replay helpers so `cmd_replay_ssm` can run all GDN layers in parallel across just 2 barriers
-/// (instead of ~102 serial barriers) using per-layer `qkv_silu` / `gb` scratch views.
+/// Wave-split replay helpers so `cmd_replay_ssm` can run all GDN layers in parallel across 1 barrier
+/// (2 barriers without `SPEC_0 == 10` fusion, instead of ~102 serial barriers) using per-layer `qkv_silu` / `gb` views.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn gdn_replay_conv_qk_step(
+    steps: &mut Vec<Q4Step>,
+    pipes: &mut Vec<Pipe>,
+    gpu: &Gpu,
+    s: &StateShape,
+    m: u32,
+    b: &StateBufs,
+    gdn_idx: u32,
+    conv_w: &Buf,
+    ssm_dt: &Buf,
+    ssm_a: &Buf,
+    qkv_silu: &Buf,
+    gb: &Buf,
+    bar: bool,
+) -> Result<()> {
+    let (qkvz, ba) = (b.qkvz[gdn_idx as usize], b.ba[gdn_idx as usize]);
+    let layer_conv_off = gdn_idx * s.conv_dim * s.conv_hist;
+    let p_fused = push_pipe(
+        pipes,
+        kernels::qwen4::pipe_q4_gdn_conv_qk_gb_verify(
+            gpu,
+            m,
+            qkvz,
+            conv_w,
+            b.gdn_conv,
+            qkv_silu,
+            ba,
+            ssm_dt,
+            ssm_a,
+            gb,
+            b.frame,
+        )?,
+    );
+    let pc = kernels::qwen4::PcQ4GdnConvQk {
+        conv_dim: s.conv_dim,
+        layer_conv_off,
+        qkvz_dim: s.qkvz_dim,
+        gdn_conv_elems: s.gdn_conv_elems,
+        nk: s.nk,
+        nv: s.nv,
+        flags: 1,
+        eps: s.eps,
+    };
+    steps.push(q4_step(p_fused, bytemuck::bytes_of(&pc).to_vec(), 2 * s.nk + s.nv + 1, 1, bar));
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn gdn_replay_conv_step(
     steps: &mut Vec<Q4Step>,

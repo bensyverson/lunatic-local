@@ -36,8 +36,8 @@ mod state_steps;
 #[path = "qwen4_lanes.rs"]
 pub mod lanes;
 use state_steps::{
-    gdn_replay_conv_step, gdn_replay_delta_step, gdn_replay_qk_step, gdn_state_steps, idx_commit_step, ple_conv_step,
-    qsa_state_steps, StateBufs, StateShape,
+    gdn_replay_conv_qk_step, gdn_replay_conv_step, gdn_replay_delta_step, gdn_replay_qk_step, gdn_state_steps,
+    idx_commit_step, ple_conv_step, qsa_state_steps, StateBufs, StateShape,
 };
 
 /// A verify graph ending in the full logits, whole and, where PLE rows may come from disk, split after layer 0.
@@ -1343,6 +1343,7 @@ fn exact_verify(gpu: &Gpu) -> bool {
 const BANK_STEP: usize = 4096;
 /// Rows of headroom a growing bank gets beyond what it needs now, so a conversation grows every few turns, not each.
 const BANK_HEADROOM: usize = 8192;
+const PLE_LAZY_BANK_WORK_ROWS: usize = 32_768;
 
 fn full_banks() -> bool {
     matches!(std::env::var("QWEN4_FULL_BANKS").ok().as_deref(), Some("1") | Some("true"))
@@ -1350,6 +1351,25 @@ fn full_banks() -> bool {
 
 fn initial_bank_capacity(ctx: usize) -> usize {
     if full_banks() { ctx } else { BANK_STEP.min(ctx) & !3 }
+}
+
+/// Estimate KV cache GPU bytes for `PleTable` RAM-headroom sizing.
+/// On macOS with grow-on-demand prompt history banks (`lazy_banks`), extra banks start at
+/// `initial_bank_capacity` (4K rows) and grow lazily rather than pre-allocating `slots * ctx_aligned`;
+/// budget one live bank plus a 32K working slice per extra bank so 48 GiB Macs with Q4_K_M
+/// `--ctx 262144 --slots 3` use demand-paged `MADV_RANDOM` `mmap` while 16–36 GiB Macs and larger
+/// quants (Q5_K_M/Q6_K) stay in uncached `pread`.
+fn ple_est_kv_total_bytes(ctx_aligned: usize, est_kv_tok_bytes: u64, slots: usize, lazy_banks: bool) -> u64 {
+    let extra_banks = if slots > 1 { slots as u64 } else { 1 };
+    if lazy_banks {
+        let live_bytes = (ctx_aligned as u64).saturating_mul(est_kv_tok_bytes);
+        let bank_rows = ctx_aligned.min(PLE_LAZY_BANK_WORK_ROWS).max(initial_bank_capacity(ctx_aligned)) as u64;
+        live_bytes.saturating_add(bank_rows.saturating_mul(est_kv_tok_bytes).saturating_mul(extra_banks))
+    } else {
+        (ctx_aligned as u64)
+            .saturating_mul(est_kv_tok_bytes)
+            .saturating_mul(1 + extra_banks)
+    }
 }
 
 fn grown_bank_capacity(need: usize, ctx: usize) -> usize {
@@ -1901,6 +1921,20 @@ fn qwen4_kv_fmt_selection_rules() {
     assert_eq!(Qwen4KvFmt::Nvfp4.head_bytes(256), 144);
 }
 
+#[test]
+fn ple_est_kv_total_bytes_models_lazy_macos_banks() {
+    // Qwen4-35B-A3B NVFP4 at 262K ctx: 10 QSA layers * 2 (K+V) * 2 KV heads * 144 B = 5,760 B/tok.
+    let tok_b = 10u64 * 2 * 2 * 144;
+    let eager = ple_est_kv_total_bytes(262_144, tok_b, 3, false);
+    let lazy = ple_est_kv_total_bytes(262_144, tok_b, 3, true);
+    assert_eq!(eager, 262_144 * tok_b * 4);
+    assert_eq!(lazy, 262_144 * tok_b + 32_768 * tok_b * 3);
+    assert!(lazy < eager / 2);
+    // Short contexts (<= 32K) match eager since the working cap doesn't exceed ctx.
+    assert_eq!(ple_est_kv_total_bytes(4096, tok_b, 3, true), ple_est_kv_total_bytes(4096, tok_b, 3, false));
+    assert_eq!(ple_est_kv_total_bytes(32_768, tok_b, 1, true), ple_est_kv_total_bytes(32_768, tok_b, 1, false));
+}
+
 impl Qwen4Gpu {
     pub fn new(
         g: &Gguf,
@@ -2131,9 +2165,8 @@ impl Qwen4Gpu {
             let est_kv_head_bytes = kv_fmt.head_bytes(hd);
             let est_kv_tok_bytes = (n_qsa_total as u64)
                 .saturating_mul((2 * nkv * est_kv_head_bytes) as u64);
-            let est_kv_bank_bytes = (ctx_aligned as u64).saturating_mul(est_kv_tok_bytes);
-            let est_kv_total_bytes = est_kv_bank_bytes
-                .saturating_mul(if slots > 1 { slots as u64 + 1 } else { 2 });
+            let lazy_banks = cfg!(target_os = "macos") && !full_banks();
+            let est_kv_total_bytes = ple_est_kv_total_bytes(ctx_aligned as usize, est_kv_tok_bytes, slots, lazy_banks);
             #[cfg(target_os = "linux")]
             let est_moe_pool_bytes = if is_moe_streaming {
                 plan.and_then(|lp| lp.pool.as_ref())
@@ -4249,6 +4282,7 @@ impl Qwen4Gpu {
                     rep_silu_views.push(gpu.subview(backing, gi as u64 * gdn_silu_row_bytes, gdn_silu_row_bytes)?);
                     rep_gb_views.push(gpu.subview(backing, gb_base + gi as u64 * gdn_gb_row_bytes, gdn_gb_row_bytes)?);
                 }
+                let fuse_rep_conv_qk = shape.fuse_conv_qk(gpu, m_rep);
                 for blk in &blocks {
                     if let Some(ref ple) = blk.ple {
                         ple_conv_step(&mut rsteps, pipes, gpu, &shape, m_rep, &state, &keep[ple.i_conv_w], false)?;
@@ -4257,18 +4291,38 @@ impl Qwen4Gpu {
                         MixerW::Qsa { qsa_idx, i_idx_norms, .. } => {
                             idx_commit_step(&mut rsteps, pipes, gpu, &shape, m_rep, &state, *qsa_idx, &keep[*i_idx_norms], false)?;
                         }
-                        MixerW::Gdn { gdn_idx, i_conv_w, .. } => {
+                        MixerW::Gdn { gdn_idx, i_conv_w, i_ssm_dt, i_ssm_a, .. } => {
                             let gi = *gdn_idx as usize;
-                            gdn_replay_conv_step(&mut rsteps, pipes, gpu, &shape, m_rep, &state, *gdn_idx, &keep[*i_conv_w], &rep_silu_views[gi], false)?;
+                            if fuse_rep_conv_qk {
+                                gdn_replay_conv_qk_step(
+                                    &mut rsteps,
+                                    pipes,
+                                    gpu,
+                                    &shape,
+                                    m_rep,
+                                    &state,
+                                    *gdn_idx,
+                                    &keep[*i_conv_w],
+                                    &keep[*i_ssm_dt],
+                                    &keep[*i_ssm_a],
+                                    &rep_silu_views[gi],
+                                    &rep_gb_views[gi],
+                                    false,
+                                )?;
+                            } else {
+                                gdn_replay_conv_step(&mut rsteps, pipes, gpu, &shape, m_rep, &state, *gdn_idx, &keep[*i_conv_w], &rep_silu_views[gi], false)?;
+                            }
                         }
                     }
                 }
-                let mut first_w1 = true;
-                for blk in &blocks {
-                    if let MixerW::Gdn { gdn_idx, i_ssm_dt, i_ssm_a, .. } = &blk.mixer {
-                        let gi = *gdn_idx as usize;
-                        gdn_replay_qk_step(&mut rsteps, pipes, gpu, &shape, m_rep, m_delta, &state, *gdn_idx, &keep[*i_ssm_dt], &keep[*i_ssm_a], &rep_silu_views[gi], &rep_gb_views[gi], first_w1)?;
-                        first_w1 = false;
+                if !fuse_rep_conv_qk {
+                    let mut first_w1 = true;
+                    for blk in &blocks {
+                        if let MixerW::Gdn { gdn_idx, i_ssm_dt, i_ssm_a, .. } = &blk.mixer {
+                            let gi = *gdn_idx as usize;
+                            gdn_replay_qk_step(&mut rsteps, pipes, gpu, &shape, m_rep, m_delta, &state, *gdn_idx, &keep[*i_ssm_dt], &keep[*i_ssm_a], &rep_silu_views[gi], &rep_gb_views[gi], first_w1)?;
+                            first_w1 = false;
+                        }
                     }
                 }
                 let mut first_w2 = true;
@@ -5518,6 +5572,11 @@ impl Qwen4Gpu {
 
     /// Bank storage is only ever used by copies that `run_items` waits for, so it can go at once.
     fn replace_bank_storage(&mut self, gpu: &Gpu, bi: usize, kv: Buf, pool: Buf, cap: usize) {
+        // Drop any cached lane recordings referencing the old bank storage before releasing `kv`/`pool`.
+        #[cfg(target_os = "macos")]
+        if let Some(l) = self.lanes.as_mut() {
+            l.drop_bank_recordings(bi);
+        }
         let b = &mut self.attn_banks[bi];
         gpu.allocated.fetch_sub(b.kv.size + b.pool.size, std::sync::atomic::Ordering::Relaxed);
         b.kv = kv;

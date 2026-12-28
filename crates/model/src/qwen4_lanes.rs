@@ -140,7 +140,9 @@ pub(super) struct Lanes {
     passes: Vec<Pass>,
     /// Allocated by the first `lanes_prepare`.
     bufs: Vec<LaneBufs>,
-    recordings: Vec<HashMap<(Kind, usize, usize), Recording>>,
+    /// Keyed by `(bank_idx, kind, width, first)` so recordings survive across requests on warm banks.
+    /// Entries referencing bank `bi` are dropped by `drop_bank_recordings` before `replace_bank_storage` replaces `kv`/`pool`.
+    recordings: Vec<HashMap<(usize, Kind, usize, usize), Recording>>,
     /// Contiguous backing buffers for `bufs[lane].{gdn_state, gdn_conv, ple_conv}` (enables 1-pass segmented cold-lane prefill).
     /// Declared after `bufs` and `recordings` so subviews and recorded commands drop before their backing allocations.
     gdn_state_all: Option<Buf>,
@@ -442,6 +444,7 @@ impl Lanes {
                 rep_silu.push(gpu.subview(backing, gi as u64 * silu_layer_b + first as u64 * silu_row_b, width as u64 * silu_row_b)?);
                 rep_gb.push(gpu.subview(backing, gb_base + gi as u64 * gb_layer_b + first as u64 * gb_row_b, width as u64 * gb_row_b)?);
             }
+            let fuse_rep_conv_qk = s.fuse_conv_qk(gpu, m);
             for layer in &self.layers {
                 match layer {
                     LaneLayer::Ple(w) => ple_conv_step(&mut steps, &mut pipes, gpu, s, m, &gdn, &keep[*w], false)?,
@@ -449,15 +452,35 @@ impl Lanes {
                         idx_commit_step(&mut steps, &mut pipes, gpu, s, m, &qsa, *idx, &keep[*idx_norms], false)?;
                     }
                     LaneLayer::Gdn(i, w) => {
-                        gdn_replay_conv_step(&mut steps, &mut pipes, gpu, s, m, &gdn, *i, &keep[w[0]], &rep_silu[*i as usize], false)?;
+                        if fuse_rep_conv_qk {
+                            gdn_replay_conv_qk_step(
+                                &mut steps,
+                                &mut pipes,
+                                gpu,
+                                s,
+                                m,
+                                &gdn,
+                                *i,
+                                &keep[w[0]],
+                                &keep[w[1]],
+                                &keep[w[2]],
+                                &rep_silu[*i as usize],
+                                &rep_gb[*i as usize],
+                                false,
+                            )?;
+                        } else {
+                            gdn_replay_conv_step(&mut steps, &mut pipes, gpu, s, m, &gdn, *i, &keep[w[0]], &rep_silu[*i as usize], false)?;
+                        }
                     }
                 }
             }
-            let mut first_w1 = true;
-            for layer in &self.layers {
-                if let LaneLayer::Gdn(i, w) = layer {
-                    gdn_replay_qk_step(&mut steps, &mut pipes, gpu, s, m, m, &gdn, *i, &keep[w[1]], &keep[w[2]], &rep_silu[*i as usize], &rep_gb[*i as usize], first_w1)?;
-                    first_w1 = false;
+            if !fuse_rep_conv_qk {
+                let mut first_w1 = true;
+                for layer in &self.layers {
+                    if let LaneLayer::Gdn(i, w) = layer {
+                        gdn_replay_qk_step(&mut steps, &mut pipes, gpu, s, m, m, &gdn, *i, &keep[w[1]], &keep[w[2]], &rep_silu[*i as usize], &rep_gb[*i as usize], first_w1)?;
+                        first_w1 = false;
+                    }
                 }
             }
             let mut first_w2 = true;
@@ -769,7 +792,6 @@ impl Qwen4Gpu {
             toks,
         };
         let l = self.lanes.as_mut().unwrap();
-        l.recordings[lane].clear(); // they point to the last lane's bank
         l.lanes[lane] = Some(state);
         admitted(Admission::Lane(lane))
     }
@@ -1385,7 +1407,6 @@ impl Qwen4Gpu {
                             toks: Vec::new(),
                         };
                         let l = self.lanes.as_mut().unwrap();
-                        l.recordings[meta.lane].clear();
                         l.lanes[meta.lane] = Some(placeholder);
                         deferred.push(DeferredLane {
                             lane: meta.lane,
@@ -1527,7 +1548,6 @@ impl Qwen4Gpu {
                     toks: Vec::new(),
                 };
                 let l = self.lanes.as_mut().unwrap();
-                l.recordings[lane].clear();
                 l.lanes[lane] = Some(placeholder);
                 deferred.push(DeferredLane { lane, bank, first, toks, df2_from, req, rng });
                 admitted(Admission::Lane(lane))
@@ -1922,7 +1942,6 @@ impl Qwen4Gpu {
             .and_then(|()| self.copy_bank(gpu, bi, cap, rows));
         match grown {
             Ok((kv, pool)) => {
-                self.lanes.as_mut().unwrap().recordings[i].clear();
                 self.replace_bank_storage(gpu, bi, kv, pool, cap);
                 Ok(Ok(()))
             }
@@ -2161,7 +2180,6 @@ impl Qwen4Gpu {
     fn close_lane(&mut self, gpu: &Gpu, i: usize) -> Result<()> {
         self.flush_some(gpu, &[i])?;
         let l = self.lanes.as_mut().unwrap();
-        l.recordings[i].clear();
         let lane = l.lanes[i].take().expect("a running lane");
         let len = lane.toks.len();
         let tick = self.next_tick();
@@ -2213,11 +2231,12 @@ impl Qwen4Gpu {
 
     fn ensure_recording(&mut self, gpu: &Gpu, i: usize, kind: Kind, width: usize, first: usize) -> Result<()> {
         let l = self.lanes.as_ref().unwrap();
-        let key = (kind, width, first);
+        let bank_idx = l.lanes[i].as_ref().expect("a running lane").bank;
+        let key = (bank_idx, kind, width, first);
         if l.recordings[i].contains_key(&key) {
             return Ok(());
         }
-        let bank = &self.attn_banks[l.lanes[i].as_ref().expect("a running lane").bank];
+        let bank = &self.attn_banks[bank_idx];
         let taps = self.dflash2.as_ref().map(|d| (d.lane_taps_buf(), d.cfg.target_layers.len() * self.cfg.n_embd as usize * 2));
         let commit_backing = self.prefill.as_ref().map(|pf| pf.big2_buf());
         let rec = l.record(gpu, &self.keep, taps, commit_backing, bank, i, kind, width, first)?;
@@ -2263,9 +2282,10 @@ impl Qwen4Gpu {
                 p.tree.write_frame_tree(p.width, &mut frame);
             }
             gpu.write_buf(&self.lanes.as_ref().unwrap().bufs[p.lane].frame, bytemuck::cast_slice(&frame))?;
+            let bank_idx = self.lanes.as_ref().unwrap().lanes[p.lane].as_ref().expect("a running lane").bank;
             let kind = Kind::Verify { short: pos + p.width as u32 <= short_limit };
             self.ensure_recording(gpu, p.lane, kind, p.width, p.first)?;
-            kinds.push((kind, p.width, p.first));
+            kinds.push((bank_idx, kind, p.width, p.first));
         }
         gpu.write_buf(&self.keep[self.i_res_hc], bytemuck::cast_slice(&self.scratch_res_in))?;
         if let Some(ple) = &mut self.ple_table {
@@ -2331,13 +2351,21 @@ impl Qwen4Gpu {
 }
 
 impl Lanes {
+    /// Drop every cached lane recording bound to bank `bi` before `bi`'s KV/pool buffers are replaced.
+    pub(super) fn drop_bank_recordings(&mut self, bi: usize) {
+        for recs in &mut self.recordings {
+            recs.retain(|&(b_idx, _, _, _), _| b_idx != bi);
+        }
+    }
+
     /// The runs that commit the pending rows of `lanes` to their state, and the same rows for the drafter. The frames and
     /// recordings must be there (`write_commits`).
     fn commit_runs(&self, lanes: &[usize]) -> (Vec<Run<'_>>, Vec<LaneCommit>) {
         let (mut recs, mut commits, mut runs) = (Vec::new(), Vec::new(), Vec::new());
         for &i in lanes {
-            let Some(p) = self.lanes[i].as_ref().and_then(|l| l.pending) else { continue };
-            let rec = &self.recordings[i][&(Kind::Commit, p.width, p.first)];
+            let Some(lane) = self.lanes[i].as_ref() else { continue };
+            let Some(p) = lane.pending else { continue };
+            let rec = &self.recordings[i][&(lane.bank, Kind::Commit, p.width, p.first)];
             recs.push((&rec.cmd, &rec.cuts[0][..]));
             commits.push(LaneCommit { lane: i, taps_row: p.first, count: p.n, start_pos: p.start });
         }
