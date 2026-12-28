@@ -8467,8 +8467,8 @@ impl Qwen4Gpu {
             let is_middle_chunk = off + chunk_n < prompt.len();
             let want_mtp_emb = with_mtp && self.has_mtp;
 
-            // Start async PLE NVMe `pread` for Chunk 0 BEFORE `embed_token` so 32-thread `pread` on shard 2
-            // overlaps with token-embedding page faults / dequant on shard 1 (unless a prefetch is already running).
+            // Start async PLE prefetch before `embed_token` for chunks not pre-populated ahead of the loop
+            // (e.g., chunks after an initial `< 8` M=1 step, or chunks `c >= 1` when `between.is_some()`).
             if self.ple_table.is_some() && precomputed_ple_rows.is_none() {
                 let expected_len = chunk_n * self.cfg.ple_n_heads as usize;
                 let mut tmp_hist: Vec<u32> = self.tok_hist[pos.saturating_sub(2)..pos].to_vec();
@@ -8479,7 +8479,13 @@ impl Qwen4Gpu {
                 }
                 let ple = self.ple_table.as_mut().unwrap();
                 if !ple.has_prefetch_in_flight() {
-                    ple.start_prefetch(&r);
+                    if ple.is_mmap() {
+                        for ch in r.chunks(256) {
+                            ple.start_prefetch(ch);
+                        }
+                    } else {
+                        ple.start_prefetch(&r);
+                    }
                 }
                 precomputed_ple_rows = Some(r);
             }
@@ -11096,7 +11102,7 @@ impl Qwen4Gpu {
                     bonus_tok
                 };
                 burst.record_outcome(bp, burst_matched, next_after);
-                if burst_matched >= 6 && burst_matched == bp.tokens.len().min(7) {
+                if burst_matched >= 6 && burst_matched >= bp.tokens.len().min(7) {
                     burst_full_streak = burst_full_streak.saturating_add(1);
                 } else if burst_matched < 3 {
                     burst_full_streak = 0;

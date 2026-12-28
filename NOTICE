@@ -79,6 +79,11 @@ expected-token budgeting. Source files:
   runtime/model/VerifyBudget.hpp
   runtime/model/VerifyBudget.cpp
 
+crates/model/src/qwen4_dflash2_gpu.rs uses Splash 1.9.3 (commit 0f6074d,
+Apache-2.0) empirical prompt-lookup acceptance prior table (`lookup_prior_rate`,
+including the `Unknown` agreement class past DFlash-2 depth). Source file:
+  runtime/model/LookupProposals.hpp
+
 --------------------------------------------------------------------------------
 llama.cpp / ggml (https://github.com/ggml-org/llama.cpp)
 
