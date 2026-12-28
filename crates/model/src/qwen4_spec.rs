@@ -662,6 +662,10 @@ pub struct LanePassCosts {
     pub pass_base_ms: [f32; 8],
     /// Marginal target pass time (ms) per additional active draft row (e.g. unique MoE experts).
     pub per_active_row_ms: f32,
+    /// Minimum preserved `16 -> 20` (`FRAGS=1 -> FRAGS=2`) base jump (ms) so online updates never invert the cliff.
+    frags2_min_jump: f32,
+    /// Which width buckets have been directly timed online via `observe_round`.
+    visited: [bool; 8],
 }
 
 impl LanePassCosts {
@@ -677,13 +681,13 @@ impl LanePassCosts {
         // Multi-lane tokens share more experts as batch grows; ~65% of single-lane slope is marginal per active row.
         let per_row = (0.5 * (slope_4_8 + slope_8_16) * 0.65).clamp(0.15, 2.5);
         let b4 = (c.verify[1] - 3.0 * per_row).max(c.plain * 0.7);
-        let b8 = (c.verify[2] - 7.0 * per_row).max(b4);
-        let b16 = (c.verify[3] - 15.0 * per_row).max(b8);
+        let b8 = (c.verify[2] - 7.0 * per_row).max(b4 + 0.2);
+        let b16 = (c.verify[3] - 15.0 * per_row).max(b8 + 0.4);
         let b12 = 0.5 * (b8 + b16);
-        // Crossing 16 -> 20 switches NAX dense tiles from FRAGS=1 to FRAGS=2 (~13% of b16 on M5 Pro).
-        // Going 20 -> 24 -> 28 -> 32 stays inside FRAGS=2 and adds only small fixed tile overhead (~2.5% per 4 rows).
-        let frags2_jump = (b16 * 0.13).max(1.0);
-        let step_over16 = (b16 * 0.025).max(0.2);
+        // Crossing 16 -> 20 switches NAX dense tiles from FRAGS=1 to FRAGS=2 (~22% of b16 = ~4.4 ms on M5 Pro).
+        // Going 20 -> 24 -> 28 -> 32 stays inside FRAGS=2 and adds ~4% per 4 rows.
+        let frags2_jump = (b16 * 0.22).max(2.0);
+        let step_over16 = (b16 * 0.04).max(0.4);
         let b20 = b16 + frags2_jump;
         let b24 = b20 + step_over16;
         let b28 = b24 + step_over16;
@@ -692,6 +696,8 @@ impl LanePassCosts {
             draft_ms: c.draft,
             pass_base_ms: [b4, b8, b12, b16, b20, b24, b28, b32],
             per_active_row_ms: per_row,
+            frags2_min_jump: (frags2_jump * 0.65).max(1.5),
+            visited: [false; 8],
         }
     }
 
@@ -700,8 +706,10 @@ impl LanePassCosts {
         Self {
             draft_ms: 3.1,
             // Pass base costs (ms) for W = 4, 8, 12, 16, 20, 24, 28, 32 (anchors only; active rows add per_active_row_ms).
-            pass_base_ms: [18.5, 20.5, 22.0, 23.0, 26.8, 27.6, 28.4, 29.2],
+            pass_base_ms: [18.5, 20.5, 22.0, 23.0, 27.2, 28.0, 28.8, 29.6],
             per_active_row_ms: 0.52,
+            frags2_min_jump: 3.0,
+            visited: [false; 8],
         }
     }
 
@@ -715,6 +723,9 @@ impl LanePassCosts {
 
     /// Update the base cost of `pass_width` and `draft_ms` online from a measured round (`alpha = 1/16`),
     /// clamping outlier stalls at `2.0x` predicted so background stalls do not distort budgeting.
+    ///
+    /// Propagates the shift to unvisited width buckets and enforces strict monotonicity (including the
+    /// `FRAGS=2` jump between `W=16` and `W=20`) so observing one bucket never inverts an unvisited bucket.
     pub fn observe_round(&mut self, pass_width: usize, n_lanes: usize, active_rows: usize, draft_ms: f32, pass_ms: f32) {
         if !(draft_ms.is_finite() && draft_ms > 0.0 && pass_ms.is_finite() && pass_ms > 0.0) {
             return;
@@ -725,7 +736,21 @@ impl LanePassCosts {
         let clamped_pass = pass_ms.min(2.0 * pred_pass);
         let implied_base = (clamped_pass - (extra as f32) * self.per_active_row_ms).max(1.0);
         const ALPHA: f32 = 1.0 / 16.0;
-        self.pass_base_ms[idx] += ALPHA * (implied_base - self.pass_base_ms[idx]);
+        let delta = ALPHA * (implied_base - self.pass_base_ms[idx]);
+        self.visited[idx] = true;
+        self.pass_base_ms[idx] = (self.pass_base_ms[idx] + delta).max(1.0);
+        for j in 0..8 {
+            if !self.visited[j] {
+                self.pass_base_ms[j] = (self.pass_base_ms[j] + delta).max(1.0);
+            }
+        }
+        let min_gap = |j: usize| if j == 4 { self.frags2_min_jump } else { 0.2 };
+        for j in (idx + 1)..8 {
+            self.pass_base_ms[j] = self.pass_base_ms[j].max(self.pass_base_ms[j - 1] + min_gap(j));
+        }
+        for j in (0..idx).rev() {
+            self.pass_base_ms[j] = self.pass_base_ms[j].min((self.pass_base_ms[j + 1] - min_gap(j + 1)).max(1.0));
+        }
         let clamped_draft = draft_ms.min(2.0 * self.draft_ms.max(0.5));
         self.draft_ms += ALPHA * (clamped_draft - self.draft_ms);
     }
@@ -895,23 +920,21 @@ impl DraftPolicy {
     }
 
     /// Calibrated conditional acceptance probability for raw draft probability `q` at proposal depth `pos` (`0..7`).
-    /// Uses the attached [`VerifyBudget`] [`Acceptance`] model when present (avoiding double-counting `logit_bias`),
-    /// otherwise falls back to [`Acceptance::LEGACY`] shifted by `self.logit_bias()`.
+    /// Applies the per-request residual `self.logit_bias()` on top of the attached [`VerifyBudget`] [`Acceptance`]
+    /// model (whose unbiased prediction is tracked by [`Self::prior_step_prob`], avoiding double-counting), or on top
+    /// of [`Acceptance::LEGACY`] when no online model is attached.
     #[inline]
     pub fn step_prob(&self, q: f32, pos: usize) -> f32 {
-        match self.acceptance {
-            Some(acc) => acc.predict(q, pos, 1.0),
-            None => Acceptance::LEGACY.predict_with_bias(q, pos, self.logit_bias(), 1.0),
-        }
+        let base = self.acceptance.unwrap_or(Acceptance::LEGACY);
+        base.predict_with_bias(q, pos, self.logit_bias(), 1.0)
     }
 
-    /// Unbiased prior conditional acceptance probability for raw draft probability `q` at proposal depth `pos`.
+    /// Unbiased conditional acceptance probability for raw draft probability `q` at proposal depth `pos`,
+    /// used to accumulate `predicted` so [`Self::logit_bias`] measures only the per-request residual.
     #[inline]
     pub fn prior_step_prob(&self, q: f32, pos: usize) -> f32 {
-        match self.acceptance {
-            Some(_) => Acceptance::PRIOR.predict(q, pos, 1.0),
-            None => Acceptance::LEGACY.predict(q, pos, 1.0),
-        }
+        let base = self.acceptance.unwrap_or(Acceptance::LEGACY);
+        base.predict(q, pos, 1.0)
     }
 
     pub fn want_draft(&self) -> bool {
@@ -1214,5 +1237,47 @@ mod tests {
         let fitted = VerifyBudget::fit(&extreme, Acceptance::PRIOR);
         assert!(fitted.slope.is_finite(), "slope must be finite: {fitted:?}");
         assert!(fitted.intercepts.iter().all(|x| x.is_finite()), "intercepts must be finite: {fitted:?}");
+    }
+
+    #[test]
+    fn lane_pass_costs_observe_round_never_inverts_frags2_cliff() {
+        // Reproduce d15200d Run 1: startup sampled StepCosts on M5 Pro, followed by 600 rounds at W=16 taking 31.0 ms.
+        let sc = StepCosts::from_values([14.917, 1.647, 16.467, 18.594, 21.735, 27.387]).unwrap();
+        let mut c = LanePassCosts::from_step_costs(sc);
+        for _ in 0..600 {
+            c.observe_round(16, 3, 16, 3.1, 31.0);
+        }
+        assert!(
+            c.pass_base_ms[4] >= c.pass_base_ms[3] + 2.0,
+            "W=20 FRAGS=2 cliff must never invert below W=16 after W=16 observations: b16={:.2}, b20={:.2}",
+            c.pass_base_ms[3],
+            c.pass_base_ms[4],
+        );
+        for i in 1..8 {
+            assert!(
+                c.pass_base_ms[i] > c.pass_base_ms[i - 1],
+                "pass_base_ms must stay strictly monotonic at {i}: {:?}",
+                c.pass_base_ms
+            );
+        }
+    }
+
+    #[test]
+    fn draft_policy_with_acceptance_tracks_per_request_residual() {
+        let mut p = DraftPolicy::new(M5, true);
+        let acc = Acceptance { slope: 0.75, intercepts: [0.3, -0.1, -0.4, -0.5, -0.5, -0.6, -0.4] };
+        p.set_acceptance(acc);
+        // Prior must match attached Acceptance (so predicted matches acc, giving zero double-counting on average text).
+        assert!((p.prior_step_prob(0.6, 0) - acc.predict(0.6, 0, 1.0)).abs() < 1e-6);
+        let baseline = p.step_prob(0.6, 0);
+        // After a streak of harder-than-predicted steps, per-request residual logit_bias must pull step_prob down.
+        for _ in 0..25 {
+            p.stepped(true, 7, 1, Some(3.0));
+        }
+        assert!(
+            p.step_prob(0.6, 0) < baseline - 0.05,
+            "hard request must back off below server-wide Acceptance: baseline={baseline:.3}, after={:.3}",
+            p.step_prob(0.6, 0)
+        );
     }
 }

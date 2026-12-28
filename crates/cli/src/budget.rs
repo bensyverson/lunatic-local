@@ -433,12 +433,19 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
         let kv_gib = (trunk_kv + mtp_kv) * kv_mul / GIB;
         #[cfg(target_os = "macos")]
         let kv_gib = if !is_cuda && slots > 1 {
-            let q8 = match std::env::var("QWEN4_KV_Q8").ok().as_deref() {
-                Some("1" | "true") => true,
-                Some("0" | "false") => false,
-                _ => ctx > 8192,
+            let head_bytes = match std::env::var("QWEN4_KV_FMT").ok().as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+                Some("f16" | "fp16") => u64::from(cfg.head_dim) * 2,
+                Some("q8" | "q8_0") => 68 * 4,
+                Some("nvfp4") if cfg.head_dim == 256 => 36 * 4,
+                Some("nvfp4") => 68 * 4,
+                _ => match std::env::var("QWEN4_KV_Q8").ok().as_deref() {
+                    Some("1" | "true") => 68 * 4,
+                    Some("0" | "false") => u64::from(cfg.head_dim) * 2,
+                    _ if ctx > 8192 && cfg.head_dim == 256 => 36 * 4,
+                    _ if ctx > 8192 => 68 * 4,
+                    _ => u64::from(cfg.head_dim) * 2,
+                },
             };
-            let head_bytes = if q8 { 68 * 4 } else { u64::from(cfg.head_dim) * 2 };
             let mtp_eh = format!("blk.{}.nextn.eh_proj.weight", cfg.n_layer());
             let has_inline_mtp = cfg.nextn_layers > 0 && g.tensors.iter().any(|t| t.name == mtp_eh);
             let n_qsa_budget = cfg.n_qsa_layers() + u32::from(has_inline_mtp);

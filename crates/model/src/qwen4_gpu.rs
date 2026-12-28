@@ -10212,7 +10212,14 @@ impl Qwen4Gpu {
         let fast_wide_verify = gpu.has_nax() || gpu.device_local_heap_bytes() >= (48u64 << 30);
         let mut policy =
             DraftPolicy::new(costs.unwrap_or_else(|| StepCosts::untimed(fast_wide_verify)), costs.is_some());
-        policy.set_acceptance(self.verify_budget.acceptance(!greedy));
+        // Online VerifyBudget trains on (logit(p_raw), target_accept, cap) matching grow_tree().
+        // For sampled spec_reject (T > 0), grow_tree_with_stoch() uses draw-independent greedy p_raw
+        // in Step A (to preserve zero-bias truncation) while Step B draws under min(1, p/q); let
+        // DraftPolicy::logit_bias() calibrate det_tree directly against realized path length instead.
+        let use_verify_budget = greedy || !self.spec_reject;
+        if use_verify_budget {
+            policy.set_acceptance(self.verify_budget.acceptance(!greedy));
+        }
         let mut tiles_buf: Vec<u32> = Vec::new();
         let mut pending_commit_tk: Option<vk::GpuCmdTicket> = None;
         let mut pending_df2_commit: Option<(bool, usize, u32, Option<u64>)> = None;
@@ -10833,7 +10840,7 @@ impl Qwen4Gpu {
                 pending_mtp = Some((drafted_by_mtp, cur_pos, kept_toks.to_vec()));
             }
 
-            if used_df2_draft {
+            if used_df2_draft && use_verify_budget {
                 let labels = df_tree.budget_labels(&path, bonus_tok);
                 self.verify_budget.observe_one(!greedy, &labels);
                 policy.set_acceptance(self.verify_budget.acceptance(!greedy));

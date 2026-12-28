@@ -147,7 +147,8 @@ pub(super) struct Lanes {
     gdn_conv_all: Option<Buf>,
     ple_conv_all: Option<Buf>,
     lanes: Vec<Option<Lane>>,
-    pass_costs: LanePassCosts,
+    /// Greedy (`[0]`) and sampled (`[1]`) multi-lane pass cost models.
+    pass_costs: [LanePassCosts; 2],
     pending_draft: Option<PendingAsyncLaneDraft>,
     totals: LaneTotals,
 }
@@ -322,7 +323,7 @@ impl Lanes {
             bufs: Vec::new(),
             recordings: Vec::new(),
             lanes: (0..n).map(|_| None).collect(),
-            pass_costs: LanePassCosts::m5_pro_default(),
+            pass_costs: [LanePassCosts::m5_pro_default(), LanePassCosts::m5_pro_default()],
             pending_draft: None,
             totals: LaneTotals::default(),
         }
@@ -548,7 +549,10 @@ impl Qwen4Gpu {
             return Ok(());
         }
         if let Some(sc) = self.step_costs {
-            self.lanes.as_mut().unwrap().pass_costs = LanePassCosts::from_step_costs(sc.sampled);
+            self.lanes.as_mut().unwrap().pass_costs = [
+                LanePassCosts::from_step_costs(sc.greedy),
+                LanePassCosts::from_step_costs(sc.sampled),
+            ];
         }
         // Validate drafter lane support before emptying any cached prompt history banks.
         if let Some(df2) = &self.dflash2 {
@@ -747,7 +751,9 @@ impl Qwen4Gpu {
             .map(|(_, seed)| Rng::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xBF58_476D_1CE4_E5B9));
         let costs = self.step_costs.map(|t| if sample.is_none() { t.greedy } else { t.sampled });
         let mut policy = DraftPolicy::new(costs.unwrap_or_else(|| StepCosts::untimed(true)), costs.is_some());
-        policy.set_acceptance(self.verify_budget.acceptance(sample.is_some()));
+        if sample.is_none() || !self.spec_reject {
+            policy.set_acceptance(self.verify_budget.acceptance(sample.is_some()));
+        }
         let state = Lane {
             bank,
             next: first,
@@ -1512,6 +1518,7 @@ impl Qwen4Gpu {
             }
         }
         let step_costs = self.step_costs;
+        let spec_reject = self.spec_reject;
         let acc_greedy = self.verify_budget.acceptance(false);
         let acc_sampled = self.verify_budget.acceptance(true);
         let l = self.lanes.as_mut().unwrap();
@@ -1528,7 +1535,9 @@ impl Qwen4Gpu {
                 .map(|(_, seed)| Rng::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xBF58_476D_1CE4_E5B9));
             let costs = step_costs.map(|t| if sample.is_none() { t.greedy } else { t.sampled });
             let mut policy = DraftPolicy::new(costs.unwrap_or_else(|| StepCosts::untimed(true)), costs.is_some());
-            policy.set_acceptance(if sample.is_some() { acc_sampled } else { acc_greedy });
+            if sample.is_none() || !spec_reject {
+                policy.set_acceptance(if sample.is_some() { acc_sampled } else { acc_greedy });
+            }
             let state = Lane {
                 bank: d.bank,
                 next: d.first,
@@ -1606,8 +1615,13 @@ impl Qwen4Gpu {
         };
         let (mut trees, bursts, drafted) = self.draft_for_lanes(gpu, &running)?;
         let verify_all = std::env::var("LUNATIC_VERIFY_ROWS").is_ok_and(|v| v == "all");
+        let any_sampled = {
+            let l = self.lanes.as_ref().unwrap();
+            running.iter().any(|&i| l.lanes[i].as_ref().unwrap().sample.is_some())
+        };
+        let cost_idx = usize::from(any_sampled);
         let reach: Vec<&[f32]> = trees.iter().map(|t| &t.cum_probs[1..]).collect();
-        let rows = share_rows_calibrated(&reach, &self.lanes.as_ref().unwrap().pass_costs, PASS_ROWS, verify_all);
+        let rows = share_rows_calibrated(&reach, &self.lanes.as_ref().unwrap().pass_costs[cost_idx], PASS_ROWS, verify_all);
         trees.iter_mut().zip(&rows).for_each(|(t, &n)| t.truncate(n));
         // Lanes of 8 rows first, so that every lane starts at a multiple of its width.
         let mut order: Vec<usize> = (0..running.len()).collect();
@@ -1628,7 +1642,7 @@ impl Qwen4Gpu {
             let l = self.lanes.as_mut().unwrap();
             let draft_ms = ((l.totals.draft_secs - draft_before) * 1e3) as f32;
             let pass_ms = ((l.totals.pass_secs - pass_before) * 1e3) as f32;
-            l.pass_costs.observe_round(pass_width, running.len(), active_rows, draft_ms, pass_ms);
+            l.pass_costs[cost_idx].observe_round(pass_width, running.len(), active_rows, draft_ms, pass_ms);
         }
 
         // Follow the target through each lane's drafts.
@@ -1726,7 +1740,7 @@ impl Qwen4Gpu {
             });
             lane.toks.extend_from_slice(&kept);
             let j = running.iter().position(|&i| i == part.lane).expect("a running lane");
-            if drafted[j] {
+            if drafted[j] && (lane.sample.is_none() || !self.spec_reject) {
                 budget_batches.push((lane.sample.is_some(), part.tree.budget_labels(&path, bonus)));
             }
             l.totals.turns += 1;
@@ -1816,10 +1830,13 @@ impl Qwen4Gpu {
             self.verify_budget.observe(&refs);
             let acc_g = self.verify_budget.acceptance(false);
             let acc_s = self.verify_budget.acceptance(true);
+            let spec_reject = self.spec_reject;
             let l = self.lanes.as_mut().unwrap();
             for &i in &running {
                 if let Some(lane) = l.lanes[i].as_mut() {
-                    lane.policy.set_acceptance(if lane.sample.is_some() { acc_s } else { acc_g });
+                    if lane.sample.is_none() || !spec_reject {
+                        lane.policy.set_acceptance(if lane.sample.is_some() { acc_s } else { acc_g });
+                    }
                 }
             }
         }
@@ -2084,8 +2101,8 @@ impl Qwen4Gpu {
     pub(super) fn drop_lanes(&mut self) {
         let default_costs = self
             .step_costs
-            .map(|sc| LanePassCosts::from_step_costs(sc.sampled))
-            .unwrap_or_else(LanePassCosts::m5_pro_default);
+            .map(|sc| [LanePassCosts::from_step_costs(sc.greedy), LanePassCosts::from_step_costs(sc.sampled)])
+            .unwrap_or_else(|| [LanePassCosts::m5_pro_default(), LanePassCosts::m5_pro_default()]);
         if let Some(l) = &mut self.lanes {
             l.pending_draft = None;
             l.pass_costs = default_costs;
