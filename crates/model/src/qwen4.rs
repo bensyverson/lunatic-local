@@ -477,19 +477,32 @@ impl PreadPool {
                 let mut aligned = Box::new(Aligned16K([0u8; 16384]));
                 while let Ok(items) = rx.recv() {
                     let mut failed = None;
+                    let mut last_off = u64::MAX;
+                    let mut last_len = 0usize;
                     for (r, addr) in items {
                         let slice = unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, row_bytes) };
                         let off = data_offset + r * row_bytes as u64;
                         if cfg!(target_os = "macos") && row_bytes <= 8192 {
-                            let off_lo = off & !4095u64;
-                            let in_blk = (off - off_lo) as usize;
-                            let read_len = (in_blk + row_bytes).next_multiple_of(4096);
-                            if read_len <= aligned.0.len()
-                                && f_c.read_at(&mut aligned.0[..read_len], off_lo).is_ok_and(|n| n >= in_blk + row_bytes)
-                            {
+                            if last_off != u64::MAX && off >= last_off && (off - last_off) as usize + row_bytes <= last_len {
+                                let in_blk = (off - last_off) as usize;
                                 slice.copy_from_slice(&aligned.0[in_blk..in_blk + row_bytes]);
                                 continue;
                             }
+                            let off_lo = off & !4095u64;
+                            let in_blk = (off - off_lo) as usize;
+                            let read_len = (in_blk + row_bytes).next_multiple_of(4096);
+                            if read_len <= aligned.0.len() {
+                                if let Ok(n) = f_c.read_at(&mut aligned.0[..read_len], off_lo) {
+                                    if n >= in_blk + row_bytes {
+                                        last_off = off_lo;
+                                        last_len = n;
+                                        slice.copy_from_slice(&aligned.0[in_blk..in_blk + row_bytes]);
+                                        continue;
+                                    }
+                                }
+                            }
+                            last_off = u64::MAX;
+                            last_len = 0;
                         }
                         if let Err(e) = f_c.read_exact_at(slice, off) {
                             failed.get_or_insert(e);
@@ -567,6 +580,29 @@ fn dropping_the_pread_pool_waits_for_its_buffer() {
     let done = std::sync::Arc::clone(&pool.done);
     drop(pool);
     assert_eq!(done.0.lock().unwrap().0, 0, "readers still held the freed buffer");
+}
+
+#[cfg(test)]
+#[test]
+fn pread_pool_coalesces_adjacent_rows_and_handles_eof_page() {
+    use std::io::Write;
+    let row_bytes = 576usize;
+    let n_rows = 19usize; // 19 * 576 = 10944 B (2 full 4 KiB pages + partial 2752 B EOF page)
+    let mut data = vec![0u8; n_rows * row_bytes];
+    for r in 0..n_rows {
+        for b in 0..row_bytes {
+            data[r * row_bytes + b] = ((r * 37 + b * 13) & 0xff) as u8;
+        }
+    }
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&data).unwrap();
+    let pool = PreadPool::new(std::sync::Arc::new(file), 0, row_bytes, 2);
+    // Sorted rows crossing 4 KiB boundaries and hitting the partial EOF page (rows 15..18).
+    let jobs: Vec<(u64, usize)> = (0..n_rows as u64).map(|r| (r, r as usize)).collect();
+    let mut out = vec![0u8; n_rows * row_bytes];
+    pool.dispatch(&jobs, &mut out, row_bytes);
+    pool.wait().unwrap();
+    assert_eq!(out, data, "coalesced 4 KiB pread must match exact row bytes including EOF page");
 }
 
 /// RAII guard that keeps the NVMe controller in PS0 (0.5 ms vs 4.0 ms APST PS3 wakeup)
@@ -1156,6 +1192,10 @@ impl PleTable {
         if pool.bg_rows.is_empty() {
             return;
         }
+        // Sort background pread offsets so APFS/NVMe reads sequentially and adjacent rows coalesce within 4 KiB blocks.
+        if pool.bg_rows.len() > 1 {
+            pool.bg_rows.sort_unstable_by_key(|&(r, _)| r);
+        }
         self.misses += pool.bg_rows.len() as u64;
         let need = pool.bg_rows.len() * self.row_bytes;
         if pool.bg_buf.len() < need {
@@ -1172,6 +1212,11 @@ impl PleTable {
     #[inline]
     pub fn has_prefetch_in_flight(&self) -> bool {
         self.pool.as_ref().is_some_and(|p| p.bg_in_flight)
+    }
+
+    #[inline]
+    pub fn prefetch_miss_count(&self) -> usize {
+        self.pool.as_ref().filter(|p| p.bg_in_flight).map_or(0, |p| p.bg_rows.len())
     }
 
     /// Gather and dequantize `rows` into `out` (`rows.len() * row_elems` f32s).

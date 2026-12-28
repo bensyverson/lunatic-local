@@ -249,6 +249,8 @@ pub(crate) struct Qwen4Prefill {
     qsa_nax: bool,
     gdn_scan_gy: u32,
     cached_cmd: Option<RecordedCmd>,
+    ple_step_idx: Option<usize>,
+    cached_ple_cut: usize,
     last_layer_kv_done_idx: Option<usize>,
     last_layer_ffn_idx: Option<usize>,
     last_layer_res_bf16: bool,
@@ -864,6 +866,7 @@ impl Qwen4Prefill {
         let mut ple_conv_steps: Vec<(usize, usize)> = Vec::new();
         #[cfg(target_os = "macos")]
         let mut gdn_conv_w: Vec<(u32, usize)> = Vec::new();
+        let mut ple_step_idx: Option<usize> = None;
         let mut last_layer_kv_done_idx: Option<usize> = None;
         let mut last_layer_ffn_idx: Option<usize> = None;
         let mut last_layer_res_bf16 = false;
@@ -876,6 +879,7 @@ impl Qwen4Prefill {
 
             // Optional Layer-1 PLE
             if let Some(ref ple) = blk.ple {
+                ple_step_idx.get_or_insert(trunk_steps.len());
                 let p_pack = push_pipe(
                     pipes_ref(&mut pipes),
                     pipe_q4_pf_op(gpu, PF_OP_F32_TO_F16, &bufs[i_pf_ple_emb], &bufs[i_med0], dummy, dummy, dummy, dummy)?,
@@ -1581,6 +1585,8 @@ impl Qwen4Prefill {
             qsa_nax,
             gdn_scan_gy,
             cached_cmd: None,
+            ple_step_idx,
+            cached_ple_cut: 0,
             last_layer_kv_done_idx,
             last_layer_ffn_idx,
             last_layer_res_bf16,
@@ -1692,6 +1698,10 @@ impl Qwen4Prefill {
         self.last_layer_ffn_idx.is_some()
     }
 
+    pub(crate) fn has_ple_cut(&self) -> bool {
+        self.ple_step_idx.is_some_and(|i| i > 0)
+    }
+
     pub(crate) fn n_cap(&self) -> usize {
         self.n_cap
     }
@@ -1760,6 +1770,7 @@ impl Qwen4Prefill {
             3,
             (n_segs as u32, max_seg_len as u32, max_seg_pcount as u32, max_seg_grp as u32),
             None,
+            None,
         )
     }
 
@@ -1785,6 +1796,7 @@ impl Qwen4Prefill {
             false,
             3,
             (n_segs as u32, max_seg_len as u32, max_seg_pcount as u32, max_seg_grp as u32),
+            None,
             None,
         )
     }
@@ -1925,6 +1937,7 @@ impl Qwen4Prefill {
             5,
             (n_segs as u32, max_seg_len as u32, max_seg_pcount as u32, max_seg_grp as u32),
             None,
+            None,
         )
     }
 
@@ -1938,7 +1951,7 @@ impl Qwen4Prefill {
         with_mtp: bool,
         mode: u8,
     ) -> Result<f64> {
-        self.run_chunk_inner(gpu, keep_opt, None, pos0, n, with_mtp, mode, (0, 0, 0, 0), None)
+        self.run_chunk_inner(gpu, keep_opt, None, pos0, n, with_mtp, mode, (0, 0, 0, 0), None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1952,13 +1965,14 @@ impl Qwen4Prefill {
         with_mtp: bool,
         mode: u8,
     ) -> Result<f64> {
-        self.run_chunk_inner(gpu, keep_opt, streamer, pos0, n, with_mtp, mode, (0, 0, 0, 0), None)
+        self.run_chunk_inner(gpu, keep_opt, streamer, pos0, n, with_mtp, mode, (0, 0, 0, 0), None, None)
     }
 
     /// Like [`Self::run_chunk_mode_stream`], chaining an optional `tail_cmd` (e.g., final HC + LM head)
-    /// into the same Metal command buffer on macOS so short/medium prefills avoid a second CB round-trip.
+    /// into the same Metal command buffer on macOS and optionally overlapping `prepare_ple` (writing
+    /// `i_pf_ple_emb` for Layer 1) with asynchronous Layer-0 GPU execution.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn run_chunk_mode_stream_with_tail(
+    pub(crate) fn run_chunk_mode_stream_with_tail_and_ple(
         &mut self,
         gpu: &Gpu,
         keep_opt: Option<&[Buf]>,
@@ -1968,8 +1982,9 @@ impl Qwen4Prefill {
         with_mtp: bool,
         mode: u8,
         tail_cmd: Option<&RecordedCmd>,
+        prepare_ple: Option<&mut dyn FnMut(&Buf) -> Result<()>>,
     ) -> Result<f64> {
-        self.run_chunk_inner(gpu, keep_opt, streamer, pos0, n, with_mtp, mode, (0, 0, 0, 0), tail_cmd)
+        self.run_chunk_inner(gpu, keep_opt, streamer, pos0, n, with_mtp, mode, (0, 0, 0, 0), tail_cmd, prepare_ple)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1984,6 +1999,7 @@ impl Qwen4Prefill {
         mode: u8,
         seg_key: (u32, u32, u32, u32),
         tail_cmd: Option<&RecordedCmd>,
+        prepare_ple: Option<&mut dyn FnMut(&Buf) -> Result<()>>,
     ) -> Result<f64> {
         let is_seg = seg_key.0 > 0;
         let do_mtp = !is_seg && with_mtp && self.mtp_steps.is_some();
@@ -2004,6 +2020,9 @@ impl Qwen4Prefill {
         let sparse_key = max_valid_pool.div_ceil(32) | ((use_sparse as u32) << 31);
 
         if let Some(streamer) = streamer_opt {
+            if let Some(prep) = prepare_ple {
+                prep(&self.bufs[self.i_pf_ple_emb])?;
+            }
             let keep = keep_opt.expect("streaming prefill requires keep slice");
             let (n_segs, max_seg_len, max_seg_pcount, max_seg_grp) = seg_key;
             let n32 = n as u32;
@@ -2360,7 +2379,9 @@ impl Qwen4Prefill {
             let seg_lane_write = eff_mode == 5;
             let max_pool = self.ctx / 4;
             let idx_sc = 1.0 / (self.idx_hd as f32).sqrt();
-            let push_list = |list: &[PfStep], n_step: usize, pushes: &mut Vec<Vec<u8>>, meta: &mut Vec<(usize, u32, u32, u32, bool)>| {
+            let ple_step_idx = self.ple_step_idx;
+            let mut ple_cut = 0usize;
+            let push_list = |list: &[PfStep], n_step: usize, track_ple: bool, ple_cut_out: &mut usize, pushes: &mut Vec<Vec<u8>>, meta: &mut Vec<(usize, u32, u32, u32, bool)>| {
                 let n32 = n_step as u32;
                 let moe_bn = moe_bn_for(n_step);
                 let (use_bn16, use_bn64) = (moe_bn == PF_MOE_BN_TINY, moe_bn == PF_MOE_BN_LARGE);
@@ -2369,7 +2390,9 @@ impl Qwen4Prefill {
                 let q_sub = ((q_sub_cap / 32).max(1) * 32).min(n_step) as u32;
                 let n_qblks = n32.div_ceil(32);
                 for (step_idx, st) in list.iter().enumerate() {
-                    let _ = step_idx;
+                    if track_ple && ple_step_idx == Some(step_idx) {
+                        *ple_cut_out = meta.len();
+                    }
                     match st {
                         PfStep::Mm { pi, pi_lg, int8, m, k, bm, bn, bm_lg, bn_lg, sk, adaptive_sk, hc, n_mult, bar } => {
                             let n_eff = n32 * *n_mult;
@@ -2684,18 +2707,18 @@ impl Qwen4Prefill {
             let mut meta_post: Vec<(usize, u32, u32, u32, bool)> = Vec::new();
             if eff_mode == 4 {
                 let ffn_idx = self.last_layer_ffn_idx.unwrap();
-                push_list(&self.trunk_steps[..ffn_idx], n, &mut pushes, &mut meta);
-                push_list(&self.trunk_steps[ffn_idx..], 1, &mut pushes_post, &mut meta_post);
+                push_list(&self.trunk_steps[..ffn_idx], n, true, &mut ple_cut, &mut pushes, &mut meta);
+                push_list(&self.trunk_steps[ffn_idx..], 1, false, &mut ple_cut, &mut pushes_post, &mut meta_post);
             } else {
                 let trunk_slice = match eff_mode {
                     1 => &self.trunk_steps[..self.last_layer_kv_done_idx.unwrap()],
                     2 | 3 | 5 => &self.trunk_steps[..self.trunk_steps.len() - 1], // omit CopyLast; append full n-row Copy (mode 2) or read i_pf_res_hc directly (modes 3/5)!
                     _ => &self.trunk_steps[..],
                 };
-                push_list(trunk_slice, n, &mut pushes, &mut meta);
+                push_list(trunk_slice, n, true, &mut ple_cut, &mut pushes, &mut meta);
                 if do_mtp && eff_mode == 0 {
                     if let Some(ref ms) = self.mtp_steps {
-                        push_list(ms, n, &mut pushes, &mut meta);
+                        push_list(ms, n, false, &mut ple_cut, &mut pushes, &mut meta);
                     }
                 }
             }
@@ -2735,6 +2758,7 @@ impl Qwen4Prefill {
                 }
             }
             self.cached_cmd = Some(gpu.record_items(&items)?);
+            self.cached_ple_cut = ple_cut;
             self.cached_n = n;
             self.cached_mtp = do_mtp;
             self.cached_mode = eff_mode;
@@ -2742,6 +2766,31 @@ impl Qwen4Prefill {
             self.cached_seg_key = seg_key;
         }
         let pf_cmd = self.cached_cmd.as_ref().unwrap();
+        #[cfg(target_os = "macos")]
+        if let Some(prep) = prepare_ple {
+            let cut = self.cached_ple_cut as u32;
+            if cut > 0 && cut < pf_cmd.n_steps() {
+                let tk_l0 = gpu.submit_runs_async(&[vk::Run { cmd: pf_cmd, first: 0, count: cut, barrier: false }])?;
+                let ple_res = prep(&self.bufs[self.i_pf_ple_emb]);
+                let s0 = gpu.wait_cmd(tk_l0)?;
+                ple_res?;
+                let rest = pf_cmd.n_steps() - cut;
+                let s1 = if let Some(tail) = tail_cmd {
+                    gpu.submit_runs(&[
+                        vk::Run { cmd: pf_cmd, first: cut, count: rest, barrier: false },
+                        vk::Run { cmd: tail, first: 0, count: tail.n_steps(), barrier: true },
+                    ])?
+                } else {
+                    gpu.submit_runs(&[vk::Run { cmd: pf_cmd, first: cut, count: rest, barrier: false }])?
+                };
+                return Ok(s0 + s1);
+            }
+            prep(&self.bufs[self.i_pf_ple_emb])?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        if let Some(prep) = prepare_ple {
+            prep(&self.bufs[self.i_pf_ple_emb])?;
+        }
         #[cfg(target_os = "macos")]
         if let Some(tail) = tail_cmd {
             return gpu.submit_runs(&[

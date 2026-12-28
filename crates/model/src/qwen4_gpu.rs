@@ -4814,6 +4814,13 @@ impl Qwen4Gpu {
                 .map(|t| t % nv_mod);
             if this.prefill.is_some() {
                 let _ = this.prefill_fast(gpu, &warm_toks, this.has_mtp && this.dflash2.is_none());
+                // Also warm `BN=32` prefill (`n=64`) once at startup so the first `> 64`-token request
+                // does not pay a ~12 ms cold Metal PSO compile penalty on its TTFT.
+                if ctx_aligned >= 1024 {
+                    let warm64: Vec<u32> = warm_toks.iter().copied().cycle().take(64).collect();
+                    let _ = this.reset_state(gpu);
+                    let _ = this.prefill_fast(gpu, &warm64, false);
+                }
             } else {
                 let _ = this.step(gpu, 0, 0);
             }
@@ -8500,8 +8507,8 @@ impl Qwen4Gpu {
                 let res_bytes = chunk_n * hc_dim * std::mem::size_of::<f32>();
                 gpu.write_buf_with(pf.buf(pf.i_pf_res_hc), 0, res_bytes, |dst_bytes| {
                     let res_out: &mut [f32] = bytemuck::cast_slice_mut(dst_bytes);
-                    if chunk_n >= 128 {
-                        let n_workers = 4usize.min(chunk_n.div_ceil(64)).max(1);
+                    if chunk_n >= 32 {
+                        let n_workers = 4usize.min(chunk_n.div_ceil(16)).max(1);
                         let rows_per = chunk_n.div_ceil(n_workers);
                         std::thread::scope(|sc| {
                             for (tok_ch, out_ch) in slice.chunks(rows_per).zip(res_out.chunks_mut(rows_per * hc_dim)) {
@@ -8548,10 +8555,14 @@ impl Qwen4Gpu {
             let ch_emb = t_emb.elapsed().as_secs_f64();
             s_emb += ch_emb;
             let mut ch_ple = 0.0f64;
-            // Gather PLE embeddings directly into `i_pf_ple_emb` unified memory (saving 80 MiB alloc + memcpy per chunk),
-            // THEN kick off async NVMe `start_prefetch` for chunk `c + 1` while Metal executes chunk `c`!
+            // Prepare PLE row indices and compute next-chunk prefetch rows (if any).
+            // When NVMe `pread` prefetch is in flight on macOS resident prefill, overlap `ple.gather_into`
+            // directly with asynchronous Layer-0 GPU execution (Layer 0 never reads `i_pf_ple_emb`, as PLE
+            // runs on Layer 1) so cold short/medium prefills hide ~1.5-4 ms of SSD latency behind Layer 0!
+            let mut ple_cur_rows: Option<Vec<u32>> = None;
+            let mut ple_next_rows: Option<Vec<u32>> = None;
+            let mut overlap_ple_l0 = false;
             if self.ple_table.is_some() {
-                let t_ple = std::time::Instant::now();
                 let expected_len = chunk_n * self.cfg.ple_n_heads as usize;
                 let all_rows = match precomputed_ple_rows.take() {
                     Some(r) if r.len() == expected_len => r,
@@ -8565,81 +8576,81 @@ impl Qwen4Gpu {
                         r
                     }
                 };
-                let ple_bytes = chunk_n * pe_dim * std::mem::size_of::<f32>();
-                {
-                    let (pf_ref, ple_ref) = (&self.prefill, &mut self.ple_table);
-                    let pf = pf_ref.as_ref().unwrap();
-                    let ple = ple_ref.as_mut().unwrap();
+                overlap_ple_l0 = cfg!(target_os = "macos")
+                    && self.moe_streamer.is_none()
+                    && self.prefill.as_ref().is_some_and(|pf| pf.has_ple_cut())
+                    && self.ple_table.as_ref().is_some_and(|p| p.prefetch_miss_count() >= 64);
+                if is_middle_chunk && between.is_none() {
+                    let next_off = off + chunk_n;
+                    let next_pos = pos + chunk_n;
+                    let next_rem = prompt.len() - next_off;
+                    let mut next_a = next_anchor_idx;
+                    while let Some(&(tp, ..)) = anchor_targets.get(next_a) {
+                        if tp <= next_pos {
+                            next_a += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let next_eff_rem = match anchor_targets.get(next_a).map(|&(tp, ..)| tp.saturating_sub(next_pos)) {
+                        Some(d) if d > 0 && d < next_rem => d,
+                        _ => next_rem,
+                    };
+                    let next_n = safe_idx_ring_chunk(next_pos, next_eff_rem.min(chunk_cap));
+                    if next_n >= 8 {
+                        let next_slice = &prompt[next_off..next_off + next_n];
+                        let mut pf_hist: Vec<u32> = if slice.len() >= 2 {
+                            slice[slice.len() - 2..].to_vec()
+                        } else {
+                            let mut h = self.tok_hist[pos.saturating_sub(1)..pos].to_vec();
+                            h.extend_from_slice(slice);
+                            h[h.len().saturating_sub(2)..].to_vec()
+                        };
+                        let mut next_rows = Vec::with_capacity(next_n * self.cfg.ple_n_heads as usize);
+                        for &ntok in next_slice {
+                            next_rows.extend_from_slice(&self.cfg.ple_row_indices(ntok, &pf_hist));
+                            pf_hist.push(ntok);
+                        }
+                        ple_next_rows = Some(next_rows);
+                    }
+                } else if !is_middle_chunk && between.is_none() {
+                    if let Some(next_toks) = next_ple_tokens.filter(|t| !t.is_empty()) {
+                        let n = next_toks.len().min(512);
+                        let mut pf_hist: Vec<u32> = Vec::with_capacity(2 + n);
+                        let mut next_rows = Vec::with_capacity(n * self.cfg.ple_n_heads as usize);
+                        for &ntok in &next_toks[..n] {
+                            let hs = pf_hist.len().saturating_sub(2);
+                            next_rows.extend_from_slice(&self.cfg.ple_row_indices(ntok, &pf_hist[hs..]));
+                            pf_hist.push(ntok);
+                        }
+                        ple_next_rows = Some(next_rows);
+                    }
+                }
+                if !overlap_ple_l0 {
+                    let t_ple = std::time::Instant::now();
+                    let ple_bytes = chunk_n * pe_dim * std::mem::size_of::<f32>();
+                    let pf = self.prefill.as_ref().unwrap();
+                    let ple = self.ple_table.as_mut().unwrap();
                     gpu.try_write_buf_with(pf.buf(pf.i_pf_ple_emb), 0, ple_bytes, |dst_bytes| {
                         ple.gather_into(&all_rows, bytemuck::cast_slice_mut(dst_bytes))
                     })?;
                     ch_ple = t_ple.elapsed().as_secs_f64();
                     self.ple_io_secs += ch_ple;
                     s_ple += ch_ple;
-                    // Skip overlapping chunk c+1's PLE prefetch when `between` will run after chunk c:
-                    // `between` executes lane decode rounds (which call `ple.start_prefetch` / `gather_into`
-                    // and would stall on or clobber chunk c+1's prefetch) or may yield early.
-                    if is_middle_chunk && between.is_none() {
-                        let next_off = off + chunk_n;
-                        let next_pos = pos + chunk_n;
-                        let next_rem = prompt.len() - next_off;
-                        let mut next_a = next_anchor_idx;
-                        while let Some(&(tp, ..)) = anchor_targets.get(next_a) {
-                            if tp <= next_pos {
-                                next_a += 1;
-                            } else {
-                                break;
+                    if let Some(next_rows) = ple_next_rows.take() {
+                        if ple.is_mmap() {
+                            for ch in next_rows.chunks(256) {
+                                ple.start_prefetch(ch);
                             }
+                        } else {
+                            ple.start_prefetch(&next_rows);
                         }
-                        let next_eff_rem = match anchor_targets.get(next_a).map(|&(tp, ..)| tp.saturating_sub(next_pos)) {
-                            Some(d) if d > 0 && d < next_rem => d,
-                            _ => next_rem,
-                        };
-                        let next_n = safe_idx_ring_chunk(next_pos, next_eff_rem.min(chunk_cap));
-                        if next_n >= 8 {
-                            let next_slice = &prompt[next_off..next_off + next_n];
-                            let mut pf_hist: Vec<u32> = if slice.len() >= 2 {
-                                slice[slice.len() - 2..].to_vec()
-                            } else {
-                                let mut h = self.tok_hist[pos.saturating_sub(1)..pos].to_vec();
-                                h.extend_from_slice(slice);
-                                h[h.len().saturating_sub(2)..].to_vec()
-                            };
-                            let mut next_rows = Vec::with_capacity(next_n * self.cfg.ple_n_heads as usize);
-                            for &ntok in next_slice {
-                                next_rows.extend_from_slice(&self.cfg.ple_row_indices(ntok, &pf_hist));
-                                pf_hist.push(ntok);
-                            }
-                            if ple.is_mmap() {
-                                for ch in next_rows.chunks(256) {
-                                    ple.start_prefetch(ch);
-                                }
-                            } else {
-                                ple.start_prefetch(&next_rows);
-                            }
+                        if is_middle_chunk {
                             precomputed_ple_rows = Some(next_rows);
                         }
-                    } else if !is_middle_chunk && between.is_none() {
-                        // On the final chunk, overlap async PLE `pread`/`mmap` prefetch for the next
-                        // queued prompt (if any) with this chunk's GPU execution.
-                        if let Some(next_toks) = next_ple_tokens.filter(|t| !t.is_empty()) {
-                            let n = next_toks.len().min(512);
-                            let mut pf_hist: Vec<u32> = Vec::with_capacity(2 + n);
-                            let mut next_rows = Vec::with_capacity(n * self.cfg.ple_n_heads as usize);
-                            for &ntok in &next_toks[..n] {
-                                let hs = pf_hist.len().saturating_sub(2);
-                                next_rows.extend_from_slice(&self.cfg.ple_row_indices(ntok, &pf_hist[hs..]));
-                                pf_hist.push(ntok);
-                            }
-                            if ple.is_mmap() {
-                                for ch in next_rows.chunks(256) {
-                                    ple.start_prefetch(ch);
-                                }
-                            } else {
-                                ple.start_prefetch(&next_rows);
-                            }
-                        }
                     }
+                } else {
+                    ple_cur_rows = Some(all_rows);
                 }
             }
 
@@ -8674,7 +8685,40 @@ impl Qwen4Gpu {
                 } else {
                     0
                 };
-                total_gpu_secs += pf.run_chunk_mode_stream_with_tail(
+                let ple_bytes = chunk_n * pe_dim * std::mem::size_of::<f32>();
+                let ple_ref = &mut self.ple_table;
+                let ple_io_ref = &mut self.ple_io_secs;
+                let mut prep_ple_fn = |ple_buf: &vk::Buf| -> Result<()> {
+                    let t_ple = std::time::Instant::now();
+                    let ple = ple_ref.as_mut().unwrap();
+                    let cur_rows = ple_cur_rows.as_ref().unwrap();
+                    gpu.try_write_buf_with(ple_buf, 0, ple_bytes, |dst_bytes| {
+                        ple.gather_into(cur_rows, bytemuck::cast_slice_mut(dst_bytes))
+                    })?;
+                    let dt = t_ple.elapsed().as_secs_f64();
+                    ch_ple = dt;
+                    *ple_io_ref += dt;
+                    s_ple += dt;
+                    if let Some(next_rows) = ple_next_rows.take() {
+                        if ple.is_mmap() {
+                            for ch in next_rows.chunks(256) {
+                                ple.start_prefetch(ch);
+                            }
+                        } else {
+                            ple.start_prefetch(&next_rows);
+                        }
+                        if is_middle_chunk {
+                            precomputed_ple_rows = Some(next_rows);
+                        }
+                    }
+                    Ok(())
+                };
+                let prep_opt: Option<&mut dyn FnMut(&vk::Buf) -> Result<()>> = if overlap_ple_l0 {
+                    Some(&mut prep_ple_fn)
+                } else {
+                    None
+                };
+                total_gpu_secs += pf.run_chunk_mode_stream_with_tail_and_ple(
                     gpu,
                     Some(&self.keep),
                     self.moe_streamer.as_mut(),
@@ -8683,6 +8727,7 @@ impl Qwen4Gpu {
                     want_mtp_emb,
                     pf_mode,
                     tail_cmd,
+                    prep_opt,
                 )?;
                 if tail_cmd.is_some() {
                     tail_ran = true;
