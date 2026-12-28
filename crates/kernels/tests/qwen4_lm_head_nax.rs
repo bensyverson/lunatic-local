@@ -1602,19 +1602,19 @@ fn split_5plus3_bench_248k_survival_sweep() -> Result<()> {
         *p = f16::from_f32(0.00055).to_bits();
     }
 
-    let mut x_f32 = vec![0.0f32; 16 * k];
+    let mut x_f32 = vec![0.0f32; 24 * k];
     for v in &mut x_f32 {
         *v = rng.f32_sym(1.7);
     }
-    let (act_q8, act_sa) = quantize_act_q8(&x_f32, 16, k);
+    let (act_q8, act_sa) = quantize_act_q8(&x_f32, 24, k);
     let b_act_q8 = upload(&gpu, &act_q8);
     let b_act_sa = upload(&gpu, &act_sa);
 
-    let ranked = gpu.alloc(ranked_rows_bytes(16))?;
-    let sum_a = gpu.alloc(sum_a_bytes(16, k as u32))?;
-    let out_logits = gpu.alloc_readback((16 * vocab * 4) as u64)?;
-    let out_am = gpu.alloc(tile_am_bytes(16, vocab as u32))?;
-    let out_argmax = gpu.alloc_readback(16 * 4)?;
+    let ranked = gpu.alloc(ranked_rows_bytes(24))?;
+    let sum_a = gpu.alloc(sum_a_bytes(24, k as u32))?;
+    let out_logits = gpu.alloc_readback((24 * vocab * 4) as u64)?;
+    let out_am = gpu.alloc(tile_am_bytes(24, vocab as u32))?;
+    let out_argmax = gpu.alloc_readback(24 * 4)?;
     let dummy = gpu.alloc(16)?;
     let cfg_stats = upload(&gpu, &[0u32; 4]);
     let survived_buf = gpu.alloc_readback(survived_tiles_bytes(vocab as u32))?;
@@ -1658,7 +1658,7 @@ fn split_5plus3_bench_248k_survival_sweep() -> Result<()> {
             }
         }
         // Plant peaked top-20 tokens in tiles 0..20 for each row (`rank=19 => d=0.0005088`, `logit ~ 75.0`).
-        for t in 0..16 {
+        for t in 0..24 {
             for rank in 0..20 {
                 let r = rank * 32 + 1 + t;
                 let d = 0.00060 * (1.0 - rank as f32 * 0.008);
@@ -1675,7 +1675,7 @@ fn split_5plus3_bench_248k_survival_sweep() -> Result<()> {
         let b_params = upload(&gpu, &params);
         let (b_w0, b_w1, b_norms) = repack_split_q8_gpu(&gpu, &b_codes, &b_params, vocab as u32, k as u32)?;
 
-        for &m in &[1u32, 8, 16] {
+        for &m in &[1u32, 8, 16, 20, 24] {
             let pc_prep = PcLmPrep { m, n_blocks: nb as u32, pad0: 0, pad1: 0 };
             let push_red = ink_op_push(OP_ARGMAX_REDUCE, nt, m * nt, 0, 0, 0, 0.0, 0.0);
             let p_prep = pipe_rank_rows_compact(&gpu, &b_act_q8, &b_act_sa, &ranked, &sum_a, &cfg_stats, &survived_buf)?;

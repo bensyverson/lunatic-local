@@ -1488,15 +1488,11 @@ enum VerifyLogits {
 }
 
 #[inline]
-fn ranked_verify_mode_for_sample(sc: &SampleCfg, m: usize) -> VerifyLogits {
+fn ranked_verify_mode_for_sample(sc: &SampleCfg, _m: usize) -> VerifyLogits {
     // True 5+3 split ranking (w0 5-bit + w1 3-bit residual) beats single-pass full 8-bit (`most=0`)
-    // on M5 Pro across M=1..16 even at 85% tile survival (`1.06x-1.61x`), while also enabling compact
-    // sparse-tile CPU sampling; keep M > 16 conservative (`cap = 4`) until FRAGS=2 survival is swept.
-    let cap = if m <= 16 {
-        kernels::qwen4_lm_head::LM_HEAD_RANKED_MAX_K
-    } else {
-        4
-    };
+    // on M5 Pro across M=1..24 (`1.46x-1.64x` at realistic survival, `1.05x-1.30x` at 50% survival)
+    // while enabling compact sparse-tile CPU sampling.
+    let cap = kernels::qwen4_lm_head::LM_HEAD_RANKED_MAX_K;
     if sc.top_k > 0 && sc.top_k <= cap {
         VerifyLogits::Ranked(sc.top_k)
     } else {
@@ -7725,7 +7721,8 @@ impl Qwen4Gpu {
                 VerifyLogits::Ranked(k) => k,
                 VerifyLogits::Argmax => 1u32,
             };
-            gpu.write_buf(&self.keep[i_cfg], bytemuck::cast_slice(&[most, 0u32, 0u32, 0u32]))?;
+            let used = if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
+            gpu.write_buf(&self.keep[i_cfg], bytemuck::cast_slice(&[most, used, 0u32, 0u32]))?;
         }
 
         self.stage_res_and_frame(gpu, &padded, pos0, rmode, is_tree.then(|| tree_opt.unwrap()))?;
@@ -7764,8 +7761,8 @@ impl Qwen4Gpu {
             #[allow(unused_unsafe)]
             let tk_l0 = unsafe { gpu.submit_recorded_async(&self.l0_split_cmds(b_m, is_short, logits_key).unwrap().0) }?;
             self.gather_and_upload_ple(gpu, all_rows, b_m, n)?;
-            let s_rest = gpu.submit_recorded(&self.l0_split_cmds(b_m, is_short, logits_key).unwrap().1)?;
             let s_l0 = gpu.wait_cmd(tk_l0)?;
+            let s_rest = gpu.submit_recorded(&self.l0_split_cmds(b_m, is_short, logits_key).unwrap().1)?;
             s_l0 + s_rest
         } else {
             if let Some(ref all_rows) = all_ple_rows {

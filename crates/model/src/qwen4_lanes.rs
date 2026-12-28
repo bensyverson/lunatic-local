@@ -2327,6 +2327,14 @@ impl Qwen4Gpu {
         let (e, hc_dim) = (self.cfg.n_embd as usize, self.cfg.hc_dim() as usize);
         let mut kinds = Vec::new();
         let (mut used, mut ple_rows) = (0u32, Vec::new());
+        if self.ple_table.is_some() {
+            for p in parts {
+                let lane = self.lanes.as_ref().unwrap().lanes[p.lane].as_ref().expect("a running lane");
+                let (pos, n) = (lane.toks.len() as u32, p.tree.tokens.len());
+                ple_rows.extend(self.ple_rows_after(&lane.toks, &p.tree.tokens, n, pos, Some(p.tree)));
+            }
+            self.ple_table.as_mut().unwrap().start_prefetch(&ple_rows);
+        }
         self.scratch_res_in.clear();
         self.scratch_res_in.resize(total * hc_dim, 0.0); // unused rows start from zeros
         let mut emb_stack = [0.0f32; 2048];
@@ -2341,9 +2349,6 @@ impl Qwen4Gpu {
             let lane = self.lanes.as_ref().unwrap().lanes[p.lane].as_ref().expect("a running lane");
             let (pos, n) = (lane.toks.len() as u32, p.tree.tokens.len());
             debug_assert!(n <= p.width && pos as usize + p.width <= self.attn_banks[lane.bank].cap);
-            if self.ple_table.is_some() {
-                ple_rows.extend(self.ple_rows_after(&lane.toks, &p.tree.tokens, n, pos, Some(p.tree)));
-            }
             for (row, &tok) in (p.first..).zip(&p.tree.tokens) {
                 used |= 1 << row;
                 self.embed_token(tok, emb);
@@ -2370,12 +2375,9 @@ impl Qwen4Gpu {
                     0u32
                 } else {
                     // True 5+3 split ranking (w0 5-bit + w1 3-bit residual) beats single-pass `most=0` up to
-                    // top_k=64 for total <= 16 (and enables sparse-tile CPU sampling); keep total > 16 at cap=4.
-                    let cap = if total <= 16 {
-                        kernels::qwen4_lm_head::LM_HEAD_RANKED_MAX_K
-                    } else {
-                        4
-                    };
+                    // top_k=64 across M=1..24 (1.46-1.51x at realistic survival, 1.05-1.10x even at 50% survival)
+                    // and enables compact sparse-tile CPU sampling across all lanes.
+                    let cap = kernels::qwen4_lm_head::LM_HEAD_RANKED_MAX_K;
                     let mut max_k = 1u32;
                     for p in parts {
                         if let Some((ref sc, _)) = l.lanes[p.lane].as_ref().unwrap().sample {

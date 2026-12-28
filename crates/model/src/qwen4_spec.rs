@@ -126,13 +126,25 @@ impl StepCosts {
         Self { plain: 0.85, draft: 0.2, verify: [0.8, m4 - 0.2, m8 - 0.2, m16 - 0.2] }
     }
 
-    /// The target pass that checks `k` drafts.
+    /// Expected target pass time for checking `k` drafts (`n = k + 1` active rows), interpolated
+    /// piecewise-linearly between the timed widths `(1, 2, 4, 8, 16)` so per-row MoE expert and PLE
+    /// costs prune weak tail drafts instead of treating a power-of-2 bucket as free to fill.
     pub fn target(&self, k: usize) -> f32 {
         match k {
             0 => self.plain,
             1 => self.verify[0],
-            2..=3 => self.verify[1],
-            4..=7 => self.verify[2],
+            2..=3 => {
+                let t = (k - 1) as f32 / 2.0;
+                self.verify[0] + t * (self.verify[1] - self.verify[0])
+            }
+            4..=7 => {
+                let t = (k - 3) as f32 / 4.0;
+                self.verify[1] + t * (self.verify[2] - self.verify[1])
+            }
+            8..=15 => {
+                let t = (k - 7) as f32 / 8.0;
+                self.verify[2] + t * (self.verify[3] - self.verify[2])
+            }
             _ => self.verify[3],
         }
     }
@@ -684,9 +696,10 @@ impl LanePassCosts {
         let b8 = (c.verify[2] - 7.0 * per_row).max(b4 + 0.2);
         let b16 = (c.verify[3] - 15.0 * per_row).max(b8 + 0.4);
         let b12 = 0.5 * (b8 + b16);
-        // Crossing 16 -> 20 switches NAX dense tiles from FRAGS=1 to FRAGS=2 (~22% of b16 = ~4.4 ms on M5 Pro).
+        // Crossing 16 -> 20 switches NAX dense tiles from FRAGS=1 to FRAGS=2 (~8% of b16 = ~1.6 ms on M5 Pro,
+        // measured via `qwen4_verify_nax_timing::stateless_steps` after subtracting MoE expert delta).
         // Going 20 -> 24 -> 28 -> 32 stays inside FRAGS=2 and adds ~4% per 4 rows.
-        let frags2_jump = (b16 * 0.22).max(2.0);
+        let frags2_jump = (b16 * 0.08).max(1.2);
         let step_over16 = (b16 * 0.04).max(0.4);
         let b20 = b16 + frags2_jump;
         let b24 = b20 + step_over16;
@@ -696,7 +709,7 @@ impl LanePassCosts {
             draft_ms: c.draft,
             pass_base_ms: [b4, b8, b12, b16, b20, b24, b28, b32],
             per_active_row_ms: per_row,
-            frags2_min_jump: (frags2_jump * 0.65).max(1.5),
+            frags2_min_jump: (frags2_jump * 0.5).max(0.6),
             visited: [false; 8],
         }
     }
@@ -706,9 +719,9 @@ impl LanePassCosts {
         Self {
             draft_ms: 3.1,
             // Pass base costs (ms) for W = 4, 8, 12, 16, 20, 24, 28, 32 (anchors only; active rows add per_active_row_ms).
-            pass_base_ms: [18.5, 20.5, 22.0, 23.0, 27.2, 28.0, 28.8, 29.6],
+            pass_base_ms: [18.5, 20.5, 22.0, 23.0, 24.6, 25.4, 26.2, 27.0],
             per_active_row_ms: 0.52,
-            frags2_min_jump: 3.0,
+            frags2_min_jump: 0.8,
             visited: [false; 8],
         }
     }
@@ -1045,10 +1058,10 @@ mod tests {
         // At 1.4 tokens per 15 ms, one draft is worth verifying when p > 1.4 * (19 - 15) / 15 = 0.373.
         assert_eq!(DraftPolicy::new(M5, true).width(&[0.38]), 1);
         assert_eq!(DraftPolicy::new(M5, true).width(&[0.37]), 0);
-        // Sure drafts fill the widest pass, and a bucket that is paid for is filled.
+        // Sure drafts fill the widest pass; a 0.01 tail draft is pruned because per-row MoE cost is non-zero.
         assert_eq!(DraftPolicy::new(M5, true).width(&[1.0; 7]), 7);
         assert_eq!(DraftPolicy::new(M5, true).width(&[1.0; 15]), 15);
-        assert_eq!(DraftPolicy::new(M5, true).width(&[0.95, 0.9, 0.01]), 3);
+        assert_eq!(DraftPolicy::new(M5, true).width(&[0.95, 0.9, 0.01]), 2);
         assert_eq!(DraftPolicy::new(M5, true).width(&[]), 0);
     }
 
@@ -1270,7 +1283,7 @@ mod tests {
             c.observe_round(16, 3, 16, 3.1, 31.0);
         }
         assert!(
-            c.pass_base_ms[4] >= c.pass_base_ms[3] + 2.0,
+            c.pass_base_ms[4] >= c.pass_base_ms[3] + c.frags2_min_jump - 1e-4,
             "W=20 FRAGS=2 cliff must never invert below W=16 after W=16 observations: b16={:.2}, b20={:.2}",
             c.pass_base_ms[3],
             c.pass_base_ms[4],
@@ -1362,6 +1375,43 @@ mod tests {
         assert!(
             (after_nudge - before_nudge).abs() < 0.03,
             "tiny warm refit must preserve per-request residual: before={before_nudge:.3}, after={after_nudge:.3}"
+        );
+    }
+
+    #[test]
+    fn step_costs_target_interpolates_per_active_row_and_prunes_weak_tail() {
+        let m5_real = StepCosts::from_values([14.445, 1.666, 16.211, 18.178, 21.886, 27.681]).unwrap();
+        for k in 1..15 {
+            assert!(
+                m5_real.target(k + 1) > m5_real.target(k),
+                "target({k})={} must be strictly less than target({})={}",
+                m5_real.target(k),
+                k + 1,
+                m5_real.target(k + 1),
+            );
+        }
+        // A 0.01 tail row inside an M=4 bucket must be pruned rather than padded on for "free".
+        assert_eq!(DraftPolicy::new(m5_real, true).width(&[0.95, 0.90, 0.01]), 2);
+        // Realistic M=16 tree with 11 good drafts and 4 weak tail drafts must pick an intermediate width (9..=13),
+        // neither stuck at 7 nor blindly padding to 15.
+        let reach = [0.85, 0.72, 0.60, 0.48, 0.40, 0.36, 0.32, 0.30, 0.28, 0.25, 0.22, 0.03, 0.02, 0.01, 0.01];
+        let k = DraftPolicy::new(m5_real, true).width(&reach);
+        assert!((9..=12).contains(&k), "expected intermediate M=16 width in 9..=12, got {k}");
+    }
+
+    #[test]
+    fn lane_pass_costs_from_step_costs_uses_measured_frags2_step() {
+        let m5_real = StepCosts::from_values([14.445, 1.666, 16.211, 18.178, 21.886, 27.681]).unwrap();
+        let c = LanePassCosts::from_step_costs(m5_real);
+        let jump = c.pass_base_ms[4] - c.pass_base_ms[3];
+        assert!(
+            (1.0..=2.2).contains(&jump),
+            "16->20 FRAGS=2 base jump should reflect measured ~1.6ms, not fake ~4.4ms wall: got {jump:.2}ms"
+        );
+        assert!(
+            c.frags2_min_jump <= 1.2,
+            "frags2_min_jump must allow online observe_round to converge: got {:.2}ms",
+            c.frags2_min_jump
         );
     }
 }

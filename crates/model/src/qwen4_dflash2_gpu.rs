@@ -3664,22 +3664,23 @@ impl Qwen4DFlash2Gpu {
     }
 
     /// Empirical prompt-lookup acceptance rate given match length, proposal depth (`0..`), and
-    /// draft candidate agreement (`0 = Top`, `1 = Candidate`, `2 = Absent`).
+    /// draft candidate agreement (`0 = Top`, `1 = Candidate`, `2 = Absent`, `3 = Unknown`, e.g.
+    /// past DFlash-2's 7 proposal depths). Table from Splash 1.9.3 (`LookupProposals.hpp`, Apache-2.0).
     #[inline]
     fn lookup_prior_rate(match_len: usize, depth: usize, agreement: usize) -> f32 {
-        const PRIOR: [[[f32; 3]; 5]; 6] = [
+        const PRIOR: [[[f32; 4]; 5]; 6] = [
             // match_len == 3
-            [[0.966, 0.214, 0.125], [0.973, 0.307, 0.232], [0.980, 0.516, 0.559], [0.979, 0.652, 0.732], [0.973, 0.569, 0.551]],
+            [[0.966, 0.214, 0.125, 0.648], [0.973, 0.307, 0.232, 0.709], [0.980, 0.516, 0.559, 0.787], [0.979, 0.652, 0.732, 0.830], [0.973, 0.569, 0.551, 0.856]],
             // match_len 4..=7
-            [[0.975, 0.249, 0.153], [0.980, 0.349, 0.276], [0.985, 0.564, 0.614], [0.984, 0.694, 0.775], [0.980, 0.616, 0.607]],
+            [[0.975, 0.249, 0.153, 0.749], [0.980, 0.349, 0.276, 0.798], [0.985, 0.564, 0.614, 0.857], [0.984, 0.694, 0.775, 0.888], [0.980, 0.616, 0.607, 0.906]],
             // match_len 8..=15
-            [[0.981, 0.307, 0.163], [0.985, 0.419, 0.292], [0.989, 0.634, 0.633], [0.988, 0.753, 0.789], [0.985, 0.682, 0.626]],
+            [[0.981, 0.307, 0.163, 0.812], [0.985, 0.419, 0.292, 0.851], [0.989, 0.634, 0.633, 0.897], [0.988, 0.753, 0.789, 0.920], [0.985, 0.682, 0.626, 0.933]],
             // match_len 16..=31
-            [[0.987, 0.327, 0.220], [0.990, 0.441, 0.374], [0.992, 0.655, 0.714], [0.992, 0.770, 0.844], [0.990, 0.702, 0.708]],
+            [[0.987, 0.327, 0.220, 0.867], [0.990, 0.441, 0.374, 0.896], [0.992, 0.655, 0.714, 0.929], [0.992, 0.770, 0.844, 0.946], [0.990, 0.702, 0.708, 0.955]],
             // match_len 32..=63
-            [[0.995, 0.648, 0.439], [0.996, 0.750, 0.624], [0.997, 0.878, 0.874], [0.997, 0.927, 0.937], [0.996, 0.899, 0.871]],
+            [[0.995, 0.648, 0.439, 0.935], [0.996, 0.750, 0.624, 0.950], [0.997, 0.878, 0.874, 0.967], [0.997, 0.927, 0.937, 0.975], [0.996, 0.899, 0.871, 0.979]],
             // match_len >= 64
-            [[0.999, 0.955, 0.859], [1.000, 0.972, 0.928], [1.000, 0.988, 0.982], [1.000, 0.993, 0.992], [1.000, 0.990, 0.981]],
+            [[0.999, 0.955, 0.859, 0.993], [1.000, 0.972, 0.928, 0.995], [1.000, 0.988, 0.982, 0.997], [1.000, 0.993, 0.992, 0.997], [1.000, 0.990, 0.981, 0.998]],
         ];
         let lb = match match_len {
             0..=3 => 0,
@@ -3696,7 +3697,7 @@ impl Qwen4DFlash2Gpu {
             4..=7 => 3,
             _ => 4,
         };
-        PRIOR[lb][db][agreement.min(2)]
+        PRIOR[lb][db][agreement.min(3)]
     }
 
     /// Propose a best-first hybrid `DFlash-2 + ShadowBurst` verification tree (`1 + k <= 8` nodes)
@@ -4178,19 +4179,22 @@ impl Qwen4DFlash2Gpu {
 
             for u in 0..out_tree.tokens.len() {
                 let d = out_tree.depths[u] as usize;
-                if d >= steps {
+                if d >= max_k {
                     continue;
                 }
                 let meta = &metas[u];
                 let prop = &out_tree.proposals[u];
 
-                // 1. Optional deterministic ShadowBurst child under `u` (if not yet placed or drawn).
+                // 1. Optional deterministic ShadowBurst child under `u` (extends up to depth `max_k <= 15`
+                //    past DFlash-2's `steps = 7` horizon, using agreement class `3 = Unknown` when `d >= steps`).
                 if !meta.burst_placed {
                     if let (Some(bi), Some((btoks, mlen))) = (meta.burst_idx, burst_alt) {
                         if (bi as usize) < btoks.len() {
                             let bt = btoks[bi as usize];
                             if !meta.used.contains(&bt) {
-                                let agree = if prop.ids.first().copied() == Some(bt) {
+                                let agree = if d >= steps {
+                                    3usize
+                                } else if prop.ids.first().copied() == Some(bt) {
                                     0usize
                                 } else if prop.ids.contains(&bt) {
                                     1usize
@@ -4211,7 +4215,10 @@ impl Qwen4DFlash2Gpu {
                     }
                 }
 
-                // 2. Next stochastic child slot `j = meta.n_stoch` under `u`.
+                // 2. Next stochastic child slot `j = meta.n_stoch` under `u` (only within DFlash-2's `steps` depth).
+                if d >= steps {
+                    continue;
+                }
                 let max_fanout = if d <= 1 { 4usize } else { 2usize };
                 if meta.n_stoch < max_fanout {
                     let mut rem_mass = 0.0f32;
@@ -4389,12 +4396,35 @@ impl Qwen4DFlash2Gpu {
                                metas: &[NodeMeta],
                                cands_out: &mut Vec<Cand>| {
             let d = tree.depths[n_idx] as usize;
+            let p_cal_cum = tree.cum_probs[n_idx];
+            let p_meta = metas[n_idx];
             if d >= steps {
+                // Past DFlash-2's proposal depth (`steps = 7`), keep extending a live `ShadowBurst`
+                // prompt-lookup chain up to `max_k` (15) using the `Unknown` agreement prior.
+                if d < max_k {
+                    if let (Some(bi), Some((btoks, mlen))) = (p_meta.burst_idx, burst_alt) {
+                        if (bi as usize) < btoks.len() {
+                            let rate = Self::lookup_prior_rate(mlen, d, 3);
+                            if rate >= 0.08 {
+                                let cal_cum = p_cal_cum * rate;
+                                cands_out.push(Cand {
+                                    score: cal_cum.min(p_meta.score - 1e-5),
+                                    cal_cum,
+                                    raw_cum: p_meta.raw_cum * rate,
+                                    node_raw_q: f32::NAN,
+                                    node_cap: 1.0,
+                                    parent: n_idx as u8,
+                                    tok: btoks[bi as usize],
+                                    on_vit: false,
+                                    burst_next: Some(bi + 1),
+                                });
+                            }
+                        }
+                    }
+                }
                 return;
             }
             let p_tok = tree.tokens[n_idx];
-            let p_cal_cum = tree.cum_probs[n_idx];
-            let p_meta = metas[n_idx];
 
             self.pred_book.decode_row(p_tok, &mut pred_vec);
             let h_row = &rows.sel_h[(1 + d) * rank..(2 + d) * rank];
@@ -4594,6 +4624,23 @@ impl Qwen4DFlash2Gpu {
         let built_k = out_tree.tokens.len() - 1;
         let best_take = if verify_all { built_k } else { policy.width(&out_tree.cum_probs[1..]) };
         out_tree.truncate(1 + best_take);
+    }
+}
+
+#[cfg(test)]
+mod lookup_prior_tests {
+    use super::Qwen4DFlash2Gpu;
+
+    #[test]
+    fn lookup_prior_rate_supports_unknown_agreement_past_df2_depth() {
+        // Past DFlash-2's 7 proposal depths (d >= 7), agreement=3 (Unknown) must return the
+        // Splash LookupAcceptance prior rather than clamping to agreement=2 (Absent).
+        for &(mlen, want_d8) in &[(3usize, 0.856f32), (6, 0.906), (12, 0.933), (24, 0.955), (48, 0.979), (80, 0.998)] {
+            let r_unk = Qwen4DFlash2Gpu::lookup_prior_rate(mlen, 8, 3);
+            let r_abs = Qwen4DFlash2Gpu::lookup_prior_rate(mlen, 8, 2);
+            assert!((r_unk - want_d8).abs() < 1e-6, "mlen={mlen}: got {r_unk}, want {want_d8}");
+            assert!(r_unk > r_abs, "mlen={mlen}: Unknown ({r_unk}) must exceed Absent ({r_abs}) at d=8");
+        }
     }
 }
 
