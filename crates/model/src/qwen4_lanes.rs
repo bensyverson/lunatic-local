@@ -146,8 +146,8 @@ pub(super) struct RowBufs {
 /// Weights (indices into `keep`) of the steps that touch a conversation's state, in the order of the pass.
 enum LaneLayer {
     Ple(usize),
-    Gdn(u32, [usize; 4]),
-    Qsa { idx: u32, qk_norms: usize, idx_norms: usize },
+    Gdn(u32, [usize; 4], bool),
+    Qsa { idx: u32, qk_norms: usize, idx_norms: usize, wht128: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -386,11 +386,11 @@ impl Lanes {
         for b in blocks {
             layers.extend(b.ple.as_ref().map(|p| LaneLayer::Ple(p.i_conv_w)));
             layers.push(match &b.mixer {
-                MixerW::Gdn { gdn_idx, i_conv_w, i_ssm_dt, i_ssm_a, i_ssm_norm, .. } => {
-                    LaneLayer::Gdn(*gdn_idx, [*i_conv_w, *i_ssm_dt, *i_ssm_a, *i_ssm_norm])
+                MixerW::Gdn { gdn_idx, i_conv_w, i_ssm_dt, i_ssm_a, i_ssm_norm, w_out, .. } => {
+                    LaneLayer::Gdn(*gdn_idx, [*i_conv_w, *i_ssm_dt, *i_ssm_a, *i_ssm_norm], w_out.wht128)
                 }
-                MixerW::Qsa { qsa_idx, i_qk_norms, i_idx_norms, .. } => {
-                    LaneLayer::Qsa { idx: *qsa_idx, qk_norms: *i_qk_norms, idx_norms: *i_idx_norms }
+                MixerW::Qsa { qsa_idx, i_qk_norms, i_idx_norms, w_out, .. } => {
+                    LaneLayer::Qsa { idx: *qsa_idx, qk_norms: *i_qk_norms, idx_norms: *i_idx_norms, wht128: w_out.wht128 }
                 }
             });
         }
@@ -535,7 +535,7 @@ impl Lanes {
                     LaneLayer::Qsa { idx, idx_norms, .. } => {
                         idx_commit_step(&mut steps, &mut pipes, gpu, s, m, &qsa, *idx, &keep[*idx_norms], false)?;
                     }
-                    LaneLayer::Gdn(i, w) => {
+                    LaneLayer::Gdn(i, w, _) => {
                         if fuse_rep_conv_qk {
                             gdn_replay_conv_qk_step(
                                 &mut steps,
@@ -561,7 +561,7 @@ impl Lanes {
             if !fuse_rep_conv_qk {
                 let mut first_w1 = true;
                 for layer in &self.layers {
-                    if let LaneLayer::Gdn(i, w) = layer {
+                    if let LaneLayer::Gdn(i, w, _) = layer {
                         gdn_replay_qk_step(&mut steps, &mut pipes, gpu, s, m, m, &gdn, *i, &keep[w[1]], &keep[w[2]], &rep_silu[*i as usize], &rep_gb[*i as usize], first_w1)?;
                         first_w1 = false;
                     }
@@ -569,7 +569,7 @@ impl Lanes {
             }
             let mut first_w2 = true;
             for layer in &self.layers {
-                if let LaneLayer::Gdn(i, _) = layer {
+                if let LaneLayer::Gdn(i, _, _) = layer {
                     gdn_replay_delta_step(&mut steps, &mut pipes, gpu, s, m, &gdn, *i, &rep_silu[*i as usize], &rep_gb[*i as usize], first_w2)?;
                     first_w2 = false;
                 }
@@ -586,10 +586,10 @@ impl Lanes {
                         ple_conv_step(&mut steps, &mut pipes, gpu, s, m, &gdn, &keep[*w], true)?;
                         step_tags.resize(steps.len(), "lane_ple_conv");
                     }
-                    (LaneLayer::Gdn(i, w), _) => {
+                    (LaneLayer::Gdn(i, w, wht128), _) => {
                         let fused_conv_qk = s.fuse_conv_qk(gpu, m);
                         let is_commit = kind == Kind::Commit;
-                        gdn_state_steps(&mut steps, &mut pipes, gpu, s, m, &gdn, *i, w.map(|i| &keep[i]), is_commit)?;
+                        gdn_state_steps(&mut steps, &mut pipes, gpu, s, m, &gdn, *i, w.map(|i| &keep[i]), is_commit, *wht128)?;
                         for (k, _) in steps[at..].iter().enumerate() {
                             step_tags.push(gdn_state_step_tag(fused_conv_qk, is_commit, k));
                         }
@@ -598,8 +598,8 @@ impl Lanes {
                         idx_commit_step(&mut steps, &mut pipes, gpu, s, m, &qsa, *idx, &keep[*idx_norms], true)?;
                         step_tags.resize(steps.len(), "lane_commit_idx");
                     }
-                    (LaneLayer::Qsa { idx, qk_norms, idx_norms }, Kind::Verify { short }) => {
-                        qsa_state_steps(&mut steps, &mut pipes, gpu, s, m, &qsa, *idx, &keep[*qk_norms], &keep[*idx_norms], !short, false)?;
+                    (LaneLayer::Qsa { idx, qk_norms, idx_norms, wht128 }, Kind::Verify { short }) => {
+                        qsa_state_steps(&mut steps, &mut pipes, gpu, s, m, &qsa, *idx, &keep[*qk_norms], &keep[*idx_norms], !short, false, *wht128)?;
                         for st in &steps[at..] {
                             let tag = if st.1.len() == 40 {
                                 let op = u32::from_le_bytes(st.1[0..4].try_into().unwrap());
