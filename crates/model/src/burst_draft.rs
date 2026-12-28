@@ -20,7 +20,8 @@ const BUCKET_MASK: usize = N_BUCKETS - 1;
 const FWD_WIN: usize = 512;
 const CURSOR_BONUS: usize = 16;
 const MAX_CURSOR_AGE: u32 = 512;
-const MAX_CHAIN_SCAN: usize = 64;
+const MAX_CHAIN_SCAN: usize = 256;
+const MAX_MATCH_LEN: usize = 64;
 
 #[inline]
 fn hash3(a: u32, b: u32, c: u32) -> usize {
@@ -225,10 +226,12 @@ impl ShadowBurstDrafter {
             return None;
         }
 
+        let live_end = self.buf.len(); // `buf[hist_start..live_end]` + virtual `pending`
+
         // 1. O(1) Locked Forward Cursor + Local Post-Edit Resync (`< prompt_end`):
-        //    a) Exact O(1) continuation at `cidx` (`distance = 0`)
-        //    b) Immediate 1-token in-place substitution bridge at `cidx` (`distance = 0`, e.g. `3 -> 5`, `< -> <=`)
-        //    c) Local 16-token 3-gram / 2-gram resync past short edits/insertions without jumping to distant duplicate functions!
+        //    a) Exact O(1) continuation at `cidx` (`distance = 0`) — exact locked cursor
+        //    b) Immediate 1-token in-place substitution bridge at `cidx` (`distance = 0`, e.g. `3 -> 5`, `< -> <=`) — fuzzy
+        //    c) Local 16-token 3-gram / 2-gram resync past short edits/insertions — fuzzy (merges into DFlash-2 tree, never kills it)
         if let Some(cidx) = self.cursor_idx {
             if cidx >= 3
                 && cidx < self.buf.len()
@@ -238,9 +241,10 @@ impl ShadowBurstDrafter {
             {
                 let toks = self.collect_slice(cidx, max_draft);
                 if toks.len() >= 3 {
+                    let mlen = self.extend_match_len(cidx - 3, live_end);
                     return Some(BurstProposal {
                         tokens: toks,
-                        match_len: 16,
+                        match_len: mlen,
                         consistency: 1.0,
                         locked_cursor: true,
                         from_prediction: cidx <= self.pred_end,
@@ -265,9 +269,9 @@ impl ShadowBurstDrafter {
                     if toks.len() >= 3 {
                         return Some(BurstProposal {
                             tokens: toks,
-                            match_len: 8,
+                            match_len: 3,
                             consistency: 1.0,
-                            locked_cursor: true,
+                            locked_cursor: false,
                             from_prediction: cidx <= self.pred_end,
                             from_prompt: cidx <= self.prompt_end,
                             source_end_idx: cidx,
@@ -283,11 +287,12 @@ impl ShadowBurstDrafter {
                     {
                         let toks = self.collect_slice(r, max_draft.min(7));
                         if toks.len() >= 3 {
+                            let mlen = self.extend_match_len(r - 3, live_end);
                             return Some(BurstProposal {
                                 tokens: toks,
-                                match_len: 8,
+                                match_len: mlen,
                                 consistency: 1.0,
-                                locked_cursor: true,
+                                locked_cursor: false,
                                 from_prediction: r <= self.pred_end,
                                 from_prompt: r <= self.prompt_end,
                                 source_end_idx: r,
@@ -309,9 +314,9 @@ impl ShadowBurstDrafter {
                             if toks.len() >= 3 {
                                 return Some(BurstProposal {
                                     tokens: toks,
-                                    match_len: 7,
+                                    match_len: 3,
                                     consistency: 1.0,
-                                    locked_cursor: true,
+                                    locked_cursor: false,
                                     from_prediction: r <= self.pred_end,
                                     from_prompt: r <= self.prompt_end,
                                     source_end_idx: r,
@@ -336,8 +341,6 @@ impl ShadowBurstDrafter {
             return None;
         }
 
-        // Tail of committed history including `pending` (`[..., t_prev2, t_prev1, pending]`)
-        let live_end = self.buf.len(); // `buf[hist_start..live_end]` + virtual `pending`
         let mut best_score = 0usize;
         let mut best_raw_match = 0usize;
         let mut best_cont_start = 0usize;
@@ -371,21 +374,8 @@ impl ShadowBurstDrafter {
                 }
             }
 
-            // Extend backward beyond the 3-gram up to 24 tokens (stopping at `SENTINEL` or `hist_start`)
-            let mut mlen = 3usize;
-            let max_back = idx.min(live_end - self.hist_start).min(24);
-            while mlen - 1 < max_back {
-                let back = mlen - 2; // 1 -> compares idx-1 vs live_end-3
-                if idx < back || live_end < 2 + back {
-                    break;
-                }
-                let src_tok = self.buf[idx - back];
-                let qry_tok = self.buf[live_end - 2 - back];
-                if src_tok == SENTINEL || src_tok != qry_tok {
-                    break;
-                }
-                mlen += 1;
-            }
+            // Extend backward beyond the 3-gram up to `MAX_MATCH_LEN` (64) tokens (stopping at `SENTINEL` or `hist_start`)
+            let mlen = self.extend_match_len(idx, live_end);
 
             let mut eff_score = mlen;
             if cont_start <= self.pred_end {
@@ -447,13 +437,32 @@ impl ShadowBurstDrafter {
         }
         Some(BurstProposal {
             tokens: toks,
-            match_len: best_raw_match + if in_cursor_win { 4 } else { 0 },
+            match_len: best_raw_match,
             consistency,
             locked_cursor: in_cursor_win && best_raw_match >= 4,
             from_prediction: from_pred,
             from_prompt: best_cont_start <= self.prompt_end,
             source_end_idx: best_cont_start,
         })
+    }
+
+    /// Extend an exact 3-gram match starting at `idx` (`buf[idx..idx+3] == [t_prev2, t_prev1, pending]`)
+    /// backward up to [`MAX_MATCH_LEN`] (64) tokens, stopping at `SENTINEL` or `hist_start`.
+    fn extend_match_len(&self, idx: usize, live_end: usize) -> usize {
+        let mut mlen = 3usize;
+        while mlen < MAX_MATCH_LEN {
+            let back = mlen - 2; // 1 -> compares idx-1 vs live_end-3
+            if idx < back || live_end < self.hist_start + 2 + back {
+                break;
+            }
+            let src_tok = self.buf[idx - back];
+            let qry_tok = self.buf[live_end - 2 - back];
+            if src_tok == SENTINEL || src_tok != qry_tok {
+                break;
+            }
+            mlen += 1;
+        }
+        mlen
     }
 
     fn collect_slice(&self, start: usize, max_len: usize) -> Vec<u32> {
@@ -744,5 +753,77 @@ mod tests {
             gov_bad.record_spec_step(25.0, 3);
         }
         assert!(gov_bad.allow_neural_spec());
+    }
+
+    #[test]
+    fn fuzzy_resync_and_sub_bridge_do_not_lock_cursor() {
+        // Prompt: [1..20]
+        let prompt: Vec<u32> = (1..=30).collect();
+        // 1b: 1-token substitution at cidx (`[1, 2, 3]` -> lock cursor at index 7 (tok 8) after accepting 4,5,6,7,
+        // then emit `999` instead of `8`? No: push 1..7, record_outcome advances cursor to 8 (`buf[7] = 8`),
+        // then pending = 999 while prev2=6, prev1=7 matches buf[cidx-3..cidx-1] = [5,6] -> let's align cleanly!)
+        let mut drafter = ShadowBurstDrafter::new(&prompt, None, &[]);
+        drafter.push_committed(&[1, 2]);
+        let p0 = drafter.propose(3, 8).expect("initial match");
+        assert_eq!(&p0.tokens[..4], &[4, 5, 6, 7]);
+        // Accepted 4 drafts [4,5,6,7], bonus_tok = 999 (diverged from 8!).
+        // `next_src = 3 + 4 = 7`, `after_bonus = 8` (since `next_src < prompt_end`).
+        // `buf` has [..., 3, 4, 5, 6, 7], so `t_prev2 = 6`, `t_prev1 = 7`, `cidx = 8` (`buf[5]=6, buf[6]=7, buf[7]=8`).
+        drafter.push_committed(&[3, 4, 5, 6, 7]);
+        drafter.record_outcome(&p0, 4, 999);
+        // 1b: pending = 999 (`buf[cidx-1] = 8 != 999`, `buf[cidx-2] = 7`, `buf[cidx-3] = 6`, `cursor_age == 0`)!
+        let p_bridge = drafter.propose(999, 8).expect("1b substitution bridge");
+        assert_eq!(&p_bridge.tokens[..3], &[9, 10, 11]);
+        assert!(!p_bridge.locked_cursor, "1b fuzzy 1-token bridge must not set locked_cursor");
+
+        // 1c: local 3-gram resync (`cidx + 1 .. cidx + 16`): skip ahead to [11, 12, 13]
+        drafter.push_committed(&[999, 11, 12]);
+        let p_resync3 = drafter.propose(13, 8).expect("1c local 3-gram resync");
+        assert_eq!(&p_resync3.tokens[..3], &[14, 15, 16]);
+        assert!(!p_resync3.locked_cursor, "1c local 3-gram resync must not set locked_cursor");
+
+        // 1d: local 2-gram resync (`[998, 12, 13]` where 11 was edited so 3-gram misses, 2-gram [12, 13] hits!)
+        let mut drafter2 = ShadowBurstDrafter::new(&prompt, None, &[]);
+        drafter2.push_committed(&[1, 2]);
+        let p0b = drafter2.propose(3, 8).expect("initial match");
+        drafter2.push_committed(&[3, 4, 5, 6, 7]);
+        drafter2.record_outcome(&p0b, 4, 998);
+        drafter2.push_committed(&[998, 12]);
+        let p_resync2 = drafter2.propose(13, 8).expect("1d local 2-gram resync");
+        assert_eq!(&p_resync2.tokens[..3], &[14, 15, 16]);
+        assert!(!p_resync2.locked_cursor, "1d local 2-gram resync must not set locked_cursor");
+    }
+
+    #[test]
+    fn long_copy_reaches_match_len_64_and_deep_chain_scan() {
+        // 100 unique tokens in prompt: after committing 64 tokens, both Section 2 and Section 1a report match_len == 64.
+        let doc: Vec<u32> = (1000..1100).collect();
+        let mut drafter = ShadowBurstDrafter::new(&doc, None, &[]);
+        drafter.push_committed(&doc[..63]);
+        let p_hash = drafter.propose(doc[63], 15).expect("hash lookup at len 64");
+        assert_eq!(p_hash.match_len, 64, "Section 2 must extend match_len up to 64, got {}", p_hash.match_len);
+        assert_eq!(&p_hash.tokens[..4], &doc[64..68]);
+
+        // Lock cursor via record_outcome and verify Section 1a also reports match_len == 64 (not hardcoded 16!).
+        drafter.push_committed(&doc[63..68]);
+        drafter.record_outcome(&p_hash, 4, doc[68]);
+        let p_locked = drafter.propose(doc[68], 15).expect("locked cursor at len 64+");
+        assert!(p_locked.locked_cursor);
+        assert_eq!(p_locked.match_len, 64, "Section 1a must extend match_len up to 64, got {}", p_locked.match_len);
+
+        // Deep chain scan: 100 duplicate occurrences of 3-gram [10, 11, 12] after an older 12-token match!
+        let mut prompt = Vec::new();
+        prompt.extend(500..509); // 9 prefix tokens
+        prompt.extend([10, 11, 12, 777, 778, 779, 780]); // 12-token match ending at 12, followed by 777..
+        for i in 0..100u32 {
+            prompt.extend([2000 + i, 10, 11, 12, 3000 + i]);
+        }
+        let mut drafter_deep = ShadowBurstDrafter::new(&prompt, None, &[]);
+        let mut query: Vec<u32> = (500..509).collect();
+        query.extend([10, 11]);
+        drafter_deep.push_committed(&query);
+        let p_deep = drafter_deep.propose(12, 4).expect("deep chain scan past 64");
+        assert_eq!(p_deep.tokens, vec![777, 778, 779, 780]);
+        assert_eq!(p_deep.match_len, 12);
     }
 }

@@ -18,7 +18,7 @@
 
 use super::*;
 use crate::qwen4_dflash2_lanes::{LaneCommit, LaneDraft, LaneDraftAnchor, PendingLanesDraft};
-use crate::qwen4_spec::{lane_slot_widths, share_rows_calibrated, LanePassCosts};
+use crate::qwen4_spec::{lane_slot_widths, share_rows_calibrated, LanePassCosts, LookupAcceptance, LookupAgreement, LookupOutcome};
 use std::collections::HashMap;
 use std::time::Instant;
 use vk::Run;
@@ -1824,6 +1824,7 @@ impl Qwen4Gpu {
 
         let mut seen: Vec<u32> = Vec::new();
         let mut budget_batches: Vec<(bool, Vec<crate::qwen4_spec::BudgetLabel>)> = Vec::with_capacity(parts.len());
+        let mut lookup_batches: Vec<(bool, usize, LookupOutcome)> = Vec::with_capacity(parts.len());
         struct PostLaneBook {
             lane: usize,
             j: usize,
@@ -1871,6 +1872,14 @@ impl Qwen4Gpu {
             let j = running.iter().position(|&i| i == part.lane).expect("a running lane");
             if drafted[j] && (lane.sample.is_none() || !self.spec_reject) {
                 budget_batches.push((lane.sample.is_some(), part.tree.budget_labels(&path, bonus)));
+            }
+            if let Some(ref bp) = bursts[j] {
+                if bp.match_len >= 3 {
+                    let out = part.tree.lookup_outcome(&bp.tokens, &path, bonus);
+                    if !out.verified.is_empty() {
+                        lookup_batches.push((lane.sample.is_some(), bp.match_len, out));
+                    }
+                }
             }
             l.totals.turns += 1;
             l.totals.rows += part.tree.tokens.len();
@@ -1969,6 +1978,9 @@ impl Qwen4Gpu {
                 }
             }
         }
+        for (sampled, mlen, out) in lookup_batches {
+            self.lookup_acceptance.observe(sampled, mlen, &out.verified, out.accepted);
+        }
         drop(parts);
         if self.lanes.as_ref().unwrap().pending_draft.is_none() {
             if let (Some(df2), Some(sc)) = (&mut self.dflash2, sc) {
@@ -2044,19 +2056,33 @@ impl Qwen4Gpu {
             let (max_k, next) = (lane.left.min(7), lane.next);
             trees[j].clear_with_root(next);
             let bp = if lane.drafting && max_k > 0 { lane.burst.propose(next, max_k) } else { None };
+            let sampled = lane.sample.is_some();
+            let sure_chances = bp.as_ref().filter(|bp| has_df2 && bp.from_prompt && bp.match_len >= 3).map(|bp| {
+                self.lookup_acceptance.chances(sampled, bp.match_len, max_k.min(bp.tokens.len()))
+            });
             let sure = bp.as_ref().is_some_and(|bp| {
-                let long = bp.match_len >= if lane.prompt_len >= 128 { 5 } else { 8 };
                 if has_df2 {
-                    bp.from_prompt && (bp.from_prediction || bp.locked_cursor || long && bp.tokens.len() >= 3)
+                    bp.from_prompt
+                        && (bp.from_prediction
+                            || sure_chances
+                                .as_deref()
+                                .is_some_and(|ch| !LookupAcceptance::needs_draft(ch, 1 + max_k)))
                 } else {
                     !bp.tokens.is_empty()
                 }
             });
             if let (Some(bp), true) = (&bp, sure) {
-                let step = if bp.from_prediction || bp.locked_cursor { 0.95f32 } else if has_df2 { 0.9 } else { 0.7 };
+                let fallback_step = if bp.from_prediction { 0.95f32 } else if has_df2 { 0.9 } else { 0.7 };
                 for (k, &tok) in (0u8..).zip(bp.tokens.iter().take(max_k)) {
-                    let p = step.powi(i32::from(k) + 1);
-                    trees[j].push(tok, k, p, p);
+                    let p = if bp.from_prediction {
+                        fallback_step.powi(i32::from(k) + 1)
+                    } else {
+                        sure_chances
+                            .as_deref()
+                            .and_then(|ch| ch.get(usize::from(k)).copied())
+                            .unwrap_or_else(|| fallback_step.powi(i32::from(k) + 1))
+                    };
+                    trees[j].push_lookup(tok, k, p, p, LookupAgreement::Unknown);
                 }
             }
             drafted.push(has_df2 && lane.drafting && !sure && max_k > 0);
@@ -2114,15 +2140,15 @@ impl Qwen4Gpu {
                         policy: &lane.policy,
                         verify_all: true,
                         burst_alt: bursts[j].as_ref().filter(|bp| !bp.tokens.is_empty() && bp.match_len >= 3).map(|bp| {
-                            let bonus = if bp.from_prediction { 24 } else if bp.locked_cursor { 12 } else { 0 };
-                            (bp.tokens.as_slice(), bp.match_len + bonus)
+                            let eff_mlen = if bp.from_prediction { bp.match_len.max(64) } else { bp.match_len };
+                            (bp.tokens.as_slice(), eff_mlen)
                         }),
                         stoch: stoch_seeds[j].and_then(|seed| lane.sample.as_ref().map(|(cfg, _)| (cfg, seed))),
                     }
                 })
                 .collect();
             let mut grown: Vec<Df2DraftTree> = picked.iter().map(|&j| std::mem::take(&mut trees[j])).collect();
-            let secs = df2.finish_lanes_draft(gpu, pa.pend, &drafts, &mut grown)?;
+            let secs = df2.finish_lanes_draft_with_lookup(gpu, pa.pend, &drafts, Some(&self.lookup_acceptance), &mut grown)?;
             for (j, tree) in picked.into_iter().zip(grown) {
                 trees[j] = tree;
             }
@@ -2151,15 +2177,15 @@ impl Qwen4Gpu {
                             policy: &lane.policy,
                             verify_all: true, // `share_rows_calibrated` weighs the lanes' drafts against each other
                             burst_alt: bursts[j].as_ref().filter(|bp| !bp.tokens.is_empty() && bp.match_len >= 3).map(|bp| {
-                                let bonus = if bp.from_prediction { 24 } else if bp.locked_cursor { 12 } else { 0 };
-                                (bp.tokens.as_slice(), bp.match_len + bonus)
+                                let eff_mlen = if bp.from_prediction { bp.match_len.max(64) } else { bp.match_len };
+                                (bp.tokens.as_slice(), eff_mlen)
                             }),
                             stoch: stoch_seeds[j].and_then(|seed| lane.sample.as_ref().map(|(cfg, _)| (cfg, seed))),
                         }
                     })
                     .collect();
                 let mut grown: Vec<Df2DraftTree> = picked.iter().map(|&j| std::mem::take(&mut trees[j])).collect();
-                let secs = df2.lanes_commit_and_draft(gpu, &before, &commits, &drafts, &mut grown)?;
+                let secs = df2.lanes_commit_and_draft_with_lookup(gpu, &before, &commits, &drafts, Some(&self.lookup_acceptance), &mut grown)?;
                 for (j, tree) in picked.into_iter().zip(grown) {
                     trees[j] = tree;
                 }

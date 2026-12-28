@@ -15,7 +15,7 @@ use crate::inkling_gpu::SpecStats;
 use crate::qwen4::{default_ple_path, PleTable, Qwen4Config};
 use crate::qwen4_dflash2_gpu::{discover_qwen4_dflash2, Df2DraftTree, Qwen4DFlash2Gpu};
 use crate::qwen4_prefill::{pf_ncap_for, safe_idx_ring_chunk, Qwen4Prefill, PF_CHUNK, PF_MAX_SEGS};
-use crate::qwen4_spec::{self, CostTable, DraftPolicy, Phase, StepCosts, VerifyBudget};
+use crate::qwen4_spec::{self, CostTable, DraftPolicy, LookupAcceptance, LookupAgreement, Phase, StepCosts, VerifyBudget};
 use crate::sample::{
     sample as sample_logits, sample_logits_sparse_tiles, sort_survived_tiles, target_distribution,
     target_distribution_sparse_tiles, verify_draft_tree, Rng, SampleCfg,
@@ -1526,6 +1526,7 @@ pub struct Qwen4Gpu {
     /// Measured at load on Metal when a DFlash-2 drafter is present.
     step_costs: Option<CostTable>,
     verify_budget: VerifyBudget,
+    lookup_acceptance: LookupAcceptance,
     spec_gov: SpecGovernor,
     steps_m1: Vec<Q4Step>,
     steps_batch: Option<Vec<Q4Step>>,
@@ -4679,6 +4680,7 @@ impl Qwen4Gpu {
             spec_reject: default_spec_reject(),
             step_costs: None,
             verify_budget: VerifyBudget::new(),
+            lookup_acceptance: LookupAcceptance::new(),
             spec_gov: SpecGovernor::new(),
             pipes,
             keep,
@@ -4814,13 +4816,6 @@ impl Qwen4Gpu {
                 .map(|t| t % nv_mod);
             if this.prefill.is_some() {
                 let _ = this.prefill_fast(gpu, &warm_toks, this.has_mtp && this.dflash2.is_none());
-                // Also warm `BN=32` prefill (`n=64`) once at startup so the first `> 64`-token request
-                // does not pay a ~12 ms cold Metal PSO compile penalty on its TTFT.
-                if ctx_aligned >= 1024 {
-                    let warm64: Vec<u32> = warm_toks.iter().copied().cycle().take(64).collect();
-                    let _ = this.reset_state(gpu);
-                    let _ = this.prefill_fast(gpu, &warm64, false);
-                }
             } else {
                 let _ = this.step(gpu, 0, 0);
             }
@@ -5194,6 +5189,7 @@ impl Qwen4Gpu {
             self.drop_lanes(); // their banks are emptied below
         }
         self.verify_budget = VerifyBudget::new();
+        self.lookup_acceptance = LookupAcceptance::new();
         self.reset_live(gpu)?;
         for b in &mut self.attn_banks {
             b.tokens.clear();
@@ -10488,9 +10484,8 @@ impl Qwen4Gpu {
         let mut policy =
             DraftPolicy::new(costs.unwrap_or_else(|| StepCosts::untimed(fast_wide_verify)), costs.is_some());
         // Online VerifyBudget trains on (logit(p_raw), target_accept, cap) matching grow_tree().
-        // For sampled spec_reject (T > 0), grow_tree_with_stoch() uses draw-independent greedy p_raw
-        // in Step A (to preserve zero-bias truncation) while Step B draws under min(1, p/q); let
-        // DraftPolicy::logit_bias() calibrate det_tree directly against realized path length instead.
+        // For sampled spec_reject (T > 0), conditional acceptance min(1, p/q) is high even at tiny q_drawn,
+        // which would train a flat high-intercept curve that over-predicts det_tree's multi-child reach.
         let use_verify_budget = greedy || !self.spec_reject;
         if use_verify_budget {
             policy.set_acceptance(self.verify_budget.acceptance(!greedy));
@@ -10659,25 +10654,23 @@ impl Qwen4Gpu {
                 max_fit_k
             };
 
-            // 1. Check high-confidence `ShadowBurstDrafter` proposal first (zero GPU draft cost — overrides neural
-            //    `DFlash 2` / `blk.40` MTP on `from_prediction`, locked code-copy cursors, or long n-gram matches).
-            //    On long prompts (`>= 4096` tok), require a strong `>= 12`-token match so accidental prose n-grams
-            //    and fuzzy resyncs stay merged into the DFlash-2 tree (`burst_alt`) instead of forcing linear chains.
+            // 1. Check high-confidence `ShadowBurstDrafter` proposal first.
+            //    When `DFlash-2` is present, only skip DFlash-2 on explicit `from_prediction`, greedy wide-burst
+            //    copies, or prompt copies whose online `LookupAcceptance` cumulative chance clears `SURE = 0.90`
+            //    across `1 + max_fit_k` rows (`!needs_draft`). All shorter/uncertain matches run DFlash-2 and merge
+            //    into the verification tree via `burst_alt` so edit hunk divergences hit a DFlash-2 sibling instead
+            //    of falling to `1 tok/step`.
             let burst_prop: Option<BurstProposal> = burst.propose(cur_tok, wide_fit_k);
-            let long_prompt = prompt_end_len >= 4096;
-            let min_prompt_mlen = if long_prompt {
-                12
-            } else if prompt_end_len >= 128 {
-                6
-            } else {
-                8
-            };
             let use_burst = if let Some(ref bp) = burst_prop {
                 if self.dflash2.is_some() {
-                    bp.from_prompt
-                        && (bp.from_prediction
-                            || (bp.locked_cursor && (!long_prompt || bp.match_len >= 12))
-                            || (bp.match_len >= min_prompt_mlen && bp.tokens.len() >= if long_prompt { 8 } else { 3 }))
+                    let allow_wide = can_wide_burst && bp.from_prompt && bp.locked_cursor && bp.tokens.len() >= 11;
+                    let sure_copy = bp.from_prompt
+                        && bp.match_len >= 3
+                        && !LookupAcceptance::needs_draft(
+                            &self.lookup_acceptance.chances(!greedy, bp.match_len, max_fit_k.min(bp.tokens.len())),
+                            1 + max_fit_k,
+                        );
+                    bp.from_prediction || allow_wide || sure_copy
                 } else if use_mtp {
                     bp.from_prediction || bp.locked_cursor || (bp.match_len >= 5 && bp.tokens.len() >= 2)
                 } else {
@@ -10733,8 +10726,7 @@ impl Qwen4Gpu {
                         if bp.tokens.is_empty() || bp.match_len < 3 {
                             None
                         } else {
-                            let eff_mlen = bp.match_len
-                                + if bp.from_prediction { 24 } else if bp.locked_cursor { 12 } else { 0 };
+                            let eff_mlen = if bp.from_prediction { bp.match_len.max(64) } else { bp.match_len };
                             Some((bp.tokens.as_slice(), eff_mlen))
                         }
                     })
@@ -10757,7 +10749,7 @@ impl Qwen4Gpu {
                     None => None,
                 };
                 let d_s = if let Some(pend) = matching_pend {
-                    self.dflash2.as_mut().unwrap().finish_propose_tree(
+                    self.dflash2.as_mut().unwrap().finish_propose_tree_with_lookup(
                         gpu,
                         pend,
                         max_fit_k,
@@ -10765,6 +10757,7 @@ impl Qwen4Gpu {
                         verify_all_rows,
                         allow_tree_here,
                         burst_alt,
+                        Some(&self.lookup_acceptance),
                         stoch,
                         &mut df_tree,
                     )?
@@ -10789,7 +10782,7 @@ impl Qwen4Gpu {
                         };
                         (rc, nk, sp)
                     });
-                    self.dflash2.as_mut().unwrap().propose_tree_with_commit_stoch(
+                    self.dflash2.as_mut().unwrap().propose_tree_with_commit_stoch_lookup(
                         gpu,
                         cur_tok,
                         &anchor_emb,
@@ -10800,6 +10793,7 @@ impl Qwen4Gpu {
                         verify_all_rows,
                         allow_tree_here,
                         burst_alt,
+                        Some(&self.lookup_acceptance),
                         stoch,
                         &mut df_tree,
                     )?
@@ -11120,6 +11114,22 @@ impl Qwen4Gpu {
                 let labels = df_tree.budget_labels(&path, bonus_tok);
                 self.verify_budget.observe_one(!greedy, &labels);
                 policy.set_acceptance(self.verify_budget.acceptance(!greedy));
+            }
+            if let Some(ref bp) = burst_prop {
+                if bp.match_len >= 3 {
+                    if use_burst {
+                        let n_ver = k.min(bp.tokens.len());
+                        if n_ver > 0 {
+                            let ver = vec![LookupAgreement::Unknown; n_ver];
+                            self.lookup_acceptance.observe(!greedy, bp.match_len, &ver, n_acc.min(n_ver));
+                        }
+                    } else if used_df2_draft {
+                        let out = df_tree.lookup_outcome(&bp.tokens, &path, bonus_tok);
+                        if !out.verified.is_empty() {
+                            self.lookup_acceptance.observe(!greedy, bp.match_len, &out.verified, out.accepted);
+                        }
+                    }
+                }
             }
             burst.push_committed(kept_toks);
             if use_burst {

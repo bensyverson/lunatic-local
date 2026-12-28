@@ -482,7 +482,7 @@ impl VerifyBudget {
             }
         }
         self.cycles += 1;
-        if self.cycles % Self::REFIT_CYCLES == 0 {
+        if self.cycles == 16 || self.cycles % Self::REFIT_CYCLES == 0 {
             self.refit();
         }
     }
@@ -658,6 +658,238 @@ impl VerifyBudget {
             }
         }
         out
+    }
+}
+
+/// How a prompt-lookup token compares with the drafter's candidates at its depth.
+///
+/// Adapted from Splash 1.9.3 (`runtime/model/LookupProposals.hpp`, Apache-2.0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LookupAgreement {
+    Top = 0,
+    Candidate = 1,
+    Absent = 2,
+    /// Past the drafter's proposal horizon, or the drafter did not run.
+    Unknown = 3,
+}
+
+/// Verified lookup tokens along the target's accepted path, in depth order, and how many were accepted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LookupOutcome {
+    pub verified: Vec<LookupAgreement>,
+    pub accepted: usize,
+}
+
+/// Online probability that the target accepts a prompt-lookup token whose parent it accepted:
+/// Splash 1.9.3's fitted prior table updated with exponentially decayed counts of the engine's own
+/// rounds, tracked separately for greedy (`T == 0`) and sampled (`T > 0`) decoding.
+///
+/// Adapted from Splash 1.9.3 (`runtime/model/LookupProposals.{hpp,cpp}`, Apache-2.0).
+#[derive(Clone, Debug)]
+pub struct LookupAcceptance {
+    counts: [[[[LookupCount; 4]; 6]; 6]; 2],
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct LookupCount {
+    accepted: f64,
+    labels: f64,
+}
+
+impl Default for LookupAcceptance {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LookupAcceptance {
+    /// Prior weight per cell, in labels.
+    pub const PRIOR_LABELS: f64 = 4.0;
+    /// Label age at which a past observation decays to half weight.
+    pub const HALF_LIFE: f64 = 4096.0;
+    /// Cumulative acceptance threshold above which a prompt copy fills a cycle without running the drafter.
+    pub const SURE: f32 = 0.90;
+
+    /// `[length_bucket][depth_bucket][agreement]`:
+    /// lengths `3`, `4..7`, `8..15`, `16..31`, `32..63`, `>=64`;
+    /// depths `0`, `1`, `2..3`, `4..7`, `8..15`, `>=16`.
+    pub const PRIOR: [[[f32; 4]; 6]; 6] = [
+        // length == 3
+        [
+            [0.966, 0.214, 0.125, 0.648],
+            [0.973, 0.307, 0.232, 0.709],
+            [0.980, 0.516, 0.559, 0.787],
+            [0.979, 0.652, 0.732, 0.830],
+            [0.973, 0.569, 0.551, 0.856],
+            [0.979, 0.634, 0.617, 0.911],
+        ],
+        // length 4..=7
+        [
+            [0.975, 0.249, 0.153, 0.749],
+            [0.980, 0.349, 0.276, 0.798],
+            [0.985, 0.564, 0.614, 0.857],
+            [0.984, 0.694, 0.775, 0.888],
+            [0.980, 0.616, 0.607, 0.906],
+            [0.984, 0.678, 0.670, 0.943],
+        ],
+        // length 8..=15
+        [
+            [0.981, 0.307, 0.163, 0.812],
+            [0.985, 0.419, 0.292, 0.851],
+            [0.989, 0.634, 0.633, 0.897],
+            [0.988, 0.753, 0.789, 0.920],
+            [0.985, 0.682, 0.626, 0.933],
+            [0.989, 0.738, 0.688, 0.960],
+        ],
+        // length 16..=31
+        [
+            [0.987, 0.327, 0.220, 0.867],
+            [0.990, 0.441, 0.374, 0.896],
+            [0.992, 0.655, 0.714, 0.929],
+            [0.992, 0.770, 0.844, 0.946],
+            [0.990, 0.702, 0.708, 0.955],
+            [0.992, 0.756, 0.761, 0.973],
+        ],
+        // length 32..=63
+        [
+            [0.995, 0.648, 0.439, 0.935],
+            [0.996, 0.750, 0.624, 0.950],
+            [0.997, 0.878, 0.874, 0.967],
+            [0.997, 0.927, 0.937, 0.975],
+            [0.996, 0.899, 0.871, 0.979],
+            [0.997, 0.921, 0.898, 0.988],
+        ],
+        // length >= 64
+        [
+            [0.999, 0.955, 0.859, 0.993],
+            [1.000, 0.972, 0.928, 0.995],
+            [1.000, 0.988, 0.982, 0.997],
+            [1.000, 0.993, 0.992, 0.997],
+            [1.000, 0.990, 0.981, 0.998],
+            [1.000, 0.993, 0.986, 0.999],
+        ],
+    ];
+
+    pub fn new() -> Self {
+        Self { counts: [[[[LookupCount::default(); 4]; 6]; 6]; 2] }
+    }
+
+    #[inline]
+    pub fn length_bucket(length: usize) -> usize {
+        let l = length.max(3);
+        let bw = (usize::BITS - l.leading_zeros()) as usize;
+        bw.saturating_sub(2).min(5)
+    }
+
+    #[inline]
+    pub fn depth_bucket(depth: usize) -> usize {
+        let bw = (usize::BITS - depth.leading_zeros()) as usize;
+        bw.min(5)
+    }
+
+    /// Conditional probability that a lookup token at `depth` past the anchor is accepted,
+    /// given a match of `length` tokens and drafter `agreement`.
+    #[inline]
+    pub fn rate(&self, sampled: bool, length: usize, depth: usize, agreement: LookupAgreement) -> f32 {
+        let l = Self::length_bucket(length);
+        let d = Self::depth_bucket(depth);
+        let a = agreement as usize;
+        let c = self.counts[usize::from(sampled)][l][d][a];
+        ((c.accepted + Self::PRIOR_LABELS * f64::from(Self::PRIOR[l][d][a])) / (c.labels + Self::PRIOR_LABELS)) as f32
+    }
+
+    /// Cumulative probability that the target accepts each of the first `tokens` lookup tokens and all before it,
+    /// evaluated before the drafter runs (`LookupAgreement::Unknown`).
+    pub fn chances(&self, sampled: bool, length: usize, tokens: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(tokens);
+        let mut p = 1.0f32;
+        for depth in 0..tokens {
+            p *= self.rate(sampled, length, depth, LookupAgreement::Unknown);
+            out.push(p);
+        }
+        out
+    }
+
+    /// Whether a lane that may verify `rows` rows (anchor included) still needs the neural drafter beside
+    /// a lookup chain whose cumulative chances are `chances`.
+    #[inline]
+    pub fn needs_draft(chances: &[f32], rows: usize) -> bool {
+        let tokens = rows.max(2) - 1;
+        chances.len() < tokens || chances[tokens - 1] < Self::SURE
+    }
+
+    /// Record verified lookup tokens in depth order; `accepted` is how many matched before the first rejection.
+    pub fn observe(&mut self, sampled: bool, length: usize, verified: &[LookupAgreement], accepted: usize) {
+        if verified.is_empty() || length < 3 {
+            return;
+        }
+        let l = Self::length_bucket(length);
+        let acc = accepted.min(verified.len());
+        let labels = (acc + 1).min(verified.len());
+        let decay = (-(labels as f64) / Self::HALF_LIFE).exp2();
+        let table = &mut self.counts[usize::from(sampled)];
+        for depths in table.iter_mut() {
+            for agrees in depths.iter_mut() {
+                for cell in agrees.iter_mut() {
+                    cell.accepted *= decay;
+                    cell.labels *= decay;
+                }
+            }
+        }
+        for (depth, &agree) in verified[..labels].iter().enumerate() {
+            let cells = &mut table[l][Self::depth_bucket(depth)];
+            let y = if depth < acc { 1.0 } else { 0.0 };
+            cells[agree as usize].accepted += y;
+            cells[agree as usize].labels += 1.0;
+            if agree != LookupAgreement::Unknown {
+                cells[LookupAgreement::Unknown as usize].accepted += y;
+                cells[LookupAgreement::Unknown as usize].labels += 1.0;
+            }
+        }
+    }
+
+    /// Extract verified lookup agreements and accepted prefix length by walking `chain` inside a verified
+    /// rooted tree (`tree_tokens`, `tree_parents`, `node_agreements`) against the target's accepted path + `bonus_tok`.
+    pub fn tree_outcome(
+        chain: &[u32],
+        tree_tokens: &[u32],
+        tree_parents: &[u8],
+        node_agreements: &[Option<LookupAgreement>],
+        accepted_path: &[usize],
+        bonus_tok: u32,
+    ) -> LookupOutcome {
+        let n = tree_tokens.len();
+        if n <= 1 || tree_parents.len() != n || chain.is_empty() {
+            return LookupOutcome::default();
+        }
+        let mut retained = Vec::with_capacity(accepted_path.len() + 1);
+        for &node in accepted_path {
+            if node >= n {
+                return LookupOutcome::default();
+            }
+            retained.push(tree_tokens[node]);
+        }
+        retained.push(bonus_tok);
+
+        let mut outcome = LookupOutcome::default();
+        let mut row = 0usize;
+        for (depth, &tok) in chain.iter().enumerate() {
+            if depth >= retained.len() {
+                break;
+            }
+            let Some(child) = ((row + 1)..n).find(|&at| usize::from(tree_parents[at]) == row && tree_tokens[at] == tok) else {
+                break;
+            };
+            let agree = node_agreements.get(child).copied().flatten().unwrap_or(LookupAgreement::Unknown);
+            outcome.verified.push(agree);
+            if retained[depth] != tok {
+                break;
+            }
+            outcome.accepted += 1;
+            row = child;
+        }
+        outcome
     }
 }
 
@@ -1624,5 +1856,79 @@ mod tests {
         assert_eq!(r_bad, vec![1, 1]);
         let r_tiny = share_rows_calibrated(&[&d7, &d7, &d7], &costs, 8, true);
         assert!(r_tiny.iter().sum::<usize>() <= 8 && r_tiny.iter().all(|&r| r >= 1));
+    }
+
+    #[test]
+    fn verify_budget_refits_early_at_cycle_16_for_cold_server() {
+        let mut vb = VerifyBudget::new();
+        let batch: Vec<BudgetLabel> = (0..6)
+            .map(|i| BudgetLabel { position: i % 4, feature: 0.0, accepted: true, cap: 1.0 })
+            .collect();
+        for _ in 0..16 {
+            vb.observe_one(true, &batch);
+        }
+        assert!(
+            vb.acceptance(true).predict(0.5, 0, 1.0) > Acceptance::PRIOR.predict(0.5, 0, 1.0) + 0.05,
+            "cold server must refit early by cycle 16: got {:?}",
+            vb.acceptance(true)
+        );
+    }
+
+    #[test]
+    fn lookup_acceptance_prior_needs_draft_and_online_observe() {
+        let mut la = LookupAcceptance::new();
+        // Bucket boundaries match Splash 1.9.3: 3, 4-7, 8-15, 16-31, 32-63, >=64; depths 0, 1, 2-3, 4-7, 8-15, >=16.
+        assert_eq!(LookupAcceptance::length_bucket(3), 0);
+        assert_eq!(LookupAcceptance::length_bucket(7), 1);
+        assert_eq!(LookupAcceptance::length_bucket(8), 2);
+        assert_eq!(LookupAcceptance::length_bucket(31), 3);
+        assert_eq!(LookupAcceptance::length_bucket(63), 4);
+        assert_eq!(LookupAcceptance::length_bucket(64), 5);
+        assert_eq!(LookupAcceptance::depth_bucket(0), 0);
+        assert_eq!(LookupAcceptance::depth_bucket(1), 1);
+        assert_eq!(LookupAcceptance::depth_bucket(3), 2);
+        assert_eq!(LookupAcceptance::depth_bucket(7), 3);
+        assert_eq!(LookupAcceptance::depth_bucket(15), 4);
+        assert_eq!(LookupAcceptance::depth_bucket(16), 5);
+        assert!((la.rate(false, 64, 16, LookupAgreement::Unknown) - 0.999).abs() < 1e-6);
+
+        // Medium matches (16..63) still need the drafter for a 16-row verify cycle; length >= 64 skips it!
+        assert!(LookupAcceptance::needs_draft(&la.chances(true, 16, 15), 16));
+        assert!(LookupAcceptance::needs_draft(&la.chances(true, 32, 15), 16));
+        assert!(!LookupAcceptance::needs_draft(&la.chances(true, 64, 15), 16));
+        // Short chain cannot fill 16 rows without the drafter even at match_len == 64.
+        assert!(LookupAcceptance::needs_draft(&la.chances(true, 64, 8), 16));
+
+        // Observing rejections on sampled mode pulls down BOTH the observed agreement AND Unknown for sampled only.
+        let before_g = la.rate(false, 16, 0, LookupAgreement::Absent);
+        let before_s_abs = la.rate(true, 16, 0, LookupAgreement::Absent);
+        let before_s_unk = la.rate(true, 16, 0, LookupAgreement::Unknown);
+        for _ in 0..10 {
+            la.observe(true, 16, &[LookupAgreement::Absent, LookupAgreement::Top], 0);
+        }
+        assert!((la.rate(false, 16, 0, LookupAgreement::Absent) - before_g).abs() < 1e-6, "greedy table must stay untouched");
+        assert!(la.rate(true, 16, 0, LookupAgreement::Absent) < before_s_abs - 0.10);
+        assert!(la.rate(true, 16, 0, LookupAgreement::Unknown) < before_s_unk - 0.40);
+    }
+
+    #[test]
+    fn lookup_acceptance_tree_outcome_walks_accepted_and_stops_on_pruned_or_rejected() {
+        // Tree: 0 -> 1 (tok 10, Top), 0 -> 2 (tok 20, None), 1 -> 3 (tok 30, Candidate), 3 -> 4 (tok 40, Absent)
+        let tokens = [1, 10, 20, 30, 40];
+        let parents = [0, 0, 0, 1, 3];
+        let agrees = [None, Some(LookupAgreement::Top), None, Some(LookupAgreement::Candidate), Some(LookupAgreement::Absent)];
+
+        // Chain [10, 30, 40, 50]: 10 accepted, 30 accepted, 40 rejected (bonus = 99), 50 not in tree.
+        let out = LookupAcceptance::tree_outcome(&[10, 30, 40, 50], &tokens, &parents, &agrees, &[1, 3], 99);
+        assert_eq!(out.accepted, 2);
+        assert_eq!(
+            out.verified,
+            vec![LookupAgreement::Top, LookupAgreement::Candidate, LookupAgreement::Absent]
+        );
+
+        // Chain [10, 30, 999]: 999 not in tree -> stops after 10 and 30 (both accepted!).
+        let out2 = LookupAcceptance::tree_outcome(&[10, 30, 999], &tokens, &parents, &agrees, &[1, 3], 99);
+        assert_eq!(out2.accepted, 2);
+        assert_eq!(out2.verified, vec![LookupAgreement::Top, LookupAgreement::Candidate]);
     }
 }

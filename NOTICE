@@ -75,14 +75,17 @@ runtime/metal/kernels:
 
 crates/model/src/qwen4_spec.rs adapts Splash 1.9.2 (commit 9b9c018, Apache-2.0)
 online MAP logistic acceptance calibration (`VerifyBudget`) and calibrated
-expected-token budgeting. Source files:
+expected-token budgeting, and Splash 1.9.3 (commit 0f6074d, Apache-2.0) online
+prompt-lookup acceptance calibration (`LookupAcceptance`, `LookupAgreement`,
+`LookupOutcome`). Source files:
   runtime/model/VerifyBudget.hpp
   runtime/model/VerifyBudget.cpp
-
-crates/model/src/qwen4_dflash2_gpu.rs uses Splash 1.9.3 (commit 0f6074d,
-Apache-2.0) empirical prompt-lookup acceptance prior table (`lookup_prior_rate`,
-including the `Unknown` agreement class past DFlash-2 depth). Source file:
   runtime/model/LookupProposals.hpp
+  runtime/model/LookupProposals.cpp
+
+crates/model/src/qwen4_dflash2_gpu.rs uses `LookupAcceptance` (adapted from
+Splash 1.9.3 `runtime/model/LookupProposals.{hpp,cpp}`, Apache-2.0) to score
+prompt-lookup branches inside the DFlash-2 verification tree.
 
 --------------------------------------------------------------------------------
 llama.cpp / ggml (https://github.com/ggml-org/llama.cpp)

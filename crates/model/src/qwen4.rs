@@ -483,7 +483,10 @@ impl PreadPool {
                         let slice = unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, row_bytes) };
                         let off = data_offset + r * row_bytes as u64;
                         if cfg!(target_os = "macos") && row_bytes <= 8192 {
-                            if last_off != u64::MAX && off >= last_off && (off - last_off) as usize + row_bytes <= last_len {
+                            if last_off != u64::MAX
+                                && off >= last_off
+                                && (off - last_off) <= last_len.saturating_sub(row_bytes) as u64
+                            {
                                 let in_blk = (off - last_off) as usize;
                                 slice.copy_from_slice(&aligned.0[in_blk..in_blk + row_bytes]);
                                 continue;

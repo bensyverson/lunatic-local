@@ -250,6 +250,7 @@ pub(crate) struct Qwen4Prefill {
     gdn_scan_gy: u32,
     cached_cmd: Option<RecordedCmd>,
     ple_step_idx: Option<usize>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     cached_ple_cut: usize,
     last_layer_kv_done_idx: Option<usize>,
     last_layer_ffn_idx: Option<usize>,

@@ -8,7 +8,7 @@
 //! - Single pre-recorded Metal 4 `RecordedCmd` for `propose_block8` + low-rank bilinear Markov path walk
 //!   (`0 MB` GPU wired codebook overhead; `< 15 us` CPU NEON decode of only the `1 + 16` candidate rows/step).
 
-use crate::qwen4_spec::DraftPolicy;
+use crate::qwen4_spec::{DraftPolicy, LookupAcceptance, LookupAgreement, LookupOutcome};
 use crate::sample::{draw_from_probs, NodeProposal, Rng, SampleCfg};
 use anyhow::{ensure, Context, Result};
 use gguf::Gguf;
@@ -868,6 +868,9 @@ pub struct Df2DraftTree {
     pub node_raw_probs: Vec<f32>,
     /// Per-node acceptance cap `<= 1.0` (remaining probability mass under parent), aligned with `tokens`.
     pub node_caps: Vec<f32>,
+    /// Per-node prompt-lookup drafter agreement (`Some(agree)` along the lookup chain, `None` otherwise),
+    /// aligned with `tokens`, for [`LookupAcceptance::tree_outcome`].
+    pub node_lookup_agree: Vec<Option<LookupAgreement>>,
     /// Per-node normalized proposal distribution `q(· | node)` for exact multi-child tree rejection sampling.
     /// Empty when built deterministically (`T == 0` or `spec_reject == false`).
     pub proposals: Vec<NodeProposal>,
@@ -886,6 +889,7 @@ impl Df2DraftTree {
         self.raw_probs.clear();
         self.node_raw_probs.clear();
         self.node_caps.clear();
+        self.node_lookup_agree.clear();
         self.proposals.clear();
         self.is_deterministic.clear();
         self.tokens.push(root_tok);
@@ -896,6 +900,7 @@ impl Df2DraftTree {
         self.raw_probs.push(1.0);
         self.node_raw_probs.push(f32::NAN);
         self.node_caps.push(1.0);
+        self.node_lookup_agree.push(None);
         self.is_linear = true;
         self.raw_pred_acc = 0.0;
     }
@@ -906,9 +911,30 @@ impl Df2DraftTree {
         self.push_with_meta(tok, parent, prob, raw_prob, f32::NAN, 1.0);
     }
 
+    /// Append a pure lookup-chain node below `parent` with its drafter agreement class.
+    pub fn push_lookup(&mut self, tok: u32, parent: u8, prob: f32, raw_prob: f32, agree: LookupAgreement) {
+        self.push_with_meta_lookup(tok, parent, prob, raw_prob, f32::NAN, 1.0, Some(agree));
+    }
+
     /// Append a node below node `parent` with explicit raw draft probability `node_raw_q` and `node_cap`
     /// for online [`crate::qwen4_spec::VerifyBudget`] calibration.
     pub fn push_with_meta(&mut self, tok: u32, parent: u8, prob: f32, raw_prob: f32, node_raw_q: f32, node_cap: f32) {
+        self.push_with_meta_lookup(tok, parent, prob, raw_prob, node_raw_q, node_cap, None);
+    }
+
+    /// Append a node below `parent` with explicit [`crate::qwen4_spec::VerifyBudget`] metadata and optional
+    /// [`LookupAgreement`] if the node lies on the prompt-lookup chain.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_with_meta_lookup(
+        &mut self,
+        tok: u32,
+        parent: u8,
+        prob: f32,
+        raw_prob: f32,
+        node_raw_q: f32,
+        node_cap: f32,
+        lookup_agree: Option<LookupAgreement>,
+    ) {
         let node = self.tokens.len();
         debug_assert!(node < 16, "Df2DraftTree supports at most 16 nodes");
         self.is_linear &= usize::from(parent) + 1 == node;
@@ -921,6 +947,7 @@ impl Df2DraftTree {
         self.raw_probs.push(raw_prob);
         self.node_raw_probs.push(node_raw_q);
         self.node_caps.push(node_cap);
+        self.node_lookup_agree.push(lookup_agree);
     }
 
     /// Extract [`crate::qwen4_spec::BudgetLabel`] observations from this verified tree given the accepted
@@ -936,6 +963,18 @@ impl Df2DraftTree {
         )
     }
 
+    /// Extract [`LookupOutcome`] by walking `chain` inside this verified tree.
+    pub fn lookup_outcome(&self, chain: &[u32], accepted_path: &[usize], bonus_tok: u32) -> LookupOutcome {
+        LookupAcceptance::tree_outcome(
+            chain,
+            &self.tokens,
+            &self.parents,
+            &self.node_lookup_agree,
+            accepted_path,
+            bonus_tok,
+        )
+    }
+
     /// Keep the root and the first nodes, `len` in all. Every node comes after its parent, so this is a tree too.
     pub(crate) fn truncate(&mut self, len: usize) {
         self.tokens.truncate(len);
@@ -946,6 +985,7 @@ impl Df2DraftTree {
         self.raw_probs.truncate(len);
         self.node_raw_probs.truncate(len);
         self.node_caps.truncate(len);
+        self.node_lookup_agree.truncate(len);
         if !self.proposals.is_empty() {
             self.proposals.truncate(len);
         }
@@ -3665,39 +3705,26 @@ impl Qwen4DFlash2Gpu {
 
     /// Empirical prompt-lookup acceptance rate given match length, proposal depth (`0..`), and
     /// draft candidate agreement (`0 = Top`, `1 = Candidate`, `2 = Absent`, `3 = Unknown`, e.g.
-    /// past DFlash-2's 7 proposal depths). Table from Splash 1.9.3 (`LookupProposals.hpp`, Apache-2.0).
+    /// past DFlash-2's 7 proposal depths). Delegates to [`LookupAcceptance::PRIOR`].
     #[inline]
     fn lookup_prior_rate(match_len: usize, depth: usize, agreement: usize) -> f32 {
-        const PRIOR: [[[f32; 4]; 5]; 6] = [
-            // match_len == 3
-            [[0.966, 0.214, 0.125, 0.648], [0.973, 0.307, 0.232, 0.709], [0.980, 0.516, 0.559, 0.787], [0.979, 0.652, 0.732, 0.830], [0.973, 0.569, 0.551, 0.856]],
-            // match_len 4..=7
-            [[0.975, 0.249, 0.153, 0.749], [0.980, 0.349, 0.276, 0.798], [0.985, 0.564, 0.614, 0.857], [0.984, 0.694, 0.775, 0.888], [0.980, 0.616, 0.607, 0.906]],
-            // match_len 8..=15
-            [[0.981, 0.307, 0.163, 0.812], [0.985, 0.419, 0.292, 0.851], [0.989, 0.634, 0.633, 0.897], [0.988, 0.753, 0.789, 0.920], [0.985, 0.682, 0.626, 0.933]],
-            // match_len 16..=31
-            [[0.987, 0.327, 0.220, 0.867], [0.990, 0.441, 0.374, 0.896], [0.992, 0.655, 0.714, 0.929], [0.992, 0.770, 0.844, 0.946], [0.990, 0.702, 0.708, 0.955]],
-            // match_len 32..=63
-            [[0.995, 0.648, 0.439, 0.935], [0.996, 0.750, 0.624, 0.950], [0.997, 0.878, 0.874, 0.967], [0.997, 0.927, 0.937, 0.975], [0.996, 0.899, 0.871, 0.979]],
-            // match_len >= 64
-            [[0.999, 0.955, 0.859, 0.993], [1.000, 0.972, 0.928, 0.995], [1.000, 0.988, 0.982, 0.997], [1.000, 0.993, 0.992, 0.997], [1.000, 0.990, 0.981, 0.998]],
-        ];
-        let lb = match match_len {
-            0..=3 => 0,
-            4..=7 => 1,
-            8..=15 => 2,
-            16..=31 => 3,
-            32..=63 => 4,
-            _ => 5,
-        };
-        let db = match depth {
-            0 => 0,
-            1 => 1,
-            2..=3 => 2,
-            4..=7 => 3,
-            _ => 4,
-        };
-        PRIOR[lb][db][agreement.min(3)]
+        let lb = LookupAcceptance::length_bucket(match_len);
+        let db = LookupAcceptance::depth_bucket(depth);
+        LookupAcceptance::PRIOR[lb][db][agreement.min(3)]
+    }
+
+    #[inline]
+    fn lookup_rate(
+        lookup_acc: Option<&LookupAcceptance>,
+        sampled: bool,
+        match_len: usize,
+        depth: usize,
+        agree: LookupAgreement,
+    ) -> f32 {
+        match lookup_acc {
+            Some(la) => la.rate(sampled, match_len, depth, agree),
+            None => Self::lookup_prior_rate(match_len, depth, agree as usize),
+        }
     }
 
     /// Propose a best-first hybrid `DFlash-2 + ShadowBurst` verification tree (`1 + k <= 8` nodes)
@@ -3875,6 +3902,26 @@ impl Qwen4DFlash2Gpu {
         stoch: Option<(&SampleCfg, &mut Rng)>,
         out_tree: &mut Df2DraftTree,
     ) -> Result<f64> {
+        self.finish_propose_tree_with_lookup(
+            gpu, pending, max_drafts, policy, verify_all, allow_tree, burst_alt, None, stoch, out_tree,
+        )
+    }
+
+    /// Like [`finish_propose_tree`], using an online [`LookupAcceptance`] table for prompt-lookup branches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_propose_tree_with_lookup(
+        &mut self,
+        gpu: &Gpu,
+        pending: PendingDf2Draft,
+        max_drafts: usize,
+        policy: &DraftPolicy,
+        verify_all: bool,
+        allow_tree: bool,
+        burst_alt: Option<(&[u32], usize)>,
+        lookup_acc: Option<&LookupAcceptance>,
+        stoch: Option<(&SampleCfg, &mut Rng)>,
+        out_tree: &mut Df2DraftTree,
+    ) -> Result<f64> {
         let secs = pending.sync_secs + gpu.wait_cmd(pending.ticket)?;
         let steps = self.cfg.block_size.saturating_sub(1).min(7);
         let max_k = if steps == 0 {
@@ -3906,6 +3953,7 @@ impl Qwen4DFlash2Gpu {
             verify_all,
             allow_tree,
             burst_alt,
+            lookup_acc,
             stoch,
             out_tree,
         );
@@ -3928,6 +3976,29 @@ impl Qwen4DFlash2Gpu {
         verify_all: bool,
         allow_tree: bool,
         burst_alt: Option<(&[u32], usize)>,
+        stoch: Option<(&SampleCfg, &mut Rng)>,
+        out_tree: &mut Df2DraftTree,
+    ) -> Result<f64> {
+        self.propose_tree_with_commit_stoch_lookup(
+            gpu, anchor_tok, anchor_emb_f32, ctx_pos, pre_commit, max_drafts, policy, verify_all, allow_tree, burst_alt, None, stoch, out_tree,
+        )
+    }
+
+    /// Like [`propose_tree_with_commit_stoch`], using an online [`LookupAcceptance`] table for lookup branches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_tree_with_commit_stoch_lookup(
+        &mut self,
+        gpu: &Gpu,
+        anchor_tok: u32,
+        anchor_emb_f32: &[f32],
+        ctx_pos: u32,
+        pre_commit: Option<(Option<&RecordedCmd>, usize, u32)>,
+        max_drafts: usize,
+        policy: &DraftPolicy,
+        verify_all: bool,
+        allow_tree: bool,
+        burst_alt: Option<(&[u32], usize)>,
+        lookup_acc: Option<&LookupAcceptance>,
         stoch: Option<(&SampleCfg, &mut Rng)>,
         out_tree: &mut Df2DraftTree,
     ) -> Result<f64> {
@@ -3973,6 +4044,7 @@ impl Qwen4DFlash2Gpu {
             verify_all,
             allow_tree,
             burst_alt,
+            lookup_acc,
             stoch,
             out_tree,
         );
@@ -4089,11 +4161,12 @@ impl Qwen4DFlash2Gpu {
         verify_all: bool,
         allow_tree: bool,
         burst_alt: Option<(&[u32], usize)>,
+        lookup_acc: Option<&LookupAcceptance>,
         stoch: Option<(&SampleCfg, &mut Rng)>,
         out_tree: &mut Df2DraftTree,
     ) {
         let Some((sample_cfg, draft_rng)) = stoch.filter(|(c, _)| c.temp > 0.0) else {
-            self.grow_tree(rows, lin_block, lin_probs, max_k, policy, verify_all, allow_tree, burst_alt, out_tree);
+            self.grow_tree(rows, lin_block, lin_probs, max_k, policy, verify_all, allow_tree, burst_alt, lookup_acc, false, out_tree);
             return;
         };
 
@@ -4107,7 +4180,7 @@ impl Qwen4DFlash2Gpu {
         // Step A: Compute draw-independent reach & truncation width strictly BEFORE touching `draft_rng`.
         let mut det_tree = Df2DraftTree::default();
         det_tree.clear_with_root(root_tok);
-        self.grow_tree(rows, lin_block, lin_probs, max_k, policy, true, allow_tree, burst_alt, &mut det_tree);
+        self.grow_tree(rows, lin_block, lin_probs, max_k, policy, true, allow_tree, burst_alt, lookup_acc, true, &mut det_tree);
         let det_cum: Vec<f32> = (0..max_k)
             .map(|j| det_tree.cum_probs.get(j + 1).copied().unwrap_or(0.0))
             .collect();
@@ -4175,7 +4248,7 @@ impl Qwen4DFlash2Gpu {
         for m in 1..=target_k {
             let mut best_gain = 0.0f32;
             let mut best_parent = usize::MAX;
-            let mut best_det: Option<(u32, u8)> = None;
+            let mut best_det: Option<(u32, u8, LookupAgreement)> = None;
 
             for u in 0..out_tree.tokens.len() {
                 let d = out_tree.depths[u] as usize;
@@ -4186,28 +4259,28 @@ impl Qwen4DFlash2Gpu {
                 let prop = &out_tree.proposals[u];
 
                 // 1. Optional deterministic ShadowBurst child under `u` (extends up to depth `max_k <= 15`
-                //    past DFlash-2's `steps = 7` horizon, using agreement class `3 = Unknown` when `d >= steps`).
+                //    past DFlash-2's `steps = 7` horizon, using `LookupAgreement::Unknown` when `d >= steps`).
                 if !meta.burst_placed {
                     if let (Some(bi), Some((btoks, mlen))) = (meta.burst_idx, burst_alt) {
                         if (bi as usize) < btoks.len() {
                             let bt = btoks[bi as usize];
                             if !meta.used.contains(&bt) {
                                 let agree = if d >= steps {
-                                    3usize
+                                    LookupAgreement::Unknown
                                 } else if prop.ids.first().copied() == Some(bt) {
-                                    0usize
+                                    LookupAgreement::Top
                                 } else if prop.ids.contains(&bt) {
-                                    1usize
+                                    LookupAgreement::Candidate
                                 } else {
-                                    2usize
+                                    LookupAgreement::Absent
                                 };
-                                let rate = Self::lookup_prior_rate(mlen, d, agree);
-                                if rate >= 0.08 {
+                                let rate = Self::lookup_rate(lookup_acc, true, mlen, d, agree);
+                                if rate >= 0.03 {
                                     let gain = meta.slot_reach * rate;
                                     if gain > best_gain {
                                         best_gain = gain;
                                         best_parent = u;
-                                        best_det = Some((bt, bi + 1));
+                                        best_det = Some((bt, bi + 1, agree));
                                     }
                                 }
                             }
@@ -4219,7 +4292,7 @@ impl Qwen4DFlash2Gpu {
                 if d >= steps {
                     continue;
                 }
-                let max_fanout = if d <= 1 { 4usize } else { 2usize };
+                let max_fanout = 4usize;
                 if meta.n_stoch < max_fanout {
                     let mut rem_mass = 0.0f32;
                     let mut p_max = 0.0f32;
@@ -4252,9 +4325,9 @@ impl Qwen4DFlash2Gpu {
                 break;
             }
 
-            let (tok, is_det, burst_next, node_q, node_cap) = if let Some((bt, bn)) = best_det {
+            let (tok, is_det, burst_next, node_q, node_cap, node_agree) = if let Some((bt, bn, agree)) = best_det {
                 metas[best_parent].burst_placed = true;
-                (bt, true, Some(bn), f32::NAN, 1.0f32)
+                (bt, true, Some(bn), f32::NAN, 1.0f32, Some(agree))
             } else {
                 let prop = &out_tree.proposals[best_parent];
                 let used = &metas[best_parent].used;
@@ -4274,18 +4347,23 @@ impl Qwen4DFlash2Gpu {
                 let drawn = draw_from_probs(&rem_ids, &rem_probs, draft_rng);
                 let q_drawn = rem_ids.iter().zip(&rem_probs).find(|&(&id, _)| id == drawn).map_or(f32::NAN, |(_, &p)| p);
                 metas[best_parent].n_stoch += 1;
-                let bn = match (metas[best_parent].burst_idx, burst_alt) {
+                let (bn, agree) = match (metas[best_parent].burst_idx, burst_alt) {
                     (Some(bi), Some((btoks, _))) if btoks.get(bi as usize) == Some(&drawn) => {
                         metas[best_parent].burst_placed = true;
-                        Some(bi + 1)
+                        let ag = if prop.ids.first().copied() == Some(drawn) {
+                            LookupAgreement::Top
+                        } else {
+                            LookupAgreement::Candidate
+                        };
+                        (Some(bi + 1), Some(ag))
                     }
-                    _ => None,
+                    _ => (None, None),
                 };
-                (drawn, false, bn, q_drawn, rem_mass.clamp(0.0, 1.0))
+                (drawn, false, bn, q_drawn, rem_mass.clamp(0.0, 1.0), agree)
             };
 
             metas[best_parent].used.push(tok);
-            out_tree.push_with_meta(tok, best_parent as u8, det_cum[m - 1], det_raw[m - 1], node_q, node_cap);
+            out_tree.push_with_meta_lookup(tok, best_parent as u8, det_cum[m - 1], det_raw[m - 1], node_q, node_cap, node_agree);
             out_tree.is_deterministic.push(is_det);
             let nd = out_tree.depths[m] as usize;
             let next_prop = if nd < steps {
@@ -4316,6 +4394,8 @@ impl Qwen4DFlash2Gpu {
         verify_all: bool,
         allow_tree: bool,
         burst_alt: Option<(&[u32], usize)>,
+        lookup_acc: Option<&LookupAcceptance>,
+        sampled: bool,
         out_tree: &mut Df2DraftTree,
     ) {
         let df_toks = if lin_block.len() > 1 { &lin_block[1..] } else { &[] };
@@ -4377,6 +4457,7 @@ impl Qwen4DFlash2Gpu {
             tok: u32,
             on_vit: bool,
             burst_next: Option<u8>,
+            lookup_agree: Option<LookupAgreement>,
         }
 
         let mut node_meta = Vec::with_capacity(1 + max_k);
@@ -4400,12 +4481,12 @@ impl Qwen4DFlash2Gpu {
             let p_meta = metas[n_idx];
             if d >= steps {
                 // Past DFlash-2's proposal depth (`steps = 7`), keep extending a live `ShadowBurst`
-                // prompt-lookup chain up to `max_k` (15) using the `Unknown` agreement prior.
+                // prompt-lookup chain up to `max_k` (15) using the `Unknown` agreement rate.
                 if d < max_k {
                     if let (Some(bi), Some((btoks, mlen))) = (p_meta.burst_idx, burst_alt) {
                         if (bi as usize) < btoks.len() {
-                            let rate = Self::lookup_prior_rate(mlen, d, 3);
-                            if rate >= 0.08 {
+                            let rate = Self::lookup_rate(lookup_acc, sampled, mlen, d, LookupAgreement::Unknown);
+                            if rate >= 0.03 {
                                 let cal_cum = p_cal_cum * rate;
                                 cands_out.push(Cand {
                                     score: cal_cum.min(p_meta.score - 1e-5),
@@ -4417,6 +4498,7 @@ impl Qwen4DFlash2Gpu {
                                     tok: btoks[bi as usize],
                                     on_vit: false,
                                     burst_next: Some(bi + 1),
+                                    lookup_agree: Some(LookupAgreement::Unknown),
                                 });
                             }
                         }
@@ -4467,18 +4549,18 @@ impl Qwen4DFlash2Gpu {
                 (Some(bi), Some((btoks, mlen))) if (bi as usize) < btoks.len() => {
                     let bt = btoks[bi as usize];
                     let agree = if eff_tk > 0 && step_sc[order[0]].1 == bt {
-                        0usize
+                        LookupAgreement::Top
                     } else if (0..eff_tk).any(|i| step_sc[i].1 == bt) {
-                        1usize
+                        LookupAgreement::Candidate
                     } else {
-                        2usize
+                        LookupAgreement::Absent
                     };
-                    let rate = Self::lookup_prior_rate(mlen, d, agree);
-                    Some((bt, bi + 1, rate))
+                    let rate = Self::lookup_rate(lookup_acc, sampled, mlen, d, agree);
+                    Some((bt, bi + 1, rate, agree))
                 }
                 _ => None,
             };
-            let chain_rate = burst_match.map_or(0.0f32, |(_, _, r)| r);
+            let chain_rate = burst_match.map_or(0.0f32, |(_, _, r, _)| r);
             let mut reserved = chain_rate;
             let mut left = (1.0 - chain_rate).max(0.0);
             let mut prev_own = 1.0f32;
@@ -4486,17 +4568,17 @@ impl Qwen4DFlash2Gpu {
             let mut left_prior = (1.0 - chain_rate).max(0.0);
             let mut reserved_prior = chain_rate;
             let mut burst_covered = false;
-            let fanout = if d <= 1 { 4usize } else { 2usize }.min(eff_tk);
+            let fanout = 4usize.min(eff_tk);
             for &k in &order[..fanout] {
                 let cand_tok = step_sc[k].1;
                 let p_raw = (exps[k] * inv_sum).clamp(0.0, 1.0);
                 let is_vit = p_meta.on_vit && (Some(cand_tok) == vit_tok);
-                let joins_chain = burst_match.is_some_and(|(bt, _, _)| cand_tok == bt);
-                let b_next = if joins_chain {
+                let joins_chain = burst_match.is_some_and(|(bt, _, _, _)| cand_tok == bt);
+                let (b_next, b_agree) = if joins_chain {
                     burst_covered = true;
-                    burst_match.map(|(_, bn, _)| bn)
+                    (burst_match.map(|(_, bn, _, _)| bn), burst_match.map(|(_, _, _, ag)| ag))
                 } else {
-                    None
+                    (None, None)
                 };
 
                 let cap = if joins_chain { left + reserved } else { left };
@@ -4523,8 +4605,8 @@ impl Qwen4DFlash2Gpu {
                     prev_prior_own = own_pr;
                 }
 
-                // Prune low-probability off-Viterbi noise so confident rounds stay compact!
-                if !is_vit && !joins_chain && own < 0.06 {
+                // Prune very low-probability off-Viterbi noise; let DraftPolicy::width / share_rows decide globally.
+                if !is_vit && !joins_chain && own < 0.02 {
                     continue;
                 }
                 let cal_cum = p_cal_cum * own;
@@ -4540,6 +4622,7 @@ impl Qwen4DFlash2Gpu {
                     tok: cand_tok,
                     on_vit: is_vit,
                     burst_next: b_next,
+                    lookup_agree: b_agree,
                 });
             }
             // Make sure the Viterbi primary child is always considered even if outside top `fanout`
@@ -4562,6 +4645,7 @@ impl Qwen4DFlash2Gpu {
                                     tok: vt,
                                     on_vit: true,
                                     burst_next: None,
+                                    lookup_agree: None,
                                 });
                             }
                         }
@@ -4570,8 +4654,8 @@ impl Qwen4DFlash2Gpu {
             }
             // Inject diverging `ShadowBurst` Prompt-Lookup branch into the same tree!
             if !burst_covered {
-                if let Some((bt, bn, rate)) = burst_match {
-                    if rate >= 0.08 {
+                if let Some((bt, bn, rate, agree)) = burst_match {
+                    if rate >= 0.03 {
                         let cal_cum = p_cal_cum * rate;
                         cands_out.push(Cand {
                             score: cal_cum.min(p_meta.score - 1e-5),
@@ -4583,6 +4667,7 @@ impl Qwen4DFlash2Gpu {
                             tok: bt,
                             on_vit: false,
                             burst_next: Some(bn),
+                            lookup_agree: Some(agree),
                         });
                     }
                 }
@@ -4604,13 +4689,14 @@ impl Qwen4DFlash2Gpu {
                 continue;
             }
             let new_idx = out_tree.tokens.len();
-            out_tree.push_with_meta(
+            out_tree.push_with_meta_lookup(
                 chosen.tok,
                 chosen.parent,
                 chosen.cal_cum,
                 chosen.raw_cum,
                 chosen.node_raw_q,
                 chosen.node_cap,
+                chosen.lookup_agree,
             );
             node_meta.push(NodeMeta {
                 score: chosen.score,
