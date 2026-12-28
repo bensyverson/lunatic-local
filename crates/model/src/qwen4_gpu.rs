@@ -1477,14 +1477,11 @@ enum VerifyLogits {
 
 #[inline]
 fn ranked_verify_mode_for_sample(sc: &SampleCfg, m: usize) -> VerifyLogits {
-    // Real Qwen4-35B A/B (`||x||_2 ~ 154`) showed 5+3 split ranking wins on M=1 up to top_k=20
-    // (-0.30 ms) and on narrow M=2 up to top_k=8, whereas at M>=4 with top_k>=20 multi-row union
-    // tile survival reaches 40-92.5% so single-pass full NAX (`most=0`, 2.04-2.14 ms) beats
-    // two-pass ranked (3.02-3.16 ms) by ~1.0 ms/step (and still beats legacy unsplit by ~0.7-1.0 ms).
-    let cap = if m <= 1 {
-        20
-    } else if m <= 2 {
-        8
+    // True 5+3 split ranking (w0 5-bit + w1 3-bit residual) beats single-pass full 8-bit (`most=0`)
+    // on M5 Pro across M=1..16 even at 85% tile survival (`1.06x-1.61x`), while also enabling compact
+    // sparse-tile CPU sampling; keep M > 16 conservative (`cap = 4`) until FRAGS=2 survival is swept.
+    let cap = if m <= 16 {
+        kernels::qwen4_lm_head::LM_HEAD_RANKED_MAX_K
     } else {
         4
     };
@@ -3070,6 +3067,7 @@ impl Qwen4Gpu {
             }
 
             // Optional DFlash 2 tap capture (`attn_hc` mixed output `i_cur` at `l in [20, 24, 28, 32, 36]` -> F16 `taps_buf`)!
+            let mut packed_tap = false;
             if let (Some(il), Some(df2)) = (il_opt, &dflash2) {
                 if let Some(ti) = df2.cfg.target_layers.iter().position(|&tl| tl == il) {
                     let n_taps = df2.cfg.target_layers.len() as u32;
@@ -3093,6 +3091,7 @@ impl Qwen4Gpu {
                         m,
                         true,
                     ));
+                    packed_tap = true;
                 }
             }
 
@@ -3103,7 +3102,7 @@ impl Qwen4Gpu {
                     let i_ba = i_ba_layers[*gdn_idx as usize];
                     let (pq, pushq, gq, gqy) = w_qkvz.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_qkvz, qctx)?;
                     let (pb, pushb, gb, gby) = w_ba.pipe_m(gpu, &keep, pipes, m, i_cur, i_cur_q8, i_cur_sa, i_ba, qctx)?;
-                    steps.push(q4_step(pq, pushq, gq, gqy, true));
+                    steps.push(q4_step(pq, pushq, gq, gqy, !packed_tap)); // parallel with PACK_TAP_F16 (both read-only on i_cur)
                     steps.push(q4_step(pb, pushb, gb, gby, false)); // parallel with qkvz
 
                     let taps = [*i_conv_w, *i_ssm_dt, *i_ssm_a, *i_ssm_norm].map(|i| &keep[i]);

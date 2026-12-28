@@ -2289,14 +2289,18 @@ impl Qwen4Gpu {
             let most = if full_logits {
                 0u32
             } else {
-                // Real 35B A/B showed multi-row (total >= 4) 5+3 split ranking at top_k >= 20 reaches 40-92.5%
-                // survival (3.02-3.16 ms vs 2.04-2.14 ms for single-pass `most=0`), while greedy (`most=1`) and
-                // narrow `top_k <= 4` stay strongly faster.
+                // True 5+3 split ranking (w0 5-bit + w1 3-bit residual) beats single-pass `most=0` up to
+                // top_k=64 for total <= 16 (and enables sparse-tile CPU sampling); keep total > 16 at cap=4.
+                let cap = if total <= 16 {
+                    kernels::qwen4_lm_head::LM_HEAD_RANKED_MAX_K
+                } else {
+                    4
+                };
                 let mut max_k = 1u32;
                 for p in parts {
                     if let Some((ref sc, _)) = l.lanes[p.lane].as_ref().unwrap().sample {
                         if sc.temp > 0.0 {
-                            max_k = if sc.top_k == 0 || sc.top_k > 4 { 0 } else { max_k.max(sc.top_k) };
+                            max_k = if sc.top_k == 0 || sc.top_k > cap { 0 } else { max_k.max(sc.top_k) };
                             if max_k == 0 {
                                 break;
                             }

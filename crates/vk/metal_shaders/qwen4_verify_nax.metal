@@ -1577,7 +1577,7 @@ struct Pc {
     uint gdn_conv_elems;
     uint nk;
     uint nv;
-    uint flags; // bit 0: replay_mode
+    uint flags; // bit 0: replay_mode; bit 31: reserved (must stay 0)
     float eps;
 };
 
