@@ -769,13 +769,107 @@ impl LanePassCosts {
     }
 }
 
-/// Calibrated multi-lane row allocator: chooses the exact number of rows (`1..=8`, anchor included) for each lane
-/// that globally maximizes expected tokens per millisecond (`E[tokens] / E[round_ms]`) across all valid lane-slot
-/// assignments `{4, 8}^L` (`sum <= max_pass_rows`).
+/// Canonical slot templates (sorted descending, summing to a multiple of 4) for `1..=4` lanes.
 ///
-/// Unlike a greedy one-lane-at-a-time threshold (which blocks `16 -> 20` on the `FRAGS=2` step and never sees that
-/// widening two lanes jointly to `24` rows amortizes the step), exact enumeration over all `<= 16` width masks
-/// (`L <= 4`) finds the global `tok/ms` optimum in `< 1 us`.
+/// Restricting lane recordings to these tight canonical slot shapes keeps the `(bank, kind, width, first)`
+/// recording cache to ~6-8 entries per lane (eliminating per-round `Lanes::record` churn) while still packing
+/// 3 lanes tightly inside `FRAGS=1` (`W = 16`: `[8,4,4]`, `[6,6,4]`, `[6,5,5]`, `[7,5,4]`) and `W = 20`
+/// (`[8,8,4]`, `[8,6,6]`).
+const TEMPLATES_1: &[&[usize]] = &[&[4], &[8]];
+const TEMPLATES_2: &[&[usize]] = &[&[4, 4], &[8, 4], &[6, 6], &[8, 8]];
+const TEMPLATES_3: &[&[usize]] = &[
+    &[4, 4, 4],
+    &[8, 4, 4],
+    &[6, 6, 4],
+    &[6, 5, 5],
+    &[7, 5, 4],
+    &[8, 8, 4],
+    &[8, 6, 6],
+    &[8, 8, 8],
+];
+const TEMPLATES_4: &[&[usize]] = &[
+    &[4, 4, 4, 4],
+    &[8, 4, 4, 4],
+    &[6, 6, 4, 4],
+    &[6, 5, 5, 4],
+    &[8, 8, 4, 4],
+    &[8, 6, 6, 4],
+    &[6, 6, 6, 6],
+    &[8, 8, 8, 4],
+    &[8, 8, 6, 6],
+    &[8, 8, 8, 8],
+];
+
+fn canonical_templates(n_lanes: usize) -> &'static [&'static [usize]] {
+    match n_lanes {
+        1 => TEMPLATES_1,
+        2 => TEMPLATES_2,
+        3 => TEMPLATES_3,
+        4 => TEMPLATES_4,
+        _ => &[],
+    }
+}
+
+/// Map per-lane active row counts (`1..=8`) to the smallest canonical slot widths (`sum % 4 == 0`,
+/// `slot_w[i] >= rows[i]`) that cover them with minimal recording-cache cardinality.
+pub fn lane_slot_widths(rows: &[usize]) -> Vec<usize> {
+    let n = rows.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let templates = canonical_templates(n);
+    if templates.is_empty() {
+        return rows.iter().map(|&r| if r > 4 { 8 } else { 4 }).collect();
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(rows[i]), i));
+    let best_tmpl = templates
+        .iter()
+        .copied()
+        .find(|tmpl| order.iter().zip(tmpl.iter()).all(|(&i, &cap)| rows[i] <= cap))
+        .unwrap_or(templates[templates.len() - 1]);
+    let mut slots = vec![4usize; n];
+    for (&i, &cap) in order.iter().zip(best_tmpl.iter()) {
+        slots[i] = cap;
+    }
+    slots
+}
+
+/// Enumerate all distinct permutations of a small sorted-descending slot template (`len <= 4`).
+fn distinct_slot_perms(tmpl: &[usize]) -> Vec<Vec<usize>> {
+    fn recurse(cur: &mut Vec<usize>, rem: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+        if rem.is_empty() {
+            out.push(cur.clone());
+            return;
+        }
+        for i in 0..rem.len() {
+            if i > 0 && rem[i] == rem[i - 1] {
+                continue;
+            }
+            let v = rem.remove(i);
+            cur.push(v);
+            recurse(cur, rem, out);
+            cur.pop();
+            rem.insert(i, v);
+        }
+    }
+    let mut rem = tmpl.to_vec();
+    rem.sort_unstable_by(|a, b| b.cmp(a));
+    let mut out = Vec::new();
+    recurse(&mut Vec::with_capacity(tmpl.len()), &mut rem, &mut out);
+    out
+}
+
+/// Calibrated multi-lane row allocator: chooses the exact number of rows (`1..=8`, anchor included) for each lane
+/// that globally maximizes expected tokens per millisecond (`E[tokens] / E[round_ms]`) across all canonical
+/// tight-packed slot templates (`lane_slot_widths`, `sum <= max_pass_rows`).
+///
+/// Canonical tight templates let 3 lanes pack `[6, 5, 5]`, `[6, 6, 4]`, `[7, 5, 4]`, or `[8, 4, 4]` inside
+/// `FRAGS=1` (`W = 16`) with zero per-lane `{4, 8}` padding waste and minimal `(width, first)` recording cache
+/// churn, while still evaluating `W = 20..=32` (`FRAGS=2`) whenever joint widening amortizes the `16 -> 20` step.
+///
+/// Exact 1D DP per canonical slot assignment runs in `< 3 us` for `L <= 4`, `max_pass_rows <= 32` and respects
+/// prefix order even when `reach[i]` is non-monotonic.
 ///
 /// Each lane's `reach[i]` holds the calibrated acceptance probabilities of its draft rows (`<= 7`), ordered best-first.
 pub fn share_rows_calibrated(
@@ -788,78 +882,101 @@ pub fn share_rows_calibrated(
     if n_lanes == 0 {
         return Vec::new();
     }
+    let cap_k = max_pass_rows.max(n_lanes);
     if verify_all {
         let mut rows: Vec<usize> = reach.iter().map(|r| 1 + r.len().min(7)).collect();
-        let mut total_w: usize = rows.iter().map(|&r| if r > 4 { 8 } else { 4 }).sum();
-        for r in rows.iter_mut().rev() {
-            if total_w <= max_pass_rows {
+        let mut total: usize = rows.iter().sum();
+        while total > cap_k {
+            let Some((idx, _)) = rows
+                .iter()
+                .enumerate()
+                .filter(|&(_, &r)| r > 1)
+                .max_by_key(|&(i, &r)| (r, i))
+            else {
                 break;
-            }
-            if *r > 4 {
-                *r = 4;
-                total_w -= 4;
-            }
+            };
+            rows[idx] -= 1;
+            total -= 1;
         }
         return rows;
     }
 
-    // Clamp to max 4 lanes for exact bitmask enumeration (if >4 ever passed, cap wide slots greedily).
-    let max_mask: usize = if n_lanes <= 4 { 1usize << n_lanes } else { 1 };
-    let mut best_rate = -1.0f32;
-    let mut best_rows = vec![1usize; n_lanes];
-
-    // Pre-collect sanitized probabilities per lane (prefix order preserved, max 7 drafts/lane).
-    let mut cands: Vec<(f32, usize)> = Vec::with_capacity(n_lanes * 7);
-    let mut cur_rows = vec![1usize; n_lanes];
-
-    for mask in 0..max_mask {
-        let mut pass_w = 0usize;
-        let mut mask_redundant = false;
-        for i in 0..n_lanes {
-            let wide = (mask >> i) & 1 != 0;
-            if wide && reach[i].len() <= 3 {
-                // Giving an 8-row slot to a lane with <=3 drafts can never use rows 5..8.
-                mask_redundant = true;
-                break;
-            }
-            pass_w += if wide { 8 } else { 4 };
+    // Precompute sanitized prefix sums `prefix[lane][rows]` (rows in `1..=max_r`).
+    let mut prefixes: Vec<([f64; 9], usize)> = Vec::with_capacity(n_lanes);
+    for r in reach {
+        let max_r = 1 + r.len().min(7);
+        let mut prefix = [0.0f64; 9];
+        prefix[1] = 1.0;
+        for step in 0..max_r - 1 {
+            let p = r[step];
+            let pc = if p.is_finite() { f64::from(p.clamp(0.0, 1.0)) } else { 0.0 };
+            prefix[step + 2] = prefix[step + 1] + pc;
         }
-        if mask_redundant || pass_w > max_pass_rows {
+        prefixes.push((prefix, max_r));
+    }
+
+    let templates = canonical_templates(n_lanes);
+    let slot_assignments: Vec<Vec<usize>> = if templates.is_empty() {
+        vec![vec![4usize; n_lanes]]
+    } else {
+        templates
+            .iter()
+            .filter(|tmpl| tmpl.iter().sum::<usize>() <= cap_k)
+            .flat_map(|tmpl| distinct_slot_perms(tmpl))
+            .collect()
+    };
+
+    let mut best_rate = -1.0f64;
+    let mut best_rows = vec![1usize; n_lanes];
+    let mut dp = vec![vec![f64::NEG_INFINITY; cap_k + 1]; n_lanes + 1];
+    let mut choice = vec![vec![1usize; cap_k + 1]; n_lanes + 1];
+
+    for slots in &slot_assignments {
+        let pass_w: usize = slots.iter().sum();
+        if pass_w > cap_k {
             continue;
         }
-
-        cands.clear();
-        for (i, r) in reach.iter().enumerate() {
-            let cap = if (mask >> i) & 1 != 0 { 7 } else { 3 };
-            for &p in r.iter().take(cap) {
-                let pc = if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 };
-                cands.push((pc, i));
+        // Skip redundant slot assignments where a lane gets a >4 slot it can't exceed 4 rows in.
+        if slots.iter().enumerate().any(|(i, &s)| s > 4 && prefixes[i].1 <= 4) {
+            continue;
+        }
+        for row in &mut dp {
+            row[..=pass_w].fill(f64::NEG_INFINITY);
+        }
+        dp[0][0] = 0.0;
+        for i in 0..n_lanes {
+            let (ref prefix, lane_max_r) = prefixes[i];
+            let r_cap = lane_max_r.min(slots[i]);
+            for k_prev in (i..=pass_w).rev() {
+                let base = dp[i][k_prev];
+                if !base.is_finite() {
+                    continue;
+                }
+                let r_hi = r_cap.min(pass_w - k_prev);
+                for rows in 1..=r_hi {
+                    let cand = base + prefix[rows];
+                    let k_next = k_prev + rows;
+                    if cand > dp[i + 1][k_next] + 1e-12 {
+                        dp[i + 1][k_next] = cand;
+                        choice[i + 1][k_next] = rows;
+                    }
+                }
             }
         }
-        // Sort descending by probability (tie-break by lane index for determinism).
-        cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-
-        cur_rows.fill(1);
-        let mut expected = n_lanes as f32;
-        let base_rate = expected / costs.round_ms(pass_w, 0).max(1e-6);
-        if base_rate > best_rate {
-            best_rate = base_rate;
-            best_rows.copy_from_slice(&cur_rows);
-        }
-
-        for (k_idx, &(_, lane)) in cands.iter().enumerate() {
-            // Credit the actual next prefix row that `truncate(cur_rows[lane] + 1)` will keep, so
-            // non-monotonic `reach[lane]` never overstates expected tokens for a shorter prefix.
-            let next_p = reach[lane].get(cur_rows[lane] - 1).copied().unwrap_or(0.0);
-            let next_p = if next_p.is_finite() { next_p.clamp(0.0, 1.0) } else { 0.0 };
-            expected += next_p;
-            cur_rows[lane] += 1;
-            // Compute actual required pass width for `cur_rows` (a lane with <=4 rows only needs a 4-row slot).
-            let eff_w: usize = cur_rows.iter().map(|&r| if r > 4 { 8 } else { 4 }).sum();
-            let rate = expected / costs.round_ms(eff_w, k_idx + 1).max(1e-6);
-            if rate > best_rate {
+        for k in n_lanes..=pass_w {
+            let expected = dp[n_lanes][k];
+            if !expected.is_finite() {
+                continue;
+            }
+            let rate = expected / f64::from(costs.round_ms(pass_w, k - n_lanes).max(1e-6));
+            if rate > best_rate + 1e-12 {
                 best_rate = rate;
-                best_rows.copy_from_slice(&cur_rows);
+                let mut kk = k;
+                for i in (0..n_lanes).rev() {
+                    let r = choice[i + 1][kk];
+                    best_rows[i] = r;
+                    kk -= r;
+                }
             }
         }
     }
@@ -1221,22 +1338,22 @@ mod tests {
     #[test]
     fn share_rows_calibrated_stays_compact_on_low_confidence_and_packs_8_4_4_in_frags1() {
         let costs = LanePassCosts::m5_pro_default();
-        // Low-confidence prose: stays compact inside FRAGS=1 (<= 16 rows).
+        // Low-confidence prose: stays compact inside FRAGS=1 (<= 12 pass width).
         let low = [0.40, 0.15, 0.05, 0.02, 0.01, 0.01, 0.01];
         let r_low = share_rows_calibrated(&[&low, &low, &low], &costs, 32, false);
-        let w_low: usize = r_low.iter().map(|&r| if r > 4 { 8 } else { 4 }).sum();
+        let w_low: usize = r_low.iter().sum::<usize>().next_multiple_of(4);
         assert!(w_low <= 12, "low-confidence 3 lanes must stay <= 12 pass width, got {r_low:?}");
         assert!(r_low.iter().all(|&r| r <= 3), "low tail rows must be pruned, got {r_low:?}");
 
-        // One confident lane + two weak lanes: widens ONLY the confident lane into free FRAGS=1 slots (8+4+4 = 16).
+        // One confident lane + two weak lanes: widens ONLY the confident lane into free FRAGS=1 slots.
         let high = [0.90, 0.80, 0.70, 0.55, 0.45, 0.35, 0.25];
         let r_mix = share_rows_calibrated(&[&high, &low, &low], &costs, 32, false);
         assert!(r_mix[0] >= 7, "confident lane should widen inside FRAGS=1, got {r_mix:?}");
         assert!(r_mix[1] <= 3 && r_mix[2] <= 3, "weak lanes stay compact, got {r_mix:?}");
 
-        // verify_all honors max_pass_rows.
+        // verify_all honors max_pass_rows with balanced tight packing (`6+5+5=16` instead of rigid `8+4+4`).
         assert_eq!(share_rows_calibrated(&[&low, &low, &low], &costs, 32, true), vec![8, 8, 8]);
-        assert_eq!(share_rows_calibrated(&[&low, &low, &low], &costs, 16, true), vec![8, 4, 4]);
+        assert_eq!(share_rows_calibrated(&[&low, &low, &low], &costs, 16, true), vec![6, 5, 5]);
     }
 
     #[test]
@@ -1413,5 +1530,29 @@ mod tests {
             "frags2_min_jump must allow online observe_round to converge: got {:.2}ms",
             c.frags2_min_jump
         );
+    }
+
+    #[test]
+    fn share_rows_calibrated_packs_6_5_5_in_frags1_for_three_equal_lanes() {
+        let costs = LanePassCosts::m5_pro_default();
+        // 3 equal lanes where rows 5-6 are profitable inside FRAGS=1 (<= 16 total rows),
+        // while rows 7-8 are too weak to justify crossing into FRAGS=2 (W=20).
+        // Rigid {4, 8} slots forced [8, 4, 4] (wasting 2 weak rows on lane 0 while capping lanes 1-2 at 4).
+        // Tight variable packing packs [6, 5, 5] = 16 rows inside FRAGS=1!
+        let lane = [0.85, 0.72, 0.60, 0.48, 0.35, 0.08, 0.04];
+        let rows = share_rows_calibrated(&[&lane, &lane, &lane], &costs, 32, false);
+        assert_eq!(rows, vec![6, 5, 5], "3 equal lanes must pack 6+5+5=16 in FRAGS=1, got {rows:?}");
+    }
+
+    #[test]
+    fn share_rows_calibrated_packs_uneven_7_5_4_in_frags1() {
+        let costs = LanePassCosts::m5_pro_default();
+        // Uneven lanes: lane 0 strong through row 7, lane 1 strong through row 5, lane 2 strong through row 4.
+        // Sum = 7 + 5 + 4 = 16 fits in W=16 (FRAGS=1) with zero wasted slots!
+        let l0 = [0.92, 0.85, 0.78, 0.70, 0.62, 0.55, 0.05];
+        let l1 = [0.88, 0.75, 0.62, 0.50, 0.06, 0.03, 0.01];
+        let l2 = [0.82, 0.65, 0.48, 0.06, 0.03, 0.02, 0.01];
+        let rows = share_rows_calibrated(&[&l0, &l1, &l2], &costs, 32, false);
+        assert_eq!(rows, vec![7, 5, 4], "uneven lanes must pack 7+5+4=16 in FRAGS=1, got {rows:?}");
     }
 }

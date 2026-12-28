@@ -18,7 +18,7 @@
 
 use super::*;
 use crate::qwen4_dflash2_lanes::{LaneCommit, LaneDraft, LaneDraftAnchor, PendingLanesDraft};
-use crate::qwen4_spec::{share_rows_calibrated, LanePassCosts};
+use crate::qwen4_spec::{lane_slot_widths, share_rows_calibrated, LanePassCosts};
 use std::collections::HashMap;
 use std::time::Instant;
 use vk::Run;
@@ -1749,14 +1749,17 @@ impl Qwen4Gpu {
         let reach: Vec<&[f32]> = trees.iter().map(|t| &t.cum_probs[1..]).collect();
         let rows = share_rows_calibrated(&reach, &self.lanes.as_ref().unwrap().pass_costs[cost_idx], PASS_ROWS, verify_all);
         trees.iter_mut().zip(&rows).for_each(|(t, &n)| t.truncate(n));
-        // Lanes of 8 rows first, so that every lane starts at a multiple of its width.
+        // Pack lanes into canonical tight slot templates (widest slots first, deterministic tie-break by lane order)
+        // so 3 lanes fit e.g. `6+5+5=16`, `6+6+4=16`, `7+5+4=16`, or `8+4+4=16` inside `FRAGS=1` with only ~6-8
+        // unique `(width, first)` recordings per lane.
+        let slot_w = lane_slot_widths(&rows);
         let mut order: Vec<usize> = (0..running.len()).collect();
-        order.sort_by_key(|&j| rows[j] <= 4);
+        order.sort_by_key(|&j| (std::cmp::Reverse(slot_w[j]), j));
         let mut first = 0;
         let parts: Vec<Part> = order
             .iter()
             .map(|&j| {
-                let width = if rows[j] > 4 { 8 } else { 4 };
+                let width = slot_w[j];
                 first += width;
                 Part { lane: running[j], first: first - width, width, tree: &trees[j] }
             })
@@ -2323,6 +2326,8 @@ impl Qwen4Gpu {
     fn pass_for_lanes(&mut self, gpu: &Gpu, parts: &[Part], full_logits: bool) -> Result<()> {
         let t0 = Instant::now();
         let total: usize = parts.iter().map(|p| p.width).sum();
+        let pass_width = total.next_multiple_of(4).clamp(4, PASS_ROWS);
+        debug_assert!(parts.iter().all(|p| p.first + p.width <= pass_width));
         let short_limit = self.cfg.idx_top_k / self.cfg.idx_kpool.max(1) * 4;
         let (e, hc_dim) = (self.cfg.n_embd as usize, self.cfg.hc_dim() as usize);
         let mut kinds = Vec::new();
@@ -2336,7 +2341,7 @@ impl Qwen4Gpu {
             self.ple_table.as_mut().unwrap().start_prefetch(&ple_rows);
         }
         self.scratch_res_in.clear();
-        self.scratch_res_in.resize(total * hc_dim, 0.0); // unused rows start from zeros
+        self.scratch_res_in.resize(pass_width * hc_dim, 0.0); // unused rows start from zeros
         let mut emb_stack = [0.0f32; 2048];
         let mut emb_heap = Vec::new();
         let emb: &mut [f32] = if e <= emb_stack.len() {
@@ -2395,7 +2400,7 @@ impl Qwen4Gpu {
             }
         }
 
-        let pass_idx = total / 4 - 1;
+        let pass_idx = pass_width / 4 - 1;
         let allow_ple_overlap = self.ple_table.is_some();
         let (pre_segs, post_segs) = {
             let pass = &self.lanes.as_ref().unwrap().passes[pass_idx];
@@ -2484,7 +2489,7 @@ impl Lanes {
 /// For tests: a pass with given drafts and any accepted path, and the state it leaves.
 #[doc(hidden)]
 impl Qwen4Gpu {
-    /// Verify `(lane, rows, tree)` in one pass, the lanes' rows in this order; `rows` is 4 or 8. Every node's logits.
+    /// Verify `(lane, rows, tree)` in one pass, the lanes' rows in this order; `rows` is `1..=8`. Every node's logits.
     /// Commits what is pending first, as a round does.
     pub fn lanes_verify(&mut self, gpu: &Gpu, trees: &[(usize, usize, &Df2DraftTree)]) -> Result<Vec<Vec<f32>>> {
         self.flush_lanes(gpu)?;
@@ -2588,8 +2593,8 @@ mod tests {
         let rows = share_rows(&[&l0, &l1, &l2], false);
         assert!(rows[0] > 4, "best of 3 lanes should widen into free FRAGS=1 rows, got {rows:?}");
         assert!(rows[1] <= 4 && rows[2] <= 4, "weak lanes should stay <= 4, got {rows:?}");
-        let pass_width: usize = rows.iter().map(|&r| if r > 4 { 8 } else { 4 }).sum();
-        assert_eq!(pass_width, 16, "3 lanes should pack 8+4+4=16 rows, got {rows:?}");
+        let pass_width = rows.iter().sum::<usize>().next_multiple_of(4);
+        assert!(pass_width <= 16, "3 lanes should stay inside FRAGS=1 (<=16 rows), got {rows:?}");
     }
 
     #[test]
@@ -2599,12 +2604,16 @@ mod tests {
         let l2 = [0.60, 0.40, 0.20, 0.08, 0.04, 0.02, 0.01];
         let rows = share_rows(&[&l0, &l1, &l2], false);
         assert!(rows[0] > 4, "first lane should widen to 8, got {rows:?}");
-        assert!(rows[1] <= 4 && rows[2] <= 4, "weak extra rows should not cross FRAGS=2, got {rows:?}");
+        assert!(
+            rows.iter().sum::<usize>().next_multiple_of(4) <= 16,
+            "weak extra rows should not cross FRAGS=2 (<=16 total rows), got {rows:?}"
+        );
 
         // High-confidence burst on lane 1 justifies crossing 16 rows.
         let l1_burst = [0.99, 0.98, 0.97, 0.95, 0.92, 0.90, 0.88];
         let rows_burst = share_rows(&[&l0, &l1_burst, &l2], false);
         assert!(rows_burst[0] > 4 && rows_burst[1] > 4, "high-gain burst should cross 16, got {rows_burst:?}");
+        assert!(rows_burst.iter().sum::<usize>().next_multiple_of(4) > 16, "burst should cross FRAGS=2, got {rows_burst:?}");
         assert!(rows_burst[2] <= 4);
     }
 
@@ -2618,8 +2627,8 @@ mod tests {
         let c = [0.85, 0.70, 0.55, 0.20, 0.15, 0.10, 0.05];
         let d = [0.50, 0.30, 0.20, 0.05, 0.02, 0.01, 0.01];
         let r4 = share_rows(&[&c, &a, &b, &d], false);
-        let pass_width: usize = r4.iter().map(|&r| if r > 4 { 8 } else { 4 }).sum();
-        assert!(pass_width <= 24, "4 lanes with modest gain should stay bounded, got {r4:?}");
+        let pass_width = r4.iter().sum::<usize>().next_multiple_of(4);
+        assert!(pass_width <= 20, "4 lanes with modest gain should stay bounded, got {r4:?}");
     }
 
     #[test]

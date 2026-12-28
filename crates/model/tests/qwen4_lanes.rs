@@ -1894,3 +1894,52 @@ fn ranked_prefill_tail_m1_and_seg_admit_match_full_logits() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn tight_variable_widths_match_single_conversation() -> Result<()> {
+    let Some(s) = setup()? else { return Ok(()) };
+    let mut r = Rng(0x7164_5543_2109_8765);
+    // Test canonical tight variable slot widths (`6+5+5=16`, `7+5+4=16`, `6+6+4=16`, `8+6+6=20`, `5+5+6=16`) across 3 lanes.
+    let schedule: [[usize; 3]; 5] = [
+        [6, 5, 5],
+        [7, 5, 4],
+        [6, 6, 4],
+        [8, 6, 6],
+        [5, 5, 6],
+    ];
+    let scripts: Vec<Script> = (0..3)
+        .map(|lane_idx| {
+            let rounds = schedule
+                .iter()
+                .map(|row| {
+                    let w = row[lane_idx];
+                    let n = 1 + r.below(w);
+                    let tree = random_tree(&mut r, n);
+                    let path = random_path(&mut r, &tree);
+                    (tree, path, w)
+                })
+                .collect();
+            Script { prompt: r.tokens(18 + lane_idx * 3), rounds }
+        })
+        .collect();
+    let mut eng = s.engine(512, false, 4, 3)?;
+    let refs: Vec<&Script> = scripts.iter().collect();
+    let got_outs = run_lanes(&s, &mut eng, &refs, |_| vec![0, 1, 2])?;
+    let safe_math = std::env::var("LUNATIC_MTL_MATH").ok().as_deref() == Some("safe");
+    for (j, (sc, (got_lg, got_st))) in scripts.iter().zip(&got_outs).enumerate() {
+        let (want_lg, want_st) = run_single(&s, &mut eng, sc)?;
+        assert_eq!(got_lg.len(), want_lg.len(), "lane {j} round count");
+        for (ri, (w, g)) in want_lg.iter().zip(got_lg).enumerate() {
+            let cos = cosine(w, g);
+            assert!(cos > 0.9999, "lane {j} round {ri} (w={}) logit mismatch: cos={cos}", schedule[ri][j]);
+            if safe_math {
+                assert_eq!(w, g, "lane {j} round {ri} (w={}) must be bit-exact under safe math", schedule[ri][j]);
+            }
+        }
+        if safe_math {
+            let diff = differing(&want_st, got_st);
+            assert!(diff.is_empty(), "lane {j} committed state differed under safe math in {diff:?}");
+        }
+    }
+    Ok(())
+}
