@@ -3403,7 +3403,7 @@ impl Qwen4Gpu {
                     && e % 128 == 0
                     && (e / 128) <= 64
                     && blk.w_gate_exps.canon == blk.w_up_exps.canon
-                    && std::env::var("LUNATIC_NO_MOE_CHAINED").ok().as_deref() != Some("1");
+                    && std::env::var("LUNATIC_MOE_CHAINED").ok().as_deref() == Some("1");
                 if route_fused {
                     let b = [i_router, i_exp_rw, i_sslots, i_ttab].map(|i| &keep[i]);
                     let (p, a0) = if cuts.is_some() {
@@ -3526,8 +3526,12 @@ impl Qwen4Gpu {
                     }
                     down_start = steps.len();
                     let p_dmm = if nax_moe {
+                        let dn_splits = match std::env::var("LUNATIC_MOE_DN_SPLITS").ok().as_deref() {
+                            Some("1") => 1,
+                            _ => 2,
+                        };
                         kernels::qwen4::pipe_q4_moe_verify_nax(
-                            gpu, false, canonical_moe_fmt(blk.w_down_exps.canon), m, 1,
+                            gpu, false, canonical_moe_fmt(blk.w_down_exps.canon), m, dn_splits,
                             &keep[blk.w_down_exps.ci], &keep[blk.w_down_exps.pi], &keep[i_exp_q8], &keep[i_exp_sa],
                             &keep[i_sslots], &keep[i_ttab], &keep[i_exp_rw], d,
                             &keep[i_exp_down], d,
