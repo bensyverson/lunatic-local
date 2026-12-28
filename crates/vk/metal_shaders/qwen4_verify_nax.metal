@@ -1135,6 +1135,7 @@ kernel void main0(
         first[tid] = uint(same_before == 0u && !dead);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup uint tg_tiles[1];
     if (tid < SLOTS) {
         uint tile = 0u, tiles = 0u;
         #pragma unroll 8
@@ -1149,14 +1150,30 @@ kernel void main0(
         }
         if (tid == 0u) {
             ttab[0] = tiles;
+            tg_tiles[0] = tiles;
             if (pc.a4 != 0u) {
-                grids[0] = pc.a4 & 0xFFFFu;
+                const uint gx_gu = pc.a4 & 0xFFFFu;
+                const uint gx_dn = pc.a4 >> 16u;
+                grids[0] = gx_gu;
                 grids[1] = tiles;
                 grids[2] = 1u;
-                grids[4] = pc.a4 >> 16u;
+                grids[4] = gx_dn;
                 grids[5] = tiles;
                 grids[6] = 1u;
+                if (pc.a1 != 0u) {
+                    grids[8] = (gx_gu + pc.a1) * tiles;
+                    grids[9] = 1u;
+                    grids[10] = 1u;
+                    grids[11] = 0u;
+                }
             }
+        }
+    }
+    if (pc.a1 != 0u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint n_zero = tg_tiles[0] * (1u + pc.a1);
+        for (uint i = tid; i < n_zero; i += 256u) {
+            grids[16u + i] = 0u;
         }
     }
 }

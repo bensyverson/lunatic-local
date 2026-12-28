@@ -1166,6 +1166,80 @@ pub fn pipe_q4_moe_verify_nax(
     verify_pipe(gpu, &bufs, 12, 64 * splits, &spec)
 }
 
+/// Push constants for `pipe_q4_moe_chained_verify_nax` (`qwen4_moe_chained_nax.metal`).
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PcQ4MoeChained {
+    pub n_ff: u32,
+    pub e: u32,
+    pub k_exp: u32,
+    pub polls: u32,
+}
+
+#[cfg(target_os = "macos")]
+fn moe_chained_blob() -> &'static [u8] {
+    static BLOB: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    BLOB.get_or_init(|| {
+        const SRC: &str = include_str!("../../vk/metal_shaders/qwen4_moe_chained_nax.metal");
+        let mut h = vec![0u8; 38];
+        h[0..4].copy_from_slice(b"LMTL");
+        h[4] = 15;
+        h[5] = 30;
+        h[6] = 1;
+        for i in 0..15 {
+            h[8 + i] = i as u8;
+        }
+        h.extend_from_slice(SRC.as_bytes());
+        h
+    })
+}
+
+/// Chained `gate + up + SwiGLU -> Q8_0 -> down` in a single indirect dispatch on Apple10+ (M5+, Metal 4).
+/// `dn_splits = 1` runs 4 SGs x 32 = 128 rows/TG (`D = e / 128`); `dn_splits = 2` runs 64 rows/TG (`D = e / 64`).
+/// `grids` must hold `16 + max_tiles * (1 + D)` u32 words (`grids[8..11]` = indirect 1D grid, `grids[16..]` = counters).
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_q4_moe_chained_verify_nax(
+    gpu: &Gpu,
+    fmt_gu: u32,
+    fmt_dn: u32,
+    m: u32,
+    dn_splits: u32,
+    g_codes: &Buf,
+    g_params: &Buf,
+    u_codes: &Buf,
+    u_params: &Buf,
+    d_codes: &Buf,
+    d_params: &Buf,
+    x_q8: &Buf,
+    x_sa: &Buf,
+    sorted_slots: &Buf,
+    tile_table: &Buf,
+    rw: &Buf,
+    exp_q8: &Buf,
+    exp_sa: &Buf,
+    exp_down: &Buf,
+    grids: &Buf,
+) -> Result<Pipe> {
+    anyhow::ensure!(
+        (1..=VERIFY_NAX_TOKENS).contains(&m) && matches!(dn_splits, 1 | 2) && verify_nax_ok(gpu),
+        "pipe_q4_moe_chained_verify_nax: m={m} dn_splits={dn_splits}"
+    );
+    #[cfg(target_os = "macos")]
+    {
+        let bufs = [
+            g_codes, g_params, u_codes, u_params, d_codes, d_params, x_q8, x_sa,
+            sorted_slots, tile_table, rw, exp_q8, exp_sa, exp_down, grids,
+        ];
+        let spec = [(0, fmt_gu), (1, fmt_dn), (2, m), (3, dn_splits)];
+        return gpu.new_pipe_sg(moe_chained_blob(), &bufs, 16, 128, &spec, 32);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (fmt_gu, fmt_dn, dn_splits, g_codes, g_params, u_codes, u_params, d_codes, d_params, x_q8, x_sa, sorted_slots, tile_table, rw, exp_q8, exp_sa, exp_down, grids);
+        anyhow::bail!("pipe_q4_moe_chained_verify_nax is macOS Apple10+ only")
+    }
+}
+
 /// A hyper-connection's Q8_0 up projection (`[4 n, 256]`) fused with `Q4_OP_HC_GATE_MIX_Q`. Push `q4_op_push(op, n, 256, 0, 0, 0, 1 / 4, 0)`, 128 threads (4 simdgroups, 1 per stream), `gx = n / 32`.
 #[allow(clippy::too_many_arguments)]
 pub fn pipe_q4_hc_mix_verify_nax(

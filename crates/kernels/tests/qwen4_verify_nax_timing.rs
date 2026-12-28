@@ -424,3 +424,79 @@ fn stateless_steps() {
         compare(&b, if full { "pass, all logits" } else { "pass, greedy" }, 1, &v.iter().map(|(n, s)| (n.as_str(), s)).collect::<Vec<_>>());
     }
 }
+
+#[test]
+#[ignore = "a benchmark"]
+fn moe_chained_ab() {
+    let Some(gpu) = Gpu::new().ok().filter(verify_nax_ok) else { return };
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let noise: Vec<u8> = (0..(32 << 20) + 4099).map(|_| (rnd(&mut seed) & 0x3B) as u8).collect();
+    let mut b = Bench { gpu, noise, bufs: Vec::new() };
+    let t = TOKENS;
+    let io = Io {
+        x: b.floats(t * 4 * E),
+        q8: b.random(t * 8 * E.max(8192)),
+        sa: b.floats(t * 8 * E / 8),
+        out: [0; 6].map(|_| b.floats(t * 12288)),
+        xn: b.floats(t * 4 * E),
+        res: b.floats(t * 4 * E),
+        inject: b.floats(t * 4),
+        norm: b.floats(4 * E),
+        down: b.floats(t * 8 * E),
+        rw: b.floats(t * 8),
+        slots: b.floats(t * 8),
+        tab: b.floats(1 + 3 * (t * 8).min(256)),
+        grids: b.words(&[0; 16 + 256 * 33]),
+        live: b.words(&[0xFFFF_FFFF; 16]),
+    };
+    let mut banks = |gate_up: Canonical, down: Canonical, n: usize| -> Vec<Experts> {
+        (0..n).map(|_| Experts { gate_up, down, w: [b.weights(gate_up, 512 * 256, E), b.weights(gate_up, 512 * 256, E), b.weights(down, E * 256, 512)] }).collect()
+    };
+    let banks = [banks(Iq4Xs, Q5K, 6), banks(Q4K, Q5K, 6), banks(Q5K, Q6K, 6)];
+    let cases = [(8usize, 29usize), (16, 42), (16, 51), (24, 68)];
+    let scores_of: Vec<Vec<usize>> = cases.iter().map(|&(m, n)| (0..6).map(|_| b.words(&logits(m, n, &mut seed))).collect()).collect();
+
+    let route_ch = |b: &Bench, m: usize, sc: usize, d_tiles: u32| -> Step {
+        let [l, w, s, t, g, r] = [sc, io.rw, io.slots, io.tab, io.grids, io.live].map(|i| b.b(i));
+        let pipe = if m > 8 { pipe_q4_route_verify_rows(&b.gpu, m as u32, l, w, s, t, g, r) } else { pipe_q4_route_verify(&b.gpu, m as u32, l, w, s, t, g) }.unwrap();
+        Step { pipe, push: q4_op_push(Q4_OP_ROUTE_VERIFY, 0, d_tiles, 0, 0, 16 | (32 << 16), 1.0, 0.0), grid: (1, 1), indirect: None, barrier: true }
+    };
+    let unfused = |b: &Bench, x: &Experts, m: usize, dn_splits: u32, sc: usize| -> Vec<Step> {
+        let [g, u, d] = x.w;
+        let r = route(b, &io, m, sc, true);
+        let gu = pipe_q4_moe_verify_nax(&b.gpu, true, canonical_moe_fmt(x.gate_up), m as u32, 2, b.b(g.0), b.b(g.1), b.b(io.q8), b.b(io.sa), b.b(io.slots), b.b(io.tab), b.b(u.0), b.b(u.1), b.b(io.out[1]), b.b(io.out[2])).unwrap();
+        let dn = pipe_q4_moe_verify_nax(&b.gpu, false, canonical_moe_fmt(x.down), m as u32, dn_splits, b.b(d.0), b.b(d.1), b.b(io.out[1]), b.b(io.out[2]), b.b(io.slots), b.b(io.tab), b.b(io.rw), b.b(io.rw), b.b(io.down), b.b(io.rw)).unwrap();
+        let pc = |mm: usize, kk: usize| bytemuck::bytes_of(&PcQ4MoeMm { m: mm as u32, k: kk as u32, k_exp: 8 }).to_vec();
+        vec![
+            r,
+            Step { pipe: gu, push: pc(512, E), grid: (0, 0), indirect: Some((io.grids, 0)), barrier: true },
+            Step { pipe: dn, push: pc(E, 512), grid: (0, 0), indirect: Some((io.grids, 16)), barrier: true },
+        ]
+    };
+    let chained = |b: &Bench, x: &Experts, m: usize, dn_splits: u32, polls: u32, sc: usize| -> Vec<Step> {
+        let [g, u, d] = x.w;
+        let d_tiles = if dn_splits == 1 { (E / 128) as u32 } else { (E / 64) as u32 };
+        let r = route_ch(b, m, sc, d_tiles);
+        let p = pipe_q4_moe_chained_verify_nax(
+            &b.gpu, canonical_moe_fmt(x.gate_up), canonical_moe_fmt(x.down), m as u32, dn_splits,
+            b.b(g.0), b.b(g.1), b.b(u.0), b.b(u.1), b.b(d.0), b.b(d.1),
+            b.b(io.q8), b.b(io.sa), b.b(io.slots), b.b(io.tab), b.b(io.rw),
+            b.b(io.out[1]), b.b(io.out[2]), b.b(io.down), b.b(io.grids),
+        ).unwrap();
+        let pc = PcQ4MoeChained { n_ff: 512, e: E as u32, k_exp: 8, polls };
+        vec![
+            r,
+            Step { pipe: p, push: bytemuck::bytes_of(&pc).to_vec(), grid: (0, 0), indirect: Some((io.grids, 32)), barrier: true },
+        ]
+    };
+
+    for (bi, name) in [(0, "IQ4_XS/Q5_K"), (1, "Q4_K/Q5_K"), (2, "Q5_K/Q6_K")] {
+        for (ci, &(m, nt)) in cases.iter().enumerate() {
+            let v_u1: Vec<Step> = (0..6).flat_map(|i| unfused(&b, &banks[bi][i], m, 1, scores_of[ci][i])).collect();
+            let v_u2: Vec<Step> = (0..6).flat_map(|i| unfused(&b, &banks[bi][i], m, 2, scores_of[ci][i])).collect();
+            let v_c1: Vec<Step> = (0..6).flat_map(|i| chained(&b, &banks[bi][i], m, 1, 256, scores_of[ci][i])).collect();
+            let v_c2: Vec<Step> = (0..6).flat_map(|i| chained(&b, &banks[bi][i], m, 2, 256, scores_of[ci][i])).collect();
+            compare(&b, &format!("{name} {m}/{nt}"), 6, &[("unfused_s1", &v_u1), ("unfused_s2", &v_u2), ("chain_d16", &v_c1), ("chain_d32", &v_c2)]);
+        }
+    }
+}

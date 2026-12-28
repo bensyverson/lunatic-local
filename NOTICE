@@ -14,16 +14,17 @@ redistributed with lunatic-local; download them from https://huggingface.co/nakl
 --------------------------------------------------------------------------------
 Splash (https://github.com/incoai/splash)
 
-crates/vk/metal_shaders/qwen4_verify_nax.metal and qwen4_prefill_nax.metal
-contain code adapted from Splash 1.9.1 (commit 4250b86) and Splash 1.9.2
-(commit 9b9c018), licensed under the Apache License, Version 2.0 (see LICENSE).
-It was changed to this project's weight layout, activation formats and expert
-tables. Source files, under runtime/metal/kernels:
+crates/vk/metal_shaders/qwen4_verify_nax.metal, qwen4_prefill_nax.metal and
+qwen4_moe_chained_nax.metal contain code adapted from Splash 1.9.1 (commit
+4250b86) and Splash 1.9.2 (commit 9b9c018), licensed under the Apache License,
+Version 2.0 (see LICENSE). It was changed to this project's weight layout,
+activation formats and expert tables. Source files, under runtime/metal/kernels:
   common/matmul_lanes.h
   common/gguf_matrix_tile.h
   common/moe_matrix_tile.h
   common/gdn_decode.h
   decode/linear_gguf_matrix.metal
+  shared/moe_gguf.metal
 
 crates/vk/metal_shaders/qwen4_gdn_nax.metal and qwen4_qsa_nax.metal contain
 code adapted from Splash 1.9.1 (commit 4250b86) and Splash 1.9.2 (commit

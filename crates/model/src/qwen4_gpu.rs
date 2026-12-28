@@ -2755,7 +2755,9 @@ impl Qwen4Gpu {
         let i_dedup = alloc_f32(&mut keep, gpu, 1 + m_cap * k_exp * (2 + m_cap))?;
         // Indirect dispatch arguments `[gx_gu, uniq, 1, 0, gx_dn, uniq, 1, 0]` written by `Q4_OP_ROUTER_TOP8`
         // so `w_gate_exps`, `w_up_exps`, and `w_down_exps` launch ZERO empty threadgroups at `M = 2, 4, 8`!
-        let i_moe_indirect = alloc_f32(&mut keep, gpu, 8)?;
+        let max_moe_tiles = (row_cap * k_exp).min(n_exp);
+        let d_tiles_max = (e / 64).max(1);
+        let i_moe_indirect = alloc_f32(&mut keep, gpu, 16 + max_moe_tiles * (1 + d_tiles_max))?;
         let i_exp_gate = alloc_f32(&mut keep, gpu, row_cap * k_exp * n_ff)?;
         let i_exp_up = alloc_f32(&mut keep, gpu, row_cap * k_exp * n_ff)?;
         let i_exp_q8 = alloc_bytes(&mut keep, gpu, (row_cap * k_exp * n_ff) as u64)?;
@@ -3375,6 +3377,14 @@ impl Qwen4Gpu {
                 let use_mm_ind = allow_moe_indirect && gx_gu <= 0xFFFF && gx_dn <= 0xFFFF;
                 let ind_arg = if use_mm_ind { gx_gu | (gx_dn << 16) } else { 0 };
                 let ind_target = if use_mm_ind { &keep[i_moe_indirect] } else { d };
+                let use_moe_chained = nax_moe
+                    && route_fused
+                    && use_mm_ind
+                    && n_ff % 256 == 0
+                    && e % 128 == 0
+                    && (e / 128) <= 64
+                    && blk.w_gate_exps.canon == blk.w_up_exps.canon
+                    && std::env::var("LUNATIC_NO_MOE_CHAINED").ok().as_deref() != Some("1");
                 if route_fused {
                     let b = [i_router, i_exp_rw, i_sslots, i_ttab].map(|i| &keep[i]);
                     let (p, a0) = if cuts.is_some() {
@@ -3389,7 +3399,8 @@ impl Qwen4Gpu {
                         )
                     };
                     let p = push_pipe(pipes, p);
-                    let push = q4_op_push(kernels::qwen4::Q4_OP_ROUTE_VERIFY, a0, 0, 0, 0, ind_arg, cfg.expert_weights_scale, 0.0);
+                    let a1 = if use_moe_chained { (e / 128) as u32 } else { 0 };
+                    let push = q4_op_push(kernels::qwen4::Q4_OP_ROUTE_VERIFY, a0, a1, 0, 0, ind_arg, cfg.expert_weights_scale, 0.0);
                     steps.push(q4_step(p, push, 1, 1, false)); // parallel with the shared expert's SwiGLU
                 } else {
                     let p_msort = push_pipe(
@@ -3407,76 +3418,115 @@ impl Qwen4Gpu {
                 let max_tiles = total_slots;
                 let ind_gu = use_mm_ind.then_some((i_moe_indirect, 0u64));
                 let ind_dn = use_mm_ind.then_some((i_moe_indirect, 16u64));
-                if can_fuse_gu || nax_moe {
-                    let p_gumm = if nax_moe {
+                if use_moe_chained {
+                    let d_tiles = (e / 128) as u32;
+                    let p_ch = push_pipe(
+                        pipes,
+                        kernels::qwen4::pipe_q4_moe_chained_verify_nax(
+                            gpu,
+                            canonical_moe_fmt(blk.w_gate_exps.canon),
+                            canonical_moe_fmt(blk.w_down_exps.canon),
+                            m,
+                            1,
+                            &keep[blk.w_gate_exps.ci],
+                            &keep[blk.w_gate_exps.pi],
+                            &keep[blk.w_up_exps.ci],
+                            &keep[blk.w_up_exps.pi],
+                            &keep[blk.w_down_exps.ci],
+                            &keep[blk.w_down_exps.pi],
+                            &keep[i_cur_q8],
+                            &keep[i_cur_sa],
+                            &keep[i_sslots],
+                            &keep[i_ttab],
+                            &keep[i_exp_rw],
+                            &keep[i_exp_q8],
+                            &keep[i_exp_sa],
+                            &keep[i_exp_down],
+                            &keep[i_moe_indirect],
+                        )?,
+                    );
+                    let pc_ch = kernels::qwen4::PcQ4MoeChained {
+                        n_ff: n_ff as u32,
+                        e: e as u32,
+                        k_exp: k_exp as u32,
+                        polls: 256,
+                    };
+                    let ind_ch = Some((i_moe_indirect, 32u64));
+                    steps.push(q4_step_indirect(p_ch, bytemuck::bytes_of(&pc_ch).to_vec(), (gx_gu + d_tiles) * max_tiles, 1, true, ind_ch));
+                    let (psd, pushsd, gsd, gsdy) = blk.w_sh_down.pipe_m(gpu, &keep, pipes, m, i_dummy, i_sh_q8, i_sh_sa, i_sh_down, qctx)?;
+                    steps.push(q4_step(psd, pushsd, gsd, gsdy, false));
+                } else {
+                    if can_fuse_gu || nax_moe {
+                        let p_gumm = if nax_moe {
+                            kernels::qwen4::pipe_q4_moe_verify_nax(
+                                gpu, true, canonical_moe_fmt(blk.w_gate_exps.canon), m, 2,
+                                &keep[blk.w_gate_exps.ci], &keep[blk.w_gate_exps.pi], &keep[i_cur_q8], &keep[i_cur_sa],
+                                &keep[i_sslots], &keep[i_ttab], &keep[blk.w_up_exps.ci], &keep[blk.w_up_exps.pi],
+                                &keep[i_exp_q8], &keep[i_exp_sa],
+                            )?
+                        } else {
+                            kernels::qwen4::pipe_q4_moe_gate_up_strided(
+                                gpu, canonical_moe_fmt(blk.w_gate_exps.canon), bn, 0, 0, false,
+                                &keep[blk.w_gate_exps.ci], &keep[blk.w_gate_exps.pi],
+                                &keep[blk.w_up_exps.ci], &keep[blk.w_up_exps.pi],
+                                &keep[i_cur_f16], &keep[i_sslots], &keep[i_ttab],
+                                &keep[i_exp_up], &keep[i_tab],
+                            )?
+                        };
+                        let p_gumm = push_pipe(pipes, p_gumm);
+                        let pc_gu = PcQ4MoeMm { m: n_ff as u32, k: e as u32, k_exp: k_exp as u32 };
+                        steps.push(q4_step_indirect(p_gumm, bytemuck::bytes_of(&pc_gu).to_vec(), gx_gu, max_tiles, true, ind_gu));
+                        let (psd, pushsd, gsd, gsdy) = blk.w_sh_down.pipe_m(gpu, &keep, pipes, m, i_dummy, i_sh_q8, i_sh_sa, i_sh_down, qctx)?;
+                        steps.push(q4_step(psd, pushsd, gsd, gsdy, false));
+                    } else {
+                        let p_gmm = push_pipe(
+                            pipes,
+                            pipe_q4_moe_mm_ws(
+                                gpu, 0, canonical_moe_fmt(blk.w_gate_exps.canon), bn, true,
+                                &keep[blk.w_gate_exps.ci], &keep[blk.w_gate_exps.pi],
+                                &keep[i_cur_f16], &keep[i_sslots], &keep[i_ttab],
+                                d, &keep[i_exp_gate], &keep[i_tab],
+                            )?,
+                        );
+                        let pc_g = PcQ4MoeMm { m: n_ff as u32, k: e as u32, k_exp: k_exp as u32 };
+                        steps.push(q4_step_indirect(p_gmm, bytemuck::bytes_of(&pc_g).to_vec(), gx_gu, max_tiles, true, ind_gu));
+                        // Shared-expert down overlaps the routed up/down matrix tiles.
+                        let (psd, pushsd, gsd, gsdy) = blk.w_sh_down.pipe_m(gpu, &keep, pipes, m, i_dummy, i_sh_q8, i_sh_sa, i_sh_down, qctx)?;
+                        steps.push(q4_step(psd, pushsd, gsd, gsdy, false));
+                        let p_umm = push_pipe(
+                            pipes,
+                            pipe_q4_moe_mm_ws(
+                                gpu, 1, canonical_moe_fmt(blk.w_up_exps.canon), bn, true,
+                                &keep[blk.w_up_exps.ci], &keep[blk.w_up_exps.pi],
+                                &keep[i_cur_f16], &keep[i_sslots], &keep[i_ttab],
+                                &keep[i_exp_gate], &keep[i_exp_up], &keep[i_tab],
+                            )?,
+                        );
+                        let pc_u = PcQ4MoeMm { m: n_ff as u32, k: e as u32, k_exp: k_exp as u32 };
+                        steps.push(q4_step_indirect(p_umm, bytemuck::bytes_of(&pc_u).to_vec(), gx_gu, max_tiles, true, ind_gu));
+                    }
+                    down_start = steps.len();
+                    let p_dmm = if nax_moe {
                         kernels::qwen4::pipe_q4_moe_verify_nax(
-                            gpu, true, canonical_moe_fmt(blk.w_gate_exps.canon), m, 2,
-                            &keep[blk.w_gate_exps.ci], &keep[blk.w_gate_exps.pi], &keep[i_cur_q8], &keep[i_cur_sa],
-                            &keep[i_sslots], &keep[i_ttab], &keep[blk.w_up_exps.ci], &keep[blk.w_up_exps.pi],
-                            &keep[i_exp_q8], &keep[i_exp_sa],
+                            gpu, false, canonical_moe_fmt(blk.w_down_exps.canon), m, 1,
+                            &keep[blk.w_down_exps.ci], &keep[blk.w_down_exps.pi], &keep[i_exp_q8], &keep[i_exp_sa],
+                            &keep[i_sslots], &keep[i_ttab], &keep[i_exp_rw], d,
+                            &keep[i_exp_down], d,
                         )?
                     } else {
-                        kernels::qwen4::pipe_q4_moe_gate_up_strided(
-                            gpu, canonical_moe_fmt(blk.w_gate_exps.canon), bn, 0, 0, false,
-                            &keep[blk.w_gate_exps.ci], &keep[blk.w_gate_exps.pi],
-                            &keep[blk.w_up_exps.ci], &keep[blk.w_up_exps.pi],
-                            &keep[i_cur_f16], &keep[i_sslots], &keep[i_ttab],
-                            &keep[i_exp_up], &keep[i_tab],
+                        pipe_q4_moe_mm_ws(
+                            gpu, 3, canonical_moe_fmt(blk.w_down_exps.canon), bn, false,
+                            &keep[blk.w_down_exps.ci], &keep[blk.w_down_exps.pi],
+                            &keep[i_exp_up], &keep[i_sslots], &keep[i_ttab],
+                            &keep[i_exp_rw], &keep[i_exp_down], &keep[i_tab],
                         )?
                     };
-                    let p_gumm = push_pipe(pipes, p_gumm);
-                    let pc_gu = PcQ4MoeMm { m: n_ff as u32, k: e as u32, k_exp: k_exp as u32 };
-                    steps.push(q4_step_indirect(p_gumm, bytemuck::bytes_of(&pc_gu).to_vec(), gx_gu, max_tiles, true, ind_gu));
-                    let (psd, pushsd, gsd, gsdy) = blk.w_sh_down.pipe_m(gpu, &keep, pipes, m, i_dummy, i_sh_q8, i_sh_sa, i_sh_down, qctx)?;
-                    steps.push(q4_step(psd, pushsd, gsd, gsdy, false));
-                } else {
-                    let p_gmm = push_pipe(
-                        pipes,
-                        pipe_q4_moe_mm_ws(
-                            gpu, 0, canonical_moe_fmt(blk.w_gate_exps.canon), bn, true,
-                            &keep[blk.w_gate_exps.ci], &keep[blk.w_gate_exps.pi],
-                            &keep[i_cur_f16], &keep[i_sslots], &keep[i_ttab],
-                            d, &keep[i_exp_gate], &keep[i_tab],
-                        )?,
-                    );
-                    let pc_g = PcQ4MoeMm { m: n_ff as u32, k: e as u32, k_exp: k_exp as u32 };
-                    steps.push(q4_step_indirect(p_gmm, bytemuck::bytes_of(&pc_g).to_vec(), gx_gu, max_tiles, true, ind_gu));
-                    // Shared-expert down overlaps the routed up/down matrix tiles.
-                    let (psd, pushsd, gsd, gsdy) = blk.w_sh_down.pipe_m(gpu, &keep, pipes, m, i_dummy, i_sh_q8, i_sh_sa, i_sh_down, qctx)?;
-                    steps.push(q4_step(psd, pushsd, gsd, gsdy, false));
-                    let p_umm = push_pipe(
-                        pipes,
-                        pipe_q4_moe_mm_ws(
-                            gpu, 1, canonical_moe_fmt(blk.w_up_exps.canon), bn, true,
-                            &keep[blk.w_up_exps.ci], &keep[blk.w_up_exps.pi],
-                            &keep[i_cur_f16], &keep[i_sslots], &keep[i_ttab],
-                            &keep[i_exp_gate], &keep[i_exp_up], &keep[i_tab],
-                        )?,
-                    );
-                    let pc_u = PcQ4MoeMm { m: n_ff as u32, k: e as u32, k_exp: k_exp as u32 };
-                    steps.push(q4_step_indirect(p_umm, bytemuck::bytes_of(&pc_u).to_vec(), gx_gu, max_tiles, true, ind_gu));
+                    let p_dmm = push_pipe(pipes, p_dmm);
+                    let pc_d = PcQ4MoeMm { m: e as u32, k: n_ff as u32, k_exp: k_exp as u32 };
+                    steps.push(q4_step_indirect(p_dmm, bytemuck::bytes_of(&pc_d).to_vec(), gx_dn, max_tiles, true, ind_dn));
                 }
-                down_start = steps.len();
-                let p_dmm = if nax_moe {
-                    kernels::qwen4::pipe_q4_moe_verify_nax(
-                        gpu, false, canonical_moe_fmt(blk.w_down_exps.canon), m, 1,
-                        &keep[blk.w_down_exps.ci], &keep[blk.w_down_exps.pi], &keep[i_exp_q8], &keep[i_exp_sa],
-                        &keep[i_sslots], &keep[i_ttab], &keep[i_exp_rw], d,
-                        &keep[i_exp_down], d,
-                    )?
-                } else {
-                    pipe_q4_moe_mm_ws(
-                        gpu, 3, canonical_moe_fmt(blk.w_down_exps.canon), bn, false,
-                        &keep[blk.w_down_exps.ci], &keep[blk.w_down_exps.pi],
-                        &keep[i_exp_up], &keep[i_sslots], &keep[i_ttab],
-                        &keep[i_exp_rw], &keep[i_exp_down], &keep[i_tab],
-                    )?
-                };
-                let p_dmm = push_pipe(pipes, p_dmm);
-                let pc_d = PcQ4MoeMm { m: e as u32, k: n_ff as u32, k_exp: k_exp as u32 };
-                steps.push(q4_step_indirect(p_dmm, bytemuck::bytes_of(&pc_d).to_vec(), gx_dn, max_tiles, true, ind_dn));
                 let combine_start = steps.len();
-                let _ = (combine_start, routed_start);
+                let _ = (combine_start, routed_start, down_start);
             } else {
                 let ind_gu = use_moe_ind.then_some((i_moe_indirect, 0u64));
                 let ind_dn = use_moe_ind.then_some((i_moe_indirect, 16u64));
