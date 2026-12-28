@@ -1343,7 +1343,6 @@ fn exact_verify(gpu: &Gpu) -> bool {
 const BANK_STEP: usize = 4096;
 /// Rows of headroom a growing bank gets beyond what it needs now, so a conversation grows every few turns, not each.
 const BANK_HEADROOM: usize = 8192;
-const PLE_LAZY_BANK_WORK_ROWS: usize = 32_768;
 
 fn full_banks() -> bool {
     matches!(std::env::var("QWEN4_FULL_BANKS").ok().as_deref(), Some("1") | Some("true"))
@@ -1353,23 +1352,16 @@ fn initial_bank_capacity(ctx: usize) -> usize {
     if full_banks() { ctx } else { BANK_STEP.min(ctx) & !3 }
 }
 
-/// Estimate KV cache GPU bytes for `PleTable` RAM-headroom sizing.
-/// On macOS with grow-on-demand prompt history banks (`lazy_banks`), extra banks start at
-/// `initial_bank_capacity` (4K rows) and grow lazily rather than pre-allocating `slots * ctx_aligned`;
-/// budget one live bank plus a 32K working slice per extra bank so 48 GiB Macs with Q4_K_M
-/// `--ctx 262144 --slots 3` use demand-paged `MADV_RANDOM` `mmap` while 16–36 GiB Macs and larger
-/// quants (Q5_K_M/Q6_K) stay in uncached `pread`.
-fn ple_est_kv_total_bytes(ctx_aligned: usize, est_kv_tok_bytes: u64, slots: usize, lazy_banks: bool) -> u64 {
+/// Conservative KV cache GPU byte budget for `PleTable` RAM-headroom sizing.
+/// Budgets full `ctx_aligned` capacity for the live cache plus every extra history bank even when
+/// macOS banks grow lazily: on 48 GiB UMA under `--ctx 262144 --slots 3`, letting `PleTable` switch
+/// to demand-paged `mmap` creates OS page-cache pressure against wired GPU weights and growing KV
+/// banks, whereas `F_NOCACHE` `pread` avoids page-cache contention.
+fn ple_est_kv_total_bytes(ctx_aligned: usize, est_kv_tok_bytes: u64, slots: usize) -> u64 {
     let extra_banks = if slots > 1 { slots as u64 } else { 1 };
-    if lazy_banks {
-        let live_bytes = (ctx_aligned as u64).saturating_mul(est_kv_tok_bytes);
-        let bank_rows = ctx_aligned.min(PLE_LAZY_BANK_WORK_ROWS).max(initial_bank_capacity(ctx_aligned)) as u64;
-        live_bytes.saturating_add(bank_rows.saturating_mul(est_kv_tok_bytes).saturating_mul(extra_banks))
-    } else {
-        (ctx_aligned as u64)
-            .saturating_mul(est_kv_tok_bytes)
-            .saturating_mul(1 + extra_banks)
-    }
+    (ctx_aligned as u64)
+        .saturating_mul(est_kv_tok_bytes)
+        .saturating_mul(1 + extra_banks)
 }
 
 fn grown_bank_capacity(need: usize, ctx: usize) -> usize {
@@ -1922,17 +1914,12 @@ fn qwen4_kv_fmt_selection_rules() {
 }
 
 #[test]
-fn ple_est_kv_total_bytes_models_lazy_macos_banks() {
+fn ple_est_kv_total_bytes_budgets_all_banks_conservatively() {
     // Qwen4-35B-A3B NVFP4 at 262K ctx: 10 QSA layers * 2 (K+V) * 2 KV heads * 144 B = 5,760 B/tok.
     let tok_b = 10u64 * 2 * 2 * 144;
-    let eager = ple_est_kv_total_bytes(262_144, tok_b, 3, false);
-    let lazy = ple_est_kv_total_bytes(262_144, tok_b, 3, true);
-    assert_eq!(eager, 262_144 * tok_b * 4);
-    assert_eq!(lazy, 262_144 * tok_b + 32_768 * tok_b * 3);
-    assert!(lazy < eager / 2);
-    // Short contexts (<= 32K) match eager since the working cap doesn't exceed ctx.
-    assert_eq!(ple_est_kv_total_bytes(4096, tok_b, 3, true), ple_est_kv_total_bytes(4096, tok_b, 3, false));
-    assert_eq!(ple_est_kv_total_bytes(32_768, tok_b, 1, true), ple_est_kv_total_bytes(32_768, tok_b, 1, false));
+    assert_eq!(ple_est_kv_total_bytes(262_144, tok_b, 3), 262_144 * tok_b * 4);
+    assert_eq!(ple_est_kv_total_bytes(262_144, tok_b, 1), 262_144 * tok_b * 2);
+    assert_eq!(ple_est_kv_total_bytes(4096, tok_b, 3), 4096 * tok_b * 4);
 }
 
 impl Qwen4Gpu {
@@ -2165,8 +2152,7 @@ impl Qwen4Gpu {
             let est_kv_head_bytes = kv_fmt.head_bytes(hd);
             let est_kv_tok_bytes = (n_qsa_total as u64)
                 .saturating_mul((2 * nkv * est_kv_head_bytes) as u64);
-            let lazy_banks = cfg!(target_os = "macos") && !full_banks();
-            let est_kv_total_bytes = ple_est_kv_total_bytes(ctx_aligned as usize, est_kv_tok_bytes, slots, lazy_banks);
+            let est_kv_total_bytes = ple_est_kv_total_bytes(ctx_aligned as usize, est_kv_tok_bytes, slots);
             #[cfg(target_os = "linux")]
             let est_moe_pool_bytes = if is_moe_streaming {
                 plan.and_then(|lp| lp.pool.as_ref())
@@ -4234,8 +4220,9 @@ impl Qwen4Gpu {
             None
         };
 
-        // Pre-record `ReplaySSM` state-only commit graph in 3 parallel waves (2 GPU barriers total
-        // instead of ~102 serial barriers), aliasing per-GDN-layer scratch inside `prefill.big2_buf()` (0 extra VRAM!).
+        // Pre-record `ReplaySSM` state-only commit graph in 2 parallel waves (1 GPU barrier when
+        // `SPEC_0 == 10` fuses conv + QK-norm, or 3 waves / 2 barriers otherwise), aliasing per-GDN-layer
+        // scratch inside `prefill.big2_buf()` (0 extra VRAM!).
         // When `m_cap > 8`, also record an `m_rep = 8` specialization (`cmd_replay_ssm_8`) so common DFlash-2
         // commits (`n_kept <= 8`) avoid the heavier `BATCH_M = 16` GDN delta-rule register footprint!
         let build_replay_cmd = |m_rep: u32, m_delta: u32, pipes: &mut Vec<Pipe>| -> Result<RecordedCmd> {
