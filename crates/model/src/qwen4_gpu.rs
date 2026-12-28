@@ -10663,7 +10663,11 @@ impl Qwen4Gpu {
             let burst_prop: Option<BurstProposal> = burst.propose(cur_tok, wide_fit_k);
             let use_burst = if let Some(ref bp) = burst_prop {
                 if self.dflash2.is_some() {
-                    let allow_wide = can_wide_burst && bp.from_prompt && bp.locked_cursor && bp.tokens.len() >= 11;
+                    let allow_wide = can_wide_burst
+                        && wide_fit_k > max_fit_k
+                        && bp.from_prompt
+                        && bp.locked_cursor
+                        && bp.tokens.len() > max_fit_k;
                     let sure_copy = bp.from_prompt
                         && bp.match_len >= 3
                         && !LookupAcceptance::needs_draft(
@@ -10704,9 +10708,10 @@ impl Qwen4Gpu {
                 }
                 let bp = burst_prop.as_ref().unwrap();
                 let allow_wide_here = can_wide_burst
+                    && wide_fit_k > max_fit_k
                     && bp.from_prompt
                     && (bp.locked_cursor || bp.from_prediction)
-                    && bp.tokens.len() >= 11;
+                    && bp.tokens.len() > max_fit_k;
                 let eff_k_lim = if allow_wide_here { wide_fit_k } else { max_fit_k };
                 drafts.extend_from_slice(&bp.tokens);
                 drafts.truncate(eff_k_lim);
@@ -10758,6 +10763,7 @@ impl Qwen4Gpu {
                         allow_tree_here,
                         burst_alt,
                         Some(&self.lookup_acceptance),
+                        !greedy,
                         stoch,
                         &mut df_tree,
                     )?
@@ -10794,6 +10800,7 @@ impl Qwen4Gpu {
                         allow_tree_here,
                         burst_alt,
                         Some(&self.lookup_acceptance),
+                        !greedy,
                         stoch,
                         &mut df_tree,
                     )?
@@ -11116,7 +11123,7 @@ impl Qwen4Gpu {
                 policy.set_acceptance(self.verify_budget.acceptance(!greedy));
             }
             if let Some(ref bp) = burst_prop {
-                if bp.match_len >= 3 {
+                if bp.match_len >= 3 && !bp.from_prediction {
                     if use_burst {
                         let n_ver = k.min(bp.tokens.len());
                         if n_ver > 0 {

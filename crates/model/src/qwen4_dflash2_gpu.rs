@@ -3903,7 +3903,7 @@ impl Qwen4DFlash2Gpu {
         out_tree: &mut Df2DraftTree,
     ) -> Result<f64> {
         self.finish_propose_tree_with_lookup(
-            gpu, pending, max_drafts, policy, verify_all, allow_tree, burst_alt, None, stoch, out_tree,
+            gpu, pending, max_drafts, policy, verify_all, allow_tree, burst_alt, None, false, stoch, out_tree,
         )
     }
 
@@ -3919,6 +3919,7 @@ impl Qwen4DFlash2Gpu {
         allow_tree: bool,
         burst_alt: Option<(&[u32], usize)>,
         lookup_acc: Option<&LookupAcceptance>,
+        lookup_sampled: bool,
         stoch: Option<(&SampleCfg, &mut Rng)>,
         out_tree: &mut Df2DraftTree,
     ) -> Result<f64> {
@@ -3954,6 +3955,7 @@ impl Qwen4DFlash2Gpu {
             allow_tree,
             burst_alt,
             lookup_acc,
+            lookup_sampled,
             stoch,
             out_tree,
         );
@@ -3980,7 +3982,7 @@ impl Qwen4DFlash2Gpu {
         out_tree: &mut Df2DraftTree,
     ) -> Result<f64> {
         self.propose_tree_with_commit_stoch_lookup(
-            gpu, anchor_tok, anchor_emb_f32, ctx_pos, pre_commit, max_drafts, policy, verify_all, allow_tree, burst_alt, None, stoch, out_tree,
+            gpu, anchor_tok, anchor_emb_f32, ctx_pos, pre_commit, max_drafts, policy, verify_all, allow_tree, burst_alt, None, false, stoch, out_tree,
         )
     }
 
@@ -3999,6 +4001,7 @@ impl Qwen4DFlash2Gpu {
         allow_tree: bool,
         burst_alt: Option<(&[u32], usize)>,
         lookup_acc: Option<&LookupAcceptance>,
+        lookup_sampled: bool,
         stoch: Option<(&SampleCfg, &mut Rng)>,
         out_tree: &mut Df2DraftTree,
     ) -> Result<f64> {
@@ -4045,6 +4048,7 @@ impl Qwen4DFlash2Gpu {
             allow_tree,
             burst_alt,
             lookup_acc,
+            lookup_sampled,
             stoch,
             out_tree,
         );
@@ -4162,11 +4166,12 @@ impl Qwen4DFlash2Gpu {
         allow_tree: bool,
         burst_alt: Option<(&[u32], usize)>,
         lookup_acc: Option<&LookupAcceptance>,
+        lookup_sampled: bool,
         stoch: Option<(&SampleCfg, &mut Rng)>,
         out_tree: &mut Df2DraftTree,
     ) {
         let Some((sample_cfg, draft_rng)) = stoch.filter(|(c, _)| c.temp > 0.0) else {
-            self.grow_tree(rows, lin_block, lin_probs, max_k, policy, verify_all, allow_tree, burst_alt, lookup_acc, false, out_tree);
+            self.grow_tree(rows, lin_block, lin_probs, max_k, policy, verify_all, allow_tree, burst_alt, lookup_acc, lookup_sampled, out_tree);
             return;
         };
 
@@ -4207,6 +4212,7 @@ impl Qwen4DFlash2Gpu {
 
         // Linear chain path (`!allow_tree || target_k <= 1`): stochastic chain with stored proposals.
         if !allow_tree || target_k <= 1 {
+            let mut on_chain = burst_alt.is_some();
             for step in 0..target_k {
                 let prop = &out_tree.proposals[step];
                 if prop.ids.is_empty() {
@@ -4214,7 +4220,21 @@ impl Qwen4DFlash2Gpu {
                 }
                 let tok = draw_from_probs(&prop.ids, &prop.probs, draft_rng);
                 let q_tok = prop.ids.iter().zip(&prop.probs).find(|&(&id, _)| id == tok).map_or(f32::NAN, |(_, &p)| p);
-                out_tree.push_with_meta(tok, step as u8, det_cum[step], det_raw[step], q_tok, 1.0);
+                let node_agree = if on_chain {
+                    if burst_alt.is_some_and(|(btoks, _)| btoks.get(step) == Some(&tok)) {
+                        Some(if prop.ids.first().copied() == Some(tok) {
+                            LookupAgreement::Top
+                        } else {
+                            LookupAgreement::Candidate
+                        })
+                    } else {
+                        on_chain = false;
+                        None
+                    }
+                } else {
+                    None
+                };
+                out_tree.push_with_meta_lookup(tok, step as u8, det_cum[step], det_raw[step], q_tok, 1.0, node_agree);
                 out_tree.is_deterministic.push(false);
                 let next_prop = if step + 1 < steps {
                     self.node_proposal(rows, tok, step + 1, sample_cfg, &mut pred_vec, &mut q_row, &mut succ_vec)
@@ -4631,21 +4651,32 @@ impl Qwen4DFlash2Gpu {
                     if !cands_out.iter().any(|c| c.parent == n_idx as u8 && c.tok == vt) {
                         if let Some(vk) = (0..eff_tk).find(|&k| step_sc[k].1 == vt) {
                             let p_raw = (exps[vk] * inv_sum).clamp(0.0, 1.0);
-                            let p_cal = policy.step_prob(p_raw, d).min(left);
-                            let p_pr = policy.prior_step_prob(p_raw, d).min(left_prior);
+                            let joins_chain = burst_match.is_some_and(|(bt, _, _, _)| vt == bt);
+                            let cap = if joins_chain { left + reserved } else { left };
+                            let est_cal = policy.step_prob(p_raw, d);
+                            let p_cal = if joins_chain { est_cal.max(reserved) } else { est_cal }.min(cap);
+                            let cap_pr = if joins_chain { left_prior + reserved_prior } else { left_prior };
+                            let est_pr = policy.prior_step_prob(p_raw, d);
+                            let p_pr = if joins_chain { est_pr.max(reserved_prior) } else { est_pr }.min(cap_pr);
                             if p_cal > 0.01 {
+                                let (b_next, b_agree) = if joins_chain {
+                                    burst_covered = true;
+                                    (burst_match.map(|(_, bn, _, _)| bn), burst_match.map(|(_, _, _, ag)| ag))
+                                } else {
+                                    (None, None)
+                                };
                                 let cal_cum = p_cal_cum * p_cal;
                                 cands_out.push(Cand {
                                     score: cal_cum.min(p_meta.score - 1e-5),
                                     cal_cum,
                                     raw_cum: p_meta.raw_cum * p_pr,
                                     node_raw_q: p_raw,
-                                    node_cap: left.clamp(0.0, 1.0),
+                                    node_cap: cap.clamp(0.0, 1.0),
                                     parent: n_idx as u8,
                                     tok: vt,
                                     on_vit: true,
-                                    burst_next: None,
-                                    lookup_agree: None,
+                                    burst_next: b_next,
+                                    lookup_agree: b_agree,
                                 });
                             }
                         }

@@ -1874,7 +1874,7 @@ impl Qwen4Gpu {
                 budget_batches.push((lane.sample.is_some(), part.tree.budget_labels(&path, bonus)));
             }
             if let Some(ref bp) = bursts[j] {
-                if bp.match_len >= 3 {
+                if bp.match_len >= 3 && !bp.from_prediction {
                     let out = part.tree.lookup_outcome(&bp.tokens, &path, bonus);
                     if !out.verified.is_empty() {
                         lookup_batches.push((lane.sample.is_some(), bp.match_len, out));
@@ -2147,8 +2147,19 @@ impl Qwen4Gpu {
                     }
                 })
                 .collect();
+            let picked_sampled: Vec<bool> = picked
+                .iter()
+                .map(|&j| l.lanes[running[j]].as_ref().unwrap().sample.is_some())
+                .collect();
             let mut grown: Vec<Df2DraftTree> = picked.iter().map(|&j| std::mem::take(&mut trees[j])).collect();
-            let secs = df2.finish_lanes_draft_with_lookup(gpu, pa.pend, &drafts, Some(&self.lookup_acceptance), &mut grown)?;
+            let secs = df2.finish_lanes_draft_with_lookup(
+                gpu,
+                pa.pend,
+                &drafts,
+                Some(&self.lookup_acceptance),
+                &picked_sampled,
+                &mut grown,
+            )?;
             for (j, tree) in picked.into_iter().zip(grown) {
                 trees[j] = tree;
             }
@@ -2184,8 +2195,20 @@ impl Qwen4Gpu {
                         }
                     })
                     .collect();
+                let picked_sampled: Vec<bool> = picked
+                    .iter()
+                    .map(|&j| l.lanes[running[j]].as_ref().unwrap().sample.is_some())
+                    .collect();
                 let mut grown: Vec<Df2DraftTree> = picked.iter().map(|&j| std::mem::take(&mut trees[j])).collect();
-                let secs = df2.lanes_commit_and_draft_with_lookup(gpu, &before, &commits, &drafts, Some(&self.lookup_acceptance), &mut grown)?;
+                let secs = df2.lanes_commit_and_draft_with_lookup(
+                    gpu,
+                    &before,
+                    &commits,
+                    &drafts,
+                    Some(&self.lookup_acceptance),
+                    &picked_sampled,
+                    &mut grown,
+                )?;
                 for (j, tree) in picked.into_iter().zip(grown) {
                     trees[j] = tree;
                 }

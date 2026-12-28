@@ -881,7 +881,9 @@ impl LookupAcceptance {
             let Some(child) = ((row + 1)..n).find(|&at| usize::from(tree_parents[at]) == row && tree_tokens[at] == tok) else {
                 break;
             };
-            let agree = node_agreements.get(child).copied().flatten().unwrap_or(LookupAgreement::Unknown);
+            let Some(agree) = node_agreements.get(child).copied().flatten() else {
+                break;
+            };
             outcome.verified.push(agree);
             if retained[depth] != tok {
                 break;
@@ -1930,5 +1932,10 @@ mod tests {
         let out2 = LookupAcceptance::tree_outcome(&[10, 30, 999], &tokens, &parents, &agrees, &[1, 3], 99);
         assert_eq!(out2.accepted, 2);
         assert_eq!(out2.verified, vec![LookupAgreement::Top, LookupAgreement::Candidate]);
+
+        // Untagged drafted nodes (`node_agreements[child] == None`) must NOT be silently promoted to `Unknown`.
+        let out_untagged = LookupAcceptance::tree_outcome(&[20], &tokens, &parents, &agrees, &[2], 99);
+        assert_eq!(out_untagged.accepted, 0);
+        assert!(out_untagged.verified.is_empty(), "untagged node must not be observed as Unknown: {out_untagged:?}");
     }
 }

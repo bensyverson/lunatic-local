@@ -760,7 +760,7 @@ impl Qwen4DFlash2Gpu {
         drafts: &[LaneDraft],
         trees: &mut [Df2DraftTree],
     ) -> Result<f64> {
-        self.finish_lanes_draft_with_lookup(gpu, pending, drafts, None, trees)
+        self.finish_lanes_draft_with_lookup(gpu, pending, drafts, None, &[], trees)
     }
 
     /// Like [`finish_lanes_draft`], using an online [`LookupAcceptance`] table for lookup branches.
@@ -770,6 +770,7 @@ impl Qwen4DFlash2Gpu {
         pending: PendingLanesDraft,
         drafts: &[LaneDraft],
         lookup_acc: Option<&LookupAcceptance>,
+        lookup_sampled: &[bool],
         trees: &mut [Df2DraftTree],
     ) -> Result<f64> {
         let secs = gpu.wait_cmd(pending.ticket)?;
@@ -779,18 +780,19 @@ impl Qwen4DFlash2Gpu {
             tree.clear_with_root(d.anchor_tok);
         }
         let mut active_trees: Vec<Option<&mut Df2DraftTree>> = trees.iter_mut().map(Some).collect();
-        let mut jobs: Vec<(usize, &LaneDraft, usize, &mut Df2DraftTree)> = Vec::with_capacity(pending.slot_to_job.len());
+        let mut jobs: Vec<(usize, &LaneDraft, usize, bool, &mut Df2DraftTree)> = Vec::with_capacity(pending.slot_to_job.len());
         for (s, &(idx, max_k)) in pending.slot_to_job.iter().enumerate() {
             ensure!(idx < drafts.len(), "PendingLanesDraft job index {idx} out of bounds for {} drafts", drafts.len());
             let tree = active_trees[idx].take().context("duplicate job index in PendingLanesDraft")?;
             let eff_k = max_k.min(drafts[idx].max_drafts);
             if eff_k > 0 {
-                jobs.push((s, &drafts[idx], eff_k, tree));
+                let sampled = lookup_sampled.get(idx).copied().unwrap_or_else(|| drafts[idx].stoch.is_some());
+                jobs.push((s, &drafts[idx], eff_k, sampled, tree));
             }
         }
 
         // Choosing the drafts takes the CPU about 0.06 ms a lane. Threads save overlap on 3 lanes.
-        let grow = &|(s, d, max_k, tree): (usize, &LaneDraft, usize, &mut Df2DraftTree)| -> Result<()> {
+        let grow = &|(s, d, max_k, sampled, tree): (usize, &LaneDraft, usize, bool, &mut Df2DraftTree)| -> Result<()> {
             let n = (self.cfg.block_size - 1) * self.cfg.selector_top_k;
             let n_h = self.cfg.block_size * self.cfg.selector_rank;
             let (mut top_vals, mut top_ids, mut sel_h) = (vec![0.0f32; n], vec![0u32; n], vec![0.0f32; n_h]);
@@ -802,7 +804,7 @@ impl Qwen4DFlash2Gpu {
             self.walk(rows, d.anchor_tok, &mut chain, Some(&mut probs));
             let mut drng = d.stoch.map(|(_, seed)| Rng::new(seed));
             let stoch = d.stoch.zip(drng.as_mut()).map(|((cfg, _), rng)| (cfg, rng));
-            self.grow_tree_with_stoch(rows, &chain, &probs, max_k, d.policy, d.verify_all, true, d.burst_alt, lookup_acc, stoch, tree);
+            self.grow_tree_with_stoch(rows, &chain, &probs, max_k, d.policy, d.verify_all, true, d.burst_alt, lookup_acc, sampled, stoch, tree);
             Ok(())
         };
         if jobs.len() <= 1 {
@@ -832,7 +834,7 @@ impl Qwen4DFlash2Gpu {
         drafts: &[LaneDraft],
         trees: &mut [Df2DraftTree],
     ) -> Result<f64> {
-        self.lanes_commit_and_draft_with_lookup(gpu, before, commits, drafts, None, trees)
+        self.lanes_commit_and_draft_with_lookup(gpu, before, commits, drafts, None, &[], trees)
     }
 
     /// Like [`lanes_commit_and_draft`], using an online [`LookupAcceptance`] table for lookup branches.
@@ -843,6 +845,7 @@ impl Qwen4DFlash2Gpu {
         commits: &[LaneCommit],
         drafts: &[LaneDraft],
         lookup_acc: Option<&LookupAcceptance>,
+        lookup_sampled: &[bool],
         trees: &mut [Df2DraftTree],
     ) -> Result<f64> {
         ensure!(drafts.len() == trees.len(), "{} drafts for {} trees", drafts.len(), trees.len());
@@ -857,7 +860,7 @@ impl Qwen4DFlash2Gpu {
             })
             .collect();
         let pending = self.submit_lanes_commit_and_draft_async(gpu, before, commits, &anchors)?;
-        self.finish_lanes_draft_with_lookup(gpu, pending, drafts, lookup_acc, trees)
+        self.finish_lanes_draft_with_lookup(gpu, pending, drafts, lookup_acc, lookup_sampled, trees)
     }
 
     /// Profile per-phase GPU microseconds of single-lane `cmd_propose`, single-lane `cmd_propose_commit[4]`,
