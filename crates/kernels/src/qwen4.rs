@@ -24,12 +24,14 @@ impl Qwen4KvFmt {
     }
 
     /// Number of `u32` words per KV head row of `hd` dimensions.
+    /// Note: quantized QSA shaders (`Q8` and `Nvfp4`) use fixed 8-warp (256-dim) row layouts
+    /// (`68` and `36` `u32` words respectively) regardless of `hd`.
     #[inline]
     pub const fn head_u32(self, hd: usize) -> usize {
         match self {
             Self::F16 => hd / 2,
-            Self::Q8 => 4 + hd / 4,
-            Self::Nvfp4 => 4 + hd / 8,
+            Self::Q8 => 68,
+            Self::Nvfp4 => 36,
         }
     }
 

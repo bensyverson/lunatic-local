@@ -647,3 +647,190 @@ fn nvfp4_qsa_decode_verify_nax_xmx_and_fallback_match_cpu() {
         assert!(got_nan[d].is_finite(), "expected finite value in block >=1 dim {d}, got {}", got_nan[d]);
     }
 }
+
+/// Probe: `QSA_OP_PREP` with `KV_FMT = Q8` on `hd = 128` must fit within `Qwen4KvFmt::Q8.head_bytes(128)`
+/// without overwriting guard bytes past the allocated KV cache!
+#[test]
+fn probe_q8_kv_hd128_no_oob_write() {
+    let Some(g) = try_gpu() else { return };
+    let (hd, nh, nkv, ctx) = (128usize, 8usize, 2usize, 4usize);
+    let head_b = Qwen4KvFmt::Q8.head_bytes(hd);
+    let kv_len = ctx * 2 * nkv * head_b;
+    let guard_len = 4096usize;
+    let b_q = upload(&g, &vec![0.5f32; nh * 2 * hd]);
+    let b_k = upload(&g, &vec![0.5f32; nkv * hd]);
+    let b_v = upload(&g, &vec![0.5f32; nkv * hd]);
+    let b_norms = upload(&g, &vec![1.0f32; 2 * hd]);
+    let b_qout = upload(&g, &vec![0.0f32; nh * hd]);
+    let b_gout = upload(&g, &vec![0.0f32; nh * hd]);
+    let b_kv = upload(&g, &vec![0xA5u8; kv_len + guard_len]);
+    let b_fr = upload(&g, &[ctx as u32 - 1, 0, 1, 1, 0, 0, 0, 0]);
+    let p = pipe_q4_qsa_kv(&g, QSA_OP_PREP, 1, Qwen4KvFmt::Q8, &b_q, &b_k, &b_v, &b_norms, &b_qout, &b_gout, &b_kv, &b_fr).unwrap();
+    let pc = PcQ4Qsa { op: QSA_OP_PREP, layer: 0, ctx: ctx as u32, n_head: nh as u32, n_kv: nkv as u32, hd: hd as u32, n_rot: 64, top_blk: 64, f0: EPS, f1: ROPE_BASE };
+    g.run_items(&[Item::Dispatch2(&p, bytemuck::bytes_of(&pc), (nh + nkv) as u32, 1, false)], 1).unwrap();
+    let got: Vec<u8> = read(&g, &b_kv, kv_len + guard_len);
+    let oob_bytes = got[kv_len..].iter().filter(|&&b| b != 0xA5).count();
+    assert_eq!(oob_bytes, 0, "QSA_OP_PREP Q8 hd=128 wrote {oob_bytes} bytes past head_bytes(128)={head_b} (kv_len={kv_len})");
+}
+
+/// Probe: NVFP4 `0x7F` NaN scale byte in a single block (block 0 only, blocks 1..15 finite)
+/// across ALL GPU readers (prefill NAX FP16, prefill 1-scale INT8, FA fallback, dec_xmx, qsa fallback),
+/// plus subnormal/zero/max scale bytes (`0x00`, `0x01`, `0x07`, `0x7E`).
+#[test]
+fn probe_nvfp4_all_readers_nan_and_extreme_scales() {
+    let Some(g) = try_gpu() else { return };
+    let head_b = Qwen4KvFmt::Nvfp4.head_bytes(HD);
+    let scale = 1.0f32 / (HD as f32).sqrt();
+
+    // 1. Subnormal (`0x01`, `0x07`), zero (`0x00`), and max (`0x7E`) scales across readers!
+    {
+        let (ctx, n) = (8usize, 4usize);
+        let rows = ctx * 2 * NKV;
+        let mut kv_raw = vec![0u8; rows * head_b];
+        let mut kv_f32 = vec![0.0f32; rows * HD];
+        for r in 0..rows {
+            let mut raw = [0u8; 144];
+            for b in 0..16 {
+                raw[b] = match (r + b) % 4 {
+                    0 => 0x00, // zero scale byte (fresh zero buffer)
+                    1 => 0x01, // smallest E4M3 subnormal (2^-9)
+                    2 => 0x07, // largest E4M3 subnormal (7 * 2^-9)
+                    _ => 0x7E, // max E4M3 normal (448.0 -> max value 2688.0)
+                };
+                for i in 0..8 {
+                    let lo = ((r + b + i) & 15) as u8;
+                    let hi = ((r + b + i + 3) & 15) as u8;
+                    raw[16 + b * 8 + i] = lo | (hi << 4);
+                }
+            }
+            let dec = decode_head_nvfp4(&raw);
+            kv_raw[r * head_b..(r + 1) * head_b].copy_from_slice(&raw);
+            kv_f32[r * HD..(r + 1) * HD].copy_from_slice(&dec);
+        }
+        // Keep Q tiny so Q*K doesn't overflow softmax exp even with 2688.0 keys.
+        let q = vec![1e-3f32; n * NH * HD];
+        let gate = vec![0.5f32; n * NH * HD];
+        let fr = [0u32, 0, 1, n as u32, 0, 0, 0, 0];
+
+        let mut cpu = vec![0.0f32; n * NH * HD];
+        for t in 0..n {
+            for h in 0..NH {
+                let kvh = h / 8;
+                let qv = &q[(t * NH + h) * HD..][..HD];
+                let mut scores = Vec::new();
+                let mut m = f32::NEG_INFINITY;
+                for kp in 0..=t {
+                    let kv = &kv_f32[(kp * 2 * NKV + kvh) * HD..][..HD];
+                    let s = qv.iter().zip(kv).map(|(a, b)| a * b).sum::<f32>() * scale;
+                    m = m.max(s);
+                    scores.push(s);
+                }
+                let sum: f32 = scores.iter().map(|&s| (s - m).exp()).sum();
+                let mut acc = [0.0f32; HD];
+                for (kp, &s) in scores.iter().enumerate() {
+                    let w = (s - m).exp() / sum;
+                    let vv = &kv_f32[(kp * 2 * NKV + NKV + kvh) * HD..][..HD];
+                    for d in 0..HD { acc[d] += w * vv[d]; }
+                }
+                let sig = 1.0 / (1.0 + (-0.5f32).exp());
+                for d in 0..HD { cpu[(t * NH + h) * HD + d] = acc[d] * sig; }
+            }
+        }
+
+        let (b_q, b_g, b_kv, b_f) = (upload(&g, &q), upload(&g, &gate), upload(&g, &kv_raw), upload(&g, &fr));
+        let b_l = upload(&g, &vec![0u32; LIST_STRIDE]);
+        let staged = g.alloc(qsa_nax_scratch(NKV, 1)).unwrap();
+        let out_nax = g.alloc_readback((n * NH * HD * 2) as u64).unwrap();
+        let out_fa = g.alloc_readback((n * NH * HD * 2) as u64).unwrap();
+        let pc = PcQ4QsaFaSparse { layer: 0, ctx: ctx as u32, n_head: NH as u32, n_kv: NKV as u32, n_tokens: n as u32, top_blk: 512, scale };
+        let pc_fa = PcQ4QsaFa { layer: 0, ctx: ctx as u32, n_head: NH as u32, n_kv: NKV as u32, n_tokens: n as u32, scale, mask_stride: 0, tmask_stride: 0 };
+        let [st, _, dn_nax] = pipe_q4_qsa_prefill_nax(&g, Qwen4KvFmt::Nvfp4, &b_q, &b_g, &b_kv, &out_nax, &b_f, &b_l, &staged).unwrap();
+        let fa = pipe_q4_qsa_fa_opt(&g, Qwen4KvFmt::Nvfp4, false, &b_q, &b_g, &b_kv, &out_fa, &b_f, &b_f, &b_f).unwrap();
+        g.run_items(&[
+            Item::Dispatch3(&st, bytemuck::bytes_of(&pc), 1, NKV as u32, 1, false),
+            Item::Dispatch3(&dn_nax, bytemuck::bytes_of(&pc), 1, NKV as u32, 1, true),
+            Item::Dispatch3(&fa, bytemuck::bytes_of(&pc_fa), 1, NH as u32, 1, false),
+        ], 1).unwrap();
+        let to_f32 = |b: &Buf| -> Vec<f32> {
+            read::<u16>(&g, b, n * NH * HD).into_iter().map(|bits| f16::from_bits(bits).to_f32()).collect()
+        };
+        let got_nax = to_f32(&out_nax);
+        let got_fa = to_f32(&out_fa);
+        assert!(got_nax.iter().all(|v| v.is_finite()), "qsa_nax non-finite on extreme scales");
+        assert!(got_fa.iter().all(|v| v.is_finite()), "qsa_fa non-finite on extreme scales");
+        let (cos_nax, rel_nax, _) = cosine_and_rel_rms(&got_nax, &cpu);
+        let (cos_fa, rel_fa, _) = cosine_and_rel_rms(&got_fa, &cpu);
+        assert!(cos_nax > 0.9999 && rel_nax < 5e-3, "qsa_nax extreme scales: cos={cos_nax} rel={rel_nax}");
+        assert!(cos_fa > 0.9999 && rel_fa < 5e-3, "qsa_fa extreme scales: cos={cos_fa} rel={rel_fa}");
+    }
+
+    // 2. NaN scale byte `0x7F` in V block 0 only (blocks 1..15 finite) across ALL readers!
+    {
+        let (ctx, n) = (4usize, 1usize);
+        let mut nan_kv = vec![0u8; ctx * 2 * NKV * head_b];
+        for r in 0..(ctx * 2 * NKV) {
+            let mut src = [0.5f32; HD];
+            if r == NKV { // pos 0, V head 0, block 0 -> NaN
+                src[3] = f32::NAN;
+            }
+            let enc = encode_head_nvfp4(&src);
+            nan_kv[r * head_b..(r + 1) * head_b].copy_from_slice(&enc);
+        }
+        let b_nkv = upload(&g, &nan_kv);
+        let b_q = upload(&g, &vec![0.5f32; NH * HD]);
+        let b_g = upload(&g, &vec![0.5f32; NH * HD]);
+        let b_sel = upload(&g, &[0u32; 64]);
+        let b_fr = upload(&g, &[0u32, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let b_l = upload(&g, &vec![0u32; LIST_STRIDE]);
+
+        // a) qsa_nax SPEC_0=1
+        let staged = g.alloc(qsa_nax_scratch(NKV, 1)).unwrap();
+        let out_nax = g.alloc_readback((NH * HD * 2) as u64).unwrap();
+        let pc_sp = PcQ4QsaFaSparse { layer: 0, ctx: ctx as u32, n_head: NH as u32, n_kv: NKV as u32, n_tokens: n as u32, top_blk: 64, scale };
+        let [st, _, dn_nax] = pipe_q4_qsa_prefill_nax(&g, Qwen4KvFmt::Nvfp4, &b_q, &b_g, &b_nkv, &out_nax, &b_fr, &b_l, &staged).unwrap();
+        // b) qsa_fa
+        let out_fa = g.alloc_readback((NH * HD * 2) as u64).unwrap();
+        let pc_fa = PcQ4QsaFa { layer: 0, ctx: ctx as u32, n_head: NH as u32, n_kv: NKV as u32, n_tokens: n as u32, scale, mask_stride: 0, tmask_stride: 0 };
+        let fa = pipe_q4_qsa_fa_opt(&g, Qwen4KvFmt::Nvfp4, false, &b_q, &b_g, &b_nkv, &out_fa, &b_fr, &b_fr, &b_fr).unwrap();
+        // c) dec_xmx
+        let o_xmx = upload(&g, &vec![0.0f32; NH * HD]);
+        let ml_xmx = upload(&g, &vec![0.0f32; NH * 2]);
+        let pc_dec = PcQ4QsaDecXmx { layer: 0, ctx: ctx as u32, n_head: NH as u32, n_kv: NKV as u32, top_blk: 64, split_k: 1, scale };
+        let p_xmx = pipe_q4_qsa_dec_xmx(&g, 0, Qwen4KvFmt::Nvfp4, &b_q, &b_nkv, &b_sel, &o_xmx, &ml_xmx, &b_fr).unwrap();
+        // d) 1-scale INT8 repacker (`SPEC_0 == 10`) — check `tok_sc` directly!
+        let kv1 = g.alloc_readback((NKV * 2080) as u64).unwrap();
+        let out_1s = g.alloc_readback((NH * HD * 2) as u64).unwrap();
+        let [repack, _, dn_1s] = pipe_q4_qsa_prefill_1scale_nax(&g, Qwen4KvFmt::Nvfp4, &kv1, &b_g, &b_nkv, &out_1s, &b_fr, &b_l, &staged).unwrap();
+
+        g.run_items(&[
+            Item::Dispatch3(&st, bytemuck::bytes_of(&pc_sp), 1, NKV as u32, 1, false),
+            Item::Dispatch3(&dn_nax, bytemuck::bytes_of(&pc_sp), 1, NKV as u32, 1, true),
+            Item::Dispatch3(&fa, bytemuck::bytes_of(&pc_fa), 1, NH as u32, 1, false),
+            Item::Dispatch2(&p_xmx, bytemuck::bytes_of(&pc_dec), 1, NKV as u32, false),
+            Item::Dispatch3(&repack, bytemuck::bytes_of(&pc_sp), 1, NKV as u32, 2, false),
+            Item::Dispatch3(&dn_1s, bytemuck::bytes_of(&pc_sp), NKV as u32, 1, 1, true),
+        ], 1).unwrap();
+
+        let got_nax: Vec<f32> = read::<u16>(&g, &out_nax, NH * HD).into_iter().map(|b| f16::from_bits(b).to_f32()).collect();
+        let got_fa: Vec<f32> = read::<u16>(&g, &out_fa, NH * HD).into_iter().map(|b| f16::from_bits(b).to_f32()).collect();
+        let got_xmx: Vec<f32> = read(&g, &o_xmx, NH * HD);
+        let got_1s: Vec<f32> = read::<u16>(&g, &out_1s, NH * HD).into_iter().map(|b| f16::from_bits(b).to_f32()).collect();
+        let kv1_bytes: Vec<u8> = read(&g, &kv1, NKV * 2080);
+        // sc_base for kvh=0, b=0, is_v=1 is `2 * NKV * 1 * 1024 + 0 * 32 + 16`
+        let v_sc_off = 2 * NKV * 1024 + 16;
+        let v_sc_tok0 = f32::from_le_bytes(kv1_bytes[v_sc_off..v_sc_off + 4].try_into().unwrap());
+        eprintln!(
+            "NaN block-0 probe: nax[0]={} fa[0]={} xmx[0]={} 1scale_v_sc={} 1scale_out[0]={}",
+            got_nax[0], got_fa[0], got_xmx[0], v_sc_tok0, got_1s[0]
+        );
+        for d in 0..16 {
+            // `dec_xmx` outputs FP32 partials directly (must preserve NaN); `qsa_nax`/`qsa_fa` apply a
+            // pre-existing `clamp(..., -65504, 65504)` epilogue which converts NaN -> -65504 (noted in review).
+            assert!(got_xmx[d].is_nan(), "dec_xmx dropped NaN at d={d}: {}", got_xmx[d]);
+        }
+        for d in 16..HD {
+            assert!(got_xmx[d].is_finite(), "dec_xmx polluted finite block at d={d}: {}", got_xmx[d]);
+        }
+        assert!(v_sc_tok0.is_nan(), "1-scale repacker SPEC_0=10 silently dropped NVFP4 0x7F NaN block into finite tok_sc={v_sc_tok0}!");
+    }
+}

@@ -978,6 +978,7 @@ kernel void main0(
         device const uchar* row = kv + ulong(pc.layer) * pc.ctx * slot + ulong(tok) * slot + ulong(is_v * pc.n_kv + kvh) * ROW;
 #if SPEC_1 == 2
         const uint sc_b = uint(row[lane >> 1u]);
+        const uint has_nan = simd_or(uint(sc_b == 0x7Fu));
         const float scaled = float(as_type<half>(ushort((sc_b & 0x7Fu) << 7u))) * 0x1p22f;
         const uint w = *reinterpret_cast<device const uint*>(row + 16u + lane * 4u);
         const ushort4 n0 = ushort4(ushort(w)) >> ushort4(0u, 4u, 8u, 12u);
@@ -994,7 +995,11 @@ kernel void main0(
         const float4 a0 = abs(x0), a1 = abs(x1);
         const float amax = simd_max(max(max(max(a0.x, a0.y), max(a0.z, a0.w)), max(max(a1.x, a1.y), max(a1.z, a1.w))));
         const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+#if SPEC_1 == 2
+        tok_sc = (has_nan != 0u) ? as_type<float>(0x7FC00000u) : (amax * (1.0f / 127.0f));
+#else
         tok_sc = amax * (1.0f / 127.0f);
+#endif
         char4 c0 = char4(clamp(int4(rint(x0 * inv)), -127, 127));
         char4 c1 = char4(clamp(int4(rint(x1 * inv)), -127, 127));
         q0 = as_type<uchar4>(c0) ^ ((is_v != 0u) ? uchar4(0x80u) : uchar4(0u));

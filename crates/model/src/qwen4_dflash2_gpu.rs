@@ -2582,6 +2582,7 @@ impl Qwen4DFlash2Gpu {
             let fused_lm_topk = enable_single_nax
                 && !metal_q8_lm
                 && bs32 == 8
+                && top_k == 16
                 && topk_parts > 0
                 && df2_nax::supported(gpu, lm_canon, sl_len as u32, h as u32);
             #[cfg(not(target_os = "macos"))]
@@ -4593,5 +4594,522 @@ impl Qwen4DFlash2Gpu {
         let built_k = out_tree.tokens.len() - 1;
         let best_take = if verify_all { built_k } else { policy.width(&out_tree.cum_probs[1..]) };
         out_tree.truncate(1 + best_take);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod df2_nax_probe_tests {
+    use super::df2_nax;
+    use anyhow::Result;
+    use half::f16;
+    use quant::Canonical;
+    use vk::{Gpu, Item};
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn f32_sym(&mut self, amp: f32) -> f32 {
+            (((self.next() >> 40) as f32 / ((1u32 << 23) as f32)) - 1.0) * amp
+        }
+    }
+
+    /// Encode FP32 `[M, K]` into canonical sidecar `(codes, params)` and decode exact dequantized FP32 reference.
+    fn encode_canonical(canon: Canonical, rows: usize, k: usize, w: &[f32]) -> (Vec<u8>, Vec<u8>, Vec<f32>) {
+        assert_eq!(w.len(), rows * k);
+        assert_eq!(k % 256, 0);
+        let blks = k / 256;
+        let mut codes = Vec::new();
+        let mut params = Vec::new();
+        let mut deq = vec![0.0f32; rows * k];
+        match canon {
+            Canonical::Bf16 => {
+                codes.reserve(rows * k * 2);
+                for (i, &v) in w.iter().enumerate() {
+                    let b = half::bf16::from_f32(v);
+                    codes.extend_from_slice(&b.to_bits().to_le_bytes());
+                    deq[i] = b.to_f32();
+                }
+                params.resize(16, 0);
+            }
+            Canonical::F16 => {
+                codes.reserve(rows * k * 2);
+                for (i, &v) in w.iter().enumerate() {
+                    let h = f16::from_f32(v);
+                    codes.extend_from_slice(&h.to_bits().to_le_bytes());
+                    deq[i] = h.to_f32();
+                }
+                params.resize(16, 0);
+            }
+            Canonical::F32 => {
+                codes.extend_from_slice(bytemuck::cast_slice(w));
+                deq.copy_from_slice(w);
+                params.resize(16, 0);
+            }
+            Canonical::Q8 => {
+                codes.reserve(rows * blks * 256);
+                params.reserve(rows * blks * 16);
+                for r in 0..rows {
+                    for b in 0..blks {
+                        for sb in 0..8 {
+                            let off = r * k + b * 256 + sb * 32;
+                            let amax = w[off..off + 32].iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+                            let d = f16::from_f32(amax / 127.0);
+                            let df = d.to_f32();
+                            params.extend_from_slice(&d.to_bits().to_le_bytes());
+                            let inv = if df > 0.0 { 1.0 / df } else { 0.0 };
+                            for e in 0..32 {
+                                let q = (w[off + e] * inv).round().clamp(-127.0, 127.0) as i8;
+                                codes.push(q as u8);
+                                deq[off + e] = f32::from(q) * df;
+                            }
+                        }
+                    }
+                }
+            }
+            Canonical::Q4K | Canonical::Q5K | Canonical::Q6K | Canonical::Iq4Xs => {
+                let mut ggml_row = Vec::new();
+                let mut row_c = Vec::new();
+                let mut row_p = Vec::new();
+                for r in 0..rows {
+                    ggml_row.clear();
+                    for b in 0..blks {
+                        let off = r * k + b * 256;
+                        match canon {
+                            Canonical::Q4K => {
+                                let d = f16::from_f32(0.02);
+                                let dmin = f16::from_f32(0.01);
+                                ggml_row.extend_from_slice(&d.to_bits().to_le_bytes());
+                                ggml_row.extend_from_slice(&dmin.to_bits().to_le_bytes());
+                                let mut sc_b = [0u8; 12];
+                                for j in 0..4 {
+                                    sc_b[j] = 10 + ((r + b + j) % 20) as u8;
+                                    sc_b[4 + j] = 5 + ((r + b + j) % 15) as u8;
+                                    sc_b[8 + j] = (12 + ((r + b + j) % 3)) as u8 | (((6 + (j % 4)) as u8) << 4);
+                                }
+                                ggml_row.extend_from_slice(&sc_b);
+                                for i in 0..128 {
+                                    let q0 = ((w[off + i].abs() * 10.0) as u8) & 0xF;
+                                    let q1 = ((w[off + 128 + i].abs() * 10.0) as u8) & 0xF;
+                                    ggml_row.push(q0 | (q1 << 4));
+                                }
+                            }
+                            Canonical::Q5K => {
+                                let d = f16::from_f32(0.01);
+                                let dmin = f16::from_f32(0.005);
+                                ggml_row.extend_from_slice(&d.to_bits().to_le_bytes());
+                                ggml_row.extend_from_slice(&dmin.to_bits().to_le_bytes());
+                                let mut sc_b = [0u8; 12];
+                                for j in 0..4 {
+                                    sc_b[j] = 8 + ((r + b + j) % 16) as u8;
+                                    sc_b[4 + j] = 4 + ((r + b + j) % 12) as u8;
+                                    sc_b[8 + j] = (9 + (j % 4)) as u8 | (((5 + (j % 4)) as u8) << 4);
+                                }
+                                ggml_row.extend_from_slice(&sc_b);
+                                for i in 0..32 { ggml_row.push(((r + b + i * 7) & 0xFF) as u8); }
+                                for i in 0..128 { ggml_row.push(((r * 3 + b + i * 11) & 0xFF) as u8); }
+                            }
+                            Canonical::Q6K => {
+                                for i in 0..128 { ggml_row.push(((r * 5 + b + i * 13) & 0xFF) as u8); }
+                                for i in 0..64 { ggml_row.push(((r * 3 + b + i * 17) & 0xFF) as u8); }
+                                for i in 0..16 { ggml_row.push((((r + b + i) % 25) as i8 - 12) as u8); }
+                                ggml_row.extend_from_slice(&f16::from_f32(0.004).to_bits().to_le_bytes());
+                            }
+                            Canonical::Iq4Xs => {
+                                ggml_row.extend_from_slice(&f16::from_f32(0.002).to_bits().to_le_bytes());
+                                ggml_row.extend_from_slice(&(((r + b) as u16) & 0xFFFF).to_le_bytes());
+                                for i in 0..4 { ggml_row.push(((r * 7 + b + i * 19) & 0xFF) as u8); }
+                                for i in 0..128 { ggml_row.push(((r * 11 + b + i * 23) & 0xFF) as u8); }
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    quant::dequant_row(canon, &ggml_row, &mut deq[r * k..(r + 1) * k]);
+                    let blk_bytes = canon.block_bytes() as usize;
+                    let segs = quant::segments(canon);
+                    row_c.clear();
+                    row_p.clear();
+                    for blk in ggml_row.chunks_exact(blk_bytes) {
+                        for &(stream, off, len) in segs {
+                            let s = &blk[off as usize..(off + len) as usize];
+                            if stream == quant::STREAM_CODES {
+                                row_c.extend_from_slice(s);
+                            } else {
+                                row_p.extend_from_slice(s);
+                            }
+                        }
+                    }
+                    codes.extend_from_slice(&row_c);
+                    params.extend_from_slice(&row_p);
+                }
+            }
+            _ => unreachable!(),
+        }
+        (codes, params, deq)
+    }
+
+    #[test]
+    fn probe_df2_nax_all_formats_heights_and_tails() -> Result<()> {
+        let Ok(gpu) = Gpu::new() else { return Ok(()) };
+        if !df2_nax::ok(&gpu) {
+            eprintln!("SKIPPING: no M5+ df2_nax GPU");
+            return Ok(());
+        }
+        let mut rng = Rng(0xDF2_0001_2026);
+        let k = 512usize;
+        let formats = [
+            Canonical::Iq4Xs,
+            Canonical::Q4K,
+            Canonical::Q5K,
+            Canonical::Q6K,
+            Canonical::Q8,
+            Canonical::Bf16,
+            Canonical::F16,
+            Canonical::F32,
+        ];
+        let dummy = gpu.alloc(16)?;
+
+        // 1. Test KIND 0 (pipe_mm) across ALL 8 formats, M=50 (non-multiple of 32!), N=7/14/21/28, SPLITS=4/8!
+        for &canon in &formats {
+            for &(m, n, splits, out_f16) in &[(64usize, 7usize, 8u32, false), (50, 14, 4, true), (50, 21, 8, false), (64, 28, 8, false)] {
+                let height = df2_nax::height_for(&gpu, n as u32);
+                let w_raw: Vec<f32> = (0..m * k).map(|_| rng.f32_sym(0.5)).collect();
+                let (codes, params, w_deq) = encode_canonical(canon, m, k, &w_raw);
+                let mut x_f16 = vec![0u16; height as usize * k];
+                let mut x_f32 = vec![0.0f32; n * k];
+                for i in 0..n * k {
+                    let h = f16::from_f32(rng.f32_sym(0.8));
+                    x_f16[i] = h.to_bits();
+                    x_f32[i] = h.to_f32();
+                }
+
+                let b_c = gpu.alloc(codes.len().max(16) as u64)?;
+                gpu.write_buf(&b_c, &codes)?;
+                let b_p = gpu.alloc(params.len().max(16) as u64)?;
+                gpu.write_buf(&b_p, &params)?;
+                let b_x = gpu.alloc((x_f16.len() * 2) as u64)?;
+                gpu.write_buf(&b_x, bytemuck::cast_slice(&x_f16))?;
+                let out_bytes = (n * m * if out_f16 { 2 } else { 4 }) as u64;
+                let b_out = gpu.alloc_readback(out_bytes)?;
+
+                let pipe = df2_nax::pipe_mm(&gpu, canon, height, splits, out_f16, &b_c, &b_p, &b_x, &b_out, &dummy)?;
+                let pc = df2_nax::PcDf2Nax::new(m as u32, n as u32, k as u32, 0, 0);
+                gpu.run_items(&[Item::Dispatch3(&pipe, bytemuck::bytes_of(&pc), (m as u32).div_ceil(32), 1, 1, false)], 1)?;
+
+                let got: Vec<f32> = if out_f16 {
+                    let mut raw = vec![0u16; n * m];
+                    gpu.read_buf(&b_out, bytemuck::cast_slice_mut(&mut raw))?;
+                    raw.into_iter().map(|b| f16::from_bits(b).to_f32()).collect()
+                } else {
+                    let mut raw = vec![0.0f32; n * m];
+                    gpu.read_buf(&b_out, bytemuck::cast_slice_mut(&mut raw))?;
+                    raw
+                };
+                let mut max_err = 0.0f32;
+                let mut max_ref = 0.0f32;
+                for r in 0..n {
+                    for c in 0..m {
+                        let mut acc = 0.0f32;
+                        for j in 0..k { acc += x_f32[r * k + j] * w_deq[c * k + j]; }
+                        let exp_v = if out_f16 { f16::from_f32(acc.clamp(-65504.0, 65504.0)).to_f32() } else { acc };
+                        max_err = max_err.max((got[r * m + c] - exp_v).abs());
+                        max_ref = max_ref.max(exp_v.abs());
+                    }
+                }
+                let rel = max_err / max_ref.max(1.0);
+                if m == 64 && n == 7 {
+                    eprintln!("KIND 0 {canon:?} h={height:2} splits={splits} f16={out_f16}: max_err={max_err:.5} max_ref={max_ref:.2} rel={rel:.6}");
+                }
+                let tol = if out_f16 { 5e-3 } else { 2e-3 };
+                assert!(rel < tol, "KIND 0 {canon:?} m={m} n={n} h={height} splits={splits} f16={out_f16}: max_err={max_err} max_ref={max_ref} rel={rel}");
+            }
+        }
+
+        // 2. Test KIND 1 (pipe_gate_up_swiglu) across ALL 8 formats with M=50, N=7!
+        for &canon in &formats {
+            let (m, n) = (50usize, 7usize);
+            let height = df2_nax::height_for(&gpu, n as u32);
+            let wg: Vec<f32> = (0..m * k).map(|_| rng.f32_sym(0.4)).collect();
+            let wu: Vec<f32> = (0..m * k).map(|_| rng.f32_sym(0.4)).collect();
+            let (gc, gp, gd) = encode_canonical(canon, m, k, &wg);
+            let (uc, up, ud) = encode_canonical(canon, m, k, &wu);
+            let mut x_f16 = vec![0u16; height as usize * k];
+            let mut x_f32 = vec![0.0f32; n * k];
+            for i in 0..n * k {
+                let h = f16::from_f32(rng.f32_sym(0.5));
+                x_f16[i] = h.to_bits();
+                x_f32[i] = h.to_f32();
+            }
+            let (b_gc, b_gp) = (gpu.alloc(gc.len().max(16) as u64)?, gpu.alloc(gp.len().max(16) as u64)?);
+            let (b_uc, b_up) = (gpu.alloc(uc.len().max(16) as u64)?, gpu.alloc(up.len().max(16) as u64)?);
+            gpu.write_buf(&b_gc, &gc)?; gpu.write_buf(&b_gp, &gp)?;
+            gpu.write_buf(&b_uc, &uc)?; gpu.write_buf(&b_up, &up)?;
+            let b_x = gpu.alloc((x_f16.len() * 2) as u64)?;
+            gpu.write_buf(&b_x, bytemuck::cast_slice(&x_f16))?;
+            let b_out = gpu.alloc_readback((n * m * 2) as u64)?;
+            let pipe = df2_nax::pipe_gate_up_swiglu(&gpu, canon, height, &b_gc, &b_gp, &b_uc, &b_up, &b_x, &b_out, &dummy)?;
+            let pc = df2_nax::PcDf2Nax::new(m as u32, n as u32, k as u32, 0, 0);
+            gpu.run_items(&[Item::Dispatch3(&pipe, bytemuck::bytes_of(&pc), (m as u32).div_ceil(32), 1, 1, false)], 1)?;
+            let mut raw = vec![0u16; n * m];
+            gpu.read_buf(&b_out, bytemuck::cast_slice_mut(&mut raw))?;
+            let mut max_err = 0.0f32;
+            let mut max_ref = 0.0f32;
+            for r in 0..n {
+                for c in 0..m {
+                    let mut g_v = 0.0f32;
+                    let mut u_v = 0.0f32;
+                    for j in 0..k {
+                        g_v += x_f32[r * k + j] * gd[c * k + j];
+                        u_v += x_f32[r * k + j] * ud[c * k + j];
+                    }
+                    let exp_v = f16::from_f32(((g_v / (1.0 + (-g_v).exp())) * u_v).clamp(-65504.0, 65504.0)).to_f32();
+                    let got_v = f16::from_bits(raw[r * m + c]).to_f32();
+                    max_err = max_err.max((got_v - exp_v).abs());
+                    max_ref = max_ref.max(exp_v.abs());
+                }
+            }
+            let rel = max_err / max_ref.max(1.0);
+            eprintln!("KIND 1 {canon:?} m={m} n={n} h={height}: max_err={max_err:.5} max_ref={max_ref:.2} rel={rel:.6}");
+            assert!(rel < 5e-3, "KIND 1 {canon:?}: max_err={max_err} max_ref={max_ref} rel={rel}");
+        }
+
+        // 3. Test KIND 2 (pipe_lm_topk) with non-multiple-of-32 vocab=4113, ties across tiles, Q4K/Q6K/BF16!
+        for &canon in &[Canonical::Q4K, Canonical::Q6K, Canonical::Bf16] {
+            let (vocab, n, n_parts) = (4113usize, 7usize, 32u32);
+            let height = df2_nax::height_for(&gpu, n as u32);
+            let mut w_raw: Vec<f32> = (0..vocab * k).map(|_| rng.f32_sym(0.15)).collect();
+            if canon == Canonical::Bf16 {
+                for j in 0..k {
+                    w_raw[5 * k + j] = 0.25;
+                    w_raw[4100 * k + j] = 0.25;
+                }
+            }
+            let (codes, params, w_deq) = encode_canonical(canon, vocab, k, &w_raw);
+            let mut x_f16 = vec![0u16; height as usize * k];
+            let mut x_f32 = vec![0.0f32; n * k];
+            for r in 0..n {
+                for j in 0..k {
+                    let h = f16::from_f32(if r == 0 { 0.5 } else { rng.f32_sym(0.8) });
+                    x_f16[r * k + j] = h.to_bits();
+                    x_f32[r * k + j] = h.to_f32();
+                }
+            }
+            let b_c = gpu.alloc(codes.len().max(16) as u64)?;
+            gpu.write_buf(&b_c, &codes)?;
+            let b_p = gpu.alloc(params.len().max(16) as u64)?;
+            gpu.write_buf(&b_p, &params)?;
+            let b_x = gpu.alloc((x_f16.len() * 2) as u64)?;
+            gpu.write_buf(&b_x, bytemuck::cast_slice(&x_f16))?;
+            let b_pv = gpu.alloc_readback((n * n_parts as usize * 16 * 4) as u64)?;
+            let b_pi = gpu.alloc_readback((n * n_parts as usize * 16 * 4) as u64)?;
+
+            let pipe = df2_nax::pipe_lm_topk(&gpu, canon, height, 4, &b_c, &b_p, &b_x, &b_pv, &b_pi, &dummy)?;
+            let pc = df2_nax::PcDf2Nax::new(vocab as u32, n as u32, k as u32, n_parts, n as u32);
+            gpu.run_items(&[Item::Dispatch3(&pipe, bytemuck::bytes_of(&pc), n_parts, 1, 1, false)], 1)?;
+
+            let mut pv = vec![0.0f32; n * n_parts as usize * 16];
+            let mut pi = vec![0u32; n * n_parts as usize * 16];
+            gpu.read_buf(&b_pv, bytemuck::cast_slice_mut(&mut pv))?;
+            gpu.read_buf(&b_pi, bytemuck::cast_slice_mut(&mut pi))?;
+
+            for r in 0..n {
+                let mut merged: Vec<(u32, f32)> = Vec::new();
+                for p in 0..n_parts as usize {
+                    for j in 0..16 {
+                        let idx = (r * n_parts as usize + p) * 16 + j;
+                        if pi[idx] != u32::MAX {
+                            assert!(pi[idx] < vocab as u32, "OOB token id {} >= {vocab}", pi[idx]);
+                            merged.push((pi[idx], pv[idx]));
+                        }
+                    }
+                }
+                merged.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let mut ids_only: Vec<u32> = merged.iter().map(|x| x.0).collect();
+                ids_only.sort_unstable();
+                let before = ids_only.len();
+                ids_only.dedup();
+                assert_eq!(ids_only.len(), before, "duplicate token IDs across partitions in KIND 2 ({canon:?} r={r})");
+
+                let mut full: Vec<(u32, f32)> = (0..vocab)
+                    .map(|c| {
+                        let mut acc = 0.0f32;
+                        for j in 0..k { acc += x_f32[r * k + j] * w_deq[c * k + j]; }
+                        (c as u32, acc)
+                    })
+                    .collect();
+                full.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                assert_eq!(merged[0].0, full[0].0, "KIND 2 top-1 mismatch {canon:?} r={r}: got {:?} want {:?}", merged[0], full[0]);
+                assert!((merged[0].1 - full[0].1).abs() < 0.02, "KIND 2 top-1 val diff {canon:?} r={r}");
+            }
+        }
+
+        // 4. Test KIND 2 (pipe_lm_topk) with NaN activation row: must terminate cleanly (no GPU hang!) and ignore NaN logits.
+        {
+            let (vocab, n, n_parts) = (128usize, 2usize, 2u32);
+            let height = 8u32;
+            let w_raw = vec![0.25f32; vocab * k];
+            let (codes, params, _) = encode_canonical(Canonical::F16, vocab, k, &w_raw);
+            let mut x_f16 = vec![f16::from_f32(0.5).to_bits(); height as usize * k];
+            // Row 0 contains NaN -> all 32 lanes of every tile produce NaN!
+            x_f16[0] = f16::NAN.to_bits();
+            let b_c = gpu.alloc(codes.len() as u64)?; gpu.write_buf(&b_c, &codes)?;
+            let b_p = gpu.alloc(params.len() as u64)?; gpu.write_buf(&b_p, &params)?;
+            let b_x = gpu.alloc((x_f16.len() * 2) as u64)?; gpu.write_buf(&b_x, bytemuck::cast_slice(&x_f16))?;
+            let b_pv = gpu.alloc_readback((n * n_parts as usize * 16 * 4) as u64)?;
+            let b_pi = gpu.alloc_readback((n * n_parts as usize * 16 * 4) as u64)?;
+            let pipe = df2_nax::pipe_lm_topk(&gpu, Canonical::F16, height, 4, &b_c, &b_p, &b_x, &b_pv, &b_pi, &dummy)?;
+            let pc = df2_nax::PcDf2Nax::new(vocab as u32, n as u32, k as u32, n_parts, n as u32);
+            gpu.run_items(&[Item::Dispatch3(&pipe, bytemuck::bytes_of(&pc), n_parts, 1, 1, false)], 1)?;
+            let mut pi = vec![0u32; n * n_parts as usize * 16];
+            gpu.read_buf(&b_pi, bytemuck::cast_slice_mut(&mut pi))?;
+            // Row 0 (all NaN) emits empty sentinel 0xFFFFFFFF; Row 1 (finite) still finds valid IDs!
+            assert!(pi[..n_parts as usize * 16].iter().all(|&id| id == u32::MAX), "NaN row should emit sentinel IDs");
+            assert!(pi[n_parts as usize * 16..].iter().any(|&id| id < vocab as u32), "finite row 1 should still produce valid top-k");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn probe_df2_nax_ring_split_wrap_and_conv() -> Result<()> {
+        let Ok(gpu) = Gpu::new() else { return Ok(()) };
+        if !df2_nax::ok(&gpu) {
+            eprintln!("SKIPPING: no M5+ df2_nax GPU");
+            return Ok(());
+        }
+        let mut rng = Rng(0xDF2_6780_2026);
+        let dummy = gpu.alloc(16)?;
+
+        // Test KIND 6 + KIND 7 ring split-K attention across wrap-around boundaries & causal/noncausal!
+        let (nh, nkv, hd, bs, win) = (8usize, 2usize, 128usize, 8usize, 128usize);
+        let q_groups = (nkv * ((nh / nkv) / 4)) as u32;
+        let q: Vec<f32> = (0..bs * nh * hd).map(|_| rng.f32_sym(0.5)).collect();
+        let k_ring_f16: Vec<u16> = (0..win * nkv * hd).map(|_| f16::from_f32(rng.f32_sym(0.5)).to_bits()).collect();
+        let v_ring_f16: Vec<u16> = (0..win * nkv * hd).map(|_| f16::from_f32(rng.f32_sym(0.5)).to_bits()).collect();
+        let noise_f16: Vec<u16> = (0..2 * bs * nkv * hd).map(|_| f16::from_f32(rng.f32_sym(0.5)).to_bits()).collect();
+
+        let b_q = gpu.alloc((q.len() * 4) as u64)?; gpu.write_buf(&b_q, bytemuck::cast_slice(&q))?;
+        let b_kr = gpu.alloc((k_ring_f16.len() * 2) as u64)?; gpu.write_buf(&b_kr, bytemuck::cast_slice(&k_ring_f16))?;
+        let b_vr = gpu.alloc((v_ring_f16.len() * 2) as u64)?; gpu.write_buf(&b_vr, bytemuck::cast_slice(&v_ring_f16))?;
+        let b_ns = gpu.alloc((noise_f16.len() * 2) as u64)?; gpu.write_buf(&b_ns, bytemuck::cast_slice(&noise_f16))?;
+        let b_fr = gpu.alloc(16)?;
+        let b_out = gpu.alloc_readback((bs * nh * hd * 2) as u64)?;
+
+        for &splits in &[1u32, 4, 8] {
+            let b_part = gpu.alloc((df2_nax::ring_partial_floats(nh, nkv, splits) * 4) as u64)?;
+            let p_sp = df2_nax::pipe_ring_split(&gpu, &b_q, &b_kr, &b_vr, &b_ns, &b_part, &b_fr, &dummy)?;
+            let p_rd = df2_nax::pipe_ring_reduce(&gpu, &b_part, &b_out, &dummy)?;
+            for &noncausal in &[false, true] {
+                for &ctx_len in &[0usize, 1, 7, 63, 64, 65, 127, 128, 129, 191, 192, 193, 300] {
+                    gpu.write_buf(&b_fr, bytemuck::cast_slice(&[ctx_len as u32, 0, 0, 0]))?;
+                    let pc = df2_nax::PcDf2Nax {
+                        m: nh as u32, n: nkv as u32, k: win as u32, a3: bs as u32, a4: splits,
+                        f0: if noncausal { 1.0 } else { 0.0 }, f1: 0.0,
+                    };
+                    gpu.run_items(&[
+                        Item::Dispatch3(&p_sp, bytemuck::bytes_of(&pc), q_groups, splits, 1, false),
+                        Item::Dispatch3(&p_rd, bytemuck::bytes_of(&pc), q_groups, 1, 1, true),
+                    ], 1)?;
+                    let mut raw = vec![0u16; bs * nh * hd];
+                    gpu.read_buf(&b_out, bytemuck::cast_slice_mut(&mut raw))?;
+
+                    let scale = 1.0f32 / (hd as f32).sqrt();
+                    let mut max_err = 0.0f32;
+                    for r in 0..bs {
+                        let q_pos = ctx_len + r;
+                        let win_lo = (q_pos + 1).saturating_sub(win);
+                        for qh in 0..nh {
+                            let kh = qh / (nh / nkv);
+                            let qv = &q[(r * nh + qh) * hd..][..hd];
+                            let mut scores = Vec::new();
+                            let mut vals: Vec<Vec<f32>> = Vec::new();
+                            for p in win_lo..ctx_len {
+                                let sl = p % win;
+                                let off = (sl * nkv + kh) * hd;
+                                let s: f32 = (0..hd).map(|d| qv[d] * f16::from_bits(k_ring_f16[off + d]).to_f32()).sum::<f32>() * scale;
+                                scores.push(s);
+                                vals.push((0..hd).map(|d| f16::from_bits(v_ring_f16[off + d]).to_f32()).collect());
+                            }
+                            let vis = if noncausal { bs } else { r + 1 };
+                            for j in 0..vis {
+                                let off = (j * nkv + kh) * hd;
+                                let s: f32 = (0..hd).map(|d| qv[d] * f16::from_bits(noise_f16[off + d]).to_f32()).sum::<f32>() * scale;
+                                scores.push(s);
+                                let voff = bs * nkv * hd + off;
+                                vals.push((0..hd).map(|d| f16::from_bits(noise_f16[voff + d]).to_f32()).collect());
+                            }
+                            let mx = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                            let exps: Vec<f32> = scores.iter().map(|&s| (s - mx).exp()).collect();
+                            let inv = 1.0 / exps.iter().sum::<f32>();
+                            for d in 0..hd {
+                                let want: f32 = exps.iter().zip(&vals).map(|(&e, v)| e * inv * v[d]).sum();
+                                let got = f16::from_bits(raw[(r * nh + qh) * hd + d]).to_f32();
+                                max_err = max_err.max((got - want).abs());
+                            }
+                        }
+                    }
+                    assert!(max_err < 3e-3, "KIND 6/7 ring split={splits} noncausal={noncausal} ctx={ctx_len}: max_err={max_err}");
+                }
+            }
+        }
+
+        // Test KIND 8 (pipe_conv side 0 & side 1) on multi-lane (3 lanes x bs=8)
+        let (h, n_lanes) = (256usize, 3usize);
+        let nr = n_lanes * bs;
+        let ng = h / 16;
+        let conv_base: Vec<f32> = (0..4 * h).map(|_| rng.f32_sym(0.5)).collect();
+        let dyn_k: Vec<f32> = (0..nr * 4 * ng).map(|_| rng.f32_sym(0.5)).collect();
+        let x0_f16: Vec<u16> = (0..nr * h).map(|_| f16::from_f32(rng.f32_sym(1.0)).to_bits()).collect();
+        let x1_f32: Vec<f32> = (0..nr * h).map(|_| rng.f32_sym(1.0)).collect();
+        let res_init: Vec<f32> = (0..nr * h).map(|_| rng.f32_sym(1.0)).collect();
+        let norm_w: Vec<f32> = (0..h).map(|_| 1.0 + rng.f32_sym(0.3)).collect();
+
+        let b_cb = gpu.alloc((conv_base.len() * 4) as u64)?; gpu.write_buf(&b_cb, bytemuck::cast_slice(&conv_base))?;
+        let b_dk = gpu.alloc((dyn_k.len() * 4) as u64)?; gpu.write_buf(&b_dk, bytemuck::cast_slice(&dyn_k))?;
+        let b_x0 = gpu.alloc((x0_f16.len() * 2) as u64)?; gpu.write_buf(&b_x0, bytemuck::cast_slice(&x0_f16))?;
+        let b_x1 = gpu.alloc((x1_f32.len() * 4) as u64)?; gpu.write_buf(&b_x1, bytemuck::cast_slice(&x1_f32))?;
+        let b_res = gpu.alloc_readback((res_init.len() * 4) as u64)?; gpu.write_buf(&b_res, bytemuck::cast_slice(&res_init))?;
+        let b_nw = gpu.alloc((norm_w.len() * 4) as u64)?; gpu.write_buf(&b_nw, bytemuck::cast_slice(&norm_w))?;
+        let b_o0 = gpu.alloc_readback((nr * h * 2) as u64)?;
+        let b_o1 = gpu.alloc_readback((nr * h * 2) as u64)?;
+
+        let p_c0 = df2_nax::pipe_conv(&gpu, 0, &b_x0, &b_cb, &b_dk, &b_res, &dummy, &b_o0, &dummy)?;
+        let p_c1 = df2_nax::pipe_conv(&gpu, 1, &b_x1, &b_cb, &b_dk, &b_res, &b_nw, &b_o1, &dummy)?;
+        let pc_c = df2_nax::PcDf2Nax { m: h as u32, n: nr as u32, k: bs as u32, a3: 16, a4: 0, f0: 1e-6, f1: 0.0 };
+        gpu.run_items(&[
+            Item::Dispatch3(&p_c0, bytemuck::bytes_of(&pc_c), nr as u32, 1, 1, false),
+            Item::Dispatch3(&p_c1, bytemuck::bytes_of(&pc_c), nr as u32, 1, 1, true),
+        ], 1)?;
+
+        let mut o0 = vec![0u16; nr * h]; gpu.read_buf(&b_o0, bytemuck::cast_slice_mut(&mut o0))?;
+        let mut o1 = vec![0u16; nr * h]; gpu.read_buf(&b_o1, bytemuck::cast_slice_mut(&mut o1))?;
+        let mut res_got = vec![0.0f32; nr * h]; gpu.read_buf(&b_res, bytemuck::cast_slice_mut(&mut res_got))?;
+        for tok in 0..nr {
+            let til = tok % bs;
+            let mut want_res = vec![0.0f32; h];
+            let mut ss = 0.0f32;
+            for c in 0..h {
+                let grp = c / 16;
+                let mut v0 = f16::from_bits(x0_f16[tok * h + c]).to_f32() * (conv_base[c] + dyn_k[tok * 4 * ng + grp]);
+                if til > 0 { v0 += f16::from_bits(x0_f16[(tok - 1) * h + c]).to_f32() * (conv_base[h + c] + dyn_k[tok * 4 * ng + ng + grp]); }
+                assert!((f16::from_bits(o0[tok * h + c]).to_f32() - f16::from_f32(v0).to_f32()).abs() < 2e-3, "conv side=0 tok={tok} c={c}");
+
+                let mut v1 = x1_f32[tok * h + c] * (conv_base[2 * h + c] + dyn_k[tok * 4 * ng + 2 * ng + grp]);
+                if til > 0 { v1 += x1_f32[(tok - 1) * h + c] * (conv_base[3 * h + c] + dyn_k[tok * 4 * ng + 3 * ng + grp]); }
+                let rv = v1 + res_init[tok * h + c];
+                want_res[c] = rv;
+                ss += rv * rv;
+                assert!((res_got[tok * h + c] - rv).abs() < 1e-4, "conv side=1 res tok={tok} c={c}");
+            }
+            let rrms = 1.0 / (ss / h as f32 + 1e-6).sqrt();
+            for c in 0..h {
+                let want_o1 = f16::from_f32(want_res[c] * rrms * norm_w[c]).to_f32();
+                assert!((f16::from_bits(o1[tok * h + c]).to_f32() - want_o1).abs() < 2e-3, "conv side=1 out tok={tok} c={c}");
+            }
+        }
+        Ok(())
     }
 }

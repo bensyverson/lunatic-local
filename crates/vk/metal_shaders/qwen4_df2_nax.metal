@@ -281,12 +281,14 @@ kernel void main0(
             float total = 0.0f;
             #pragma unroll
             for (uint s = 0u; s < SPLITS; ++s) { total += parts[s][r_loc][lane]; }
-            const ulong o = ulong(r_base + r_loc) * pc.M + row0 + lane;
-            #if SPEC_4 == 1
-            static_cast<device half*>(out)[o] = half(clamp(total, -65504.0f, 65504.0f));
-            #else
-            static_cast<device float*>(out)[o] = total;
-            #endif
+            if (lane >= tile - row0) {
+                const ulong o = ulong(r_base + r_loc) * pc.M + row0 + lane;
+                #if SPEC_4 == 1
+                static_cast<device half*>(out)[o] = half(clamp(total, -65504.0f, 65504.0f));
+                #else
+                static_cast<device float*>(out)[o] = total;
+                #endif
+            }
         }
     }
 }
@@ -357,7 +359,7 @@ kernel void main0(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg < count) {
+        if (sg < count && lane >= tile - row0) {
             const float g = (parts[0][sg][lane] + parts[1][sg][lane]) + (parts[2][sg][lane] + parts[3][sg][lane]);
             const float u = (parts[4][sg][lane] + parts[5][sg][lane]) + (parts[6][sg][lane] + parts[7][sg][lane]);
             const float v = (g / (1.0f + exp(-g))) * u;
@@ -451,19 +453,21 @@ kernel void main0(
                 float val = 0.0f;
                 #pragma unroll
                 for (uint s = 0u; s < SPLITS; ++s) { val += parts[s][r_loc][lane]; }
-                if (lane < valid_start || row0 + lane >= pc.M) { val = -3.4e38f; }
+                const bool is_nan = (as_type<uint>(val) & 0x7FFFFFFFu) > 0x7F800000u;
+                if (is_nan || lane < valid_start || row0 + lane >= pc.M) { val = -3.4e38f; }
 
                 float thresh = top_min[g_row];
-                if (simd_max(val) <= thresh) { continue; }
+                if (!(simd_max(val) > thresh)) { continue; }
 
                 float cur_v = (lane < TOPK) ? top_v[g_row][lane] : 3.4e38f;
                 uint  cur_i = (lane < TOPK) ? top_i[g_row][lane] : 0u;
                 float cand_v = val;
                 const uint cand_i = row0 + lane;
-                for (;;) {
+                for (uint iter = 0u; iter < 32u; ++iter) {
                     const float mx = simd_max(cand_v);
-                    if (mx <= thresh) { break; }
+                    if (!(mx > thresh)) { break; }
                     const uint best_l = simd_min((cand_v == mx) ? lane : 32u);
+                    if (best_l >= 32u) { break; }
                     const uint best_id = simd_shuffle(cand_i, best_l);
                     const float mn = simd_min(cur_v);
                     const uint worst_id = simd_max((lane < TOPK && cur_v == mn) ? cur_i : 0u);

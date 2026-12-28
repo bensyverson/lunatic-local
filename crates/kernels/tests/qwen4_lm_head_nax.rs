@@ -1249,3 +1249,111 @@ fn compact_tiles_bench_248k() -> Result<()> {
     }
     Ok(())
 }
+
+/// Probe: Compact zero-write LM head edge cases — non-multiple-of-32 vocab tails (`1, 17, 33, 1000, 4099`),
+/// 100% tile survival (zero input -> all `nt` tiles append to `survived_tiles` without overflow),
+/// `M = 32` with `row_mask` bit 31 active, and `most = 0, 1, 64, 65`.
+#[test]
+fn probe_compact_tiles_tail_vocab_all_survive_and_m32_mask() -> Result<()> {
+    let Some(gpu) = try_gpu() else {
+        eprintln!("SKIPPING: no M5+ NAX GPU");
+        return Ok(());
+    };
+    let k = 2048usize;
+    let nb = k / 32;
+    let mut rng = Rng(0x7A11_C0DE_9999);
+
+    for &vocab in &[1usize, 17, 33, 1000, 4099] {
+        let nt = n_tiles(vocab as u32);
+        let mut codes = vec![0i8; vocab * k];
+        let mut params = vec![0u16; vocab * nb];
+        for c in &mut codes { *c = rng.i8_range(); }
+        for p in &mut params { *p = f16::from_f32(rng.f32_sym(0.002)).to_bits(); }
+
+        let mut x_f32 = vec![0.0f32; 32 * k];
+        for r in 0..32 {
+            // Row 0 = all zero (forces 100% tile survival when active!).
+            if r == 0 { continue; }
+            for i in 0..k { x_f32[r * k + i] = rng.f32_sym(1.5); }
+        }
+        let (act_q8, act_sa) = quantize_act_q8(&x_f32, 32, k);
+        let cpu_ref = cpu_q8_matmul(&codes, &params, &act_q8, &act_sa, vocab, k, 32);
+
+        let b_codes = upload(&gpu, &codes);
+        let b_params = upload(&gpu, &params);
+        let (b_w0, b_norms) = repack_split_q8_gpu(&gpu, &b_codes, &b_params, vocab as u32, k as u32)?;
+        let b_act_q8 = upload(&gpu, &act_q8);
+        let b_act_sa = upload(&gpu, &act_sa);
+
+        for &m in &[1u32, 16, 32] {
+            let ranked = gpu.alloc(ranked_rows_bytes(m))?;
+            let sum_a = gpu.alloc(sum_a_bytes(m, k as u32))?;
+            let out_logits = gpu.alloc((u64::from(m) * vocab as u64 * 4).max(4))?;
+            let out_am = gpu.alloc(tile_am_bytes(m, vocab as u32))?;
+            let out_argmax = gpu.alloc((u64::from(m) * 4).max(4))?;
+            let dummy = gpu.alloc(16)?;
+            let cfg_stats = upload(&gpu, &[0u32; 4]);
+            // Add 16 extra guard u32s after survived_tiles to catch any overflow past `1 + nt`!
+            let guard_words = 16usize;
+            let survived_buf = gpu.alloc_readback(survived_tiles_bytes(vocab as u32) + (guard_words * 4) as u64)?;
+            let p_prep = pipe_rank_rows_compact(&gpu, &b_act_q8, &b_act_sa, &ranked, &sum_a, &cfg_stats, &survived_buf)?;
+            let p_lm = pipe_lm_head_split_nax_compact(
+                &gpu, m, 4, true, true,
+                &b_w0, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa, &sum_a,
+                &ranked, &out_logits, &out_am, &cfg_stats, &survived_buf,
+            )?;
+            let p_red = pipe_ink_op_spec(&gpu, OP_ARGMAX_REDUCE, &out_am, &dummy, &dummy, &out_am, &out_argmax, &dummy)?;
+            let pc_prep = PcLmPrep { m, n_blocks: nb as u32, pad0: 0, pad1: 0 };
+            let pc_lm = PcLmSplit { n_rows: vocab as u32, n_blocks: nb as u32, most: 0, flags: 1 };
+            let push_red = ink_op_push(OP_ARGMAX_REDUCE, nt, m * nt, 0, 0, 0, 0.0, 0.0);
+            let items = [
+                Item::Dispatch2(&p_prep, bytemuck::bytes_of(&pc_prep), m, 1, false),
+                Item::Dispatch2(&p_lm, bytemuck::bytes_of(&pc_lm), nt, 1, true),
+                Item::Dispatch2(&p_red, &push_red, 1, m, true),
+            ];
+
+            let poison = vec![999.0f32; m as usize * vocab];
+            let masks: &[u32] = if m == 32 { &[0u32, 1u32 << 31, 0x8000_0002u32] } else { &[0u32] };
+            for &mask in masks {
+                for &most in &[0u32, 1, 20, 64, 65] {
+                    gpu.write_buf(&out_logits, bytemuck::cast_slice(&poison))?;
+                    gpu.write_buf(&survived_buf, bytemuck::cast_slice(&vec![0x5A5A_5A5Au32; 1 + nt as usize + guard_words]))?;
+                    gpu.write_buf(&cfg_stats, bytemuck::cast_slice(&[most, mask, 0, 0]))?;
+                    gpu.run_items(&items, 1)?;
+
+                    let surv_all = read::<u32>(&gpu, &survived_buf, 1 + nt as usize + guard_words);
+                    assert!(
+                        surv_all[1 + nt as usize..].iter().all(|&w| w == 0x5A5A_5A5Au32),
+                        "survived_tiles OOB write! V={vocab} M={m} most={most} mask=0x{mask:x}"
+                    );
+                    let got_logits = read::<f32>(&gpu, &out_logits, m as usize * vocab);
+                    let got_am = read::<u32>(&gpu, &out_argmax, m as usize);
+
+                    if most == 0 || most > LM_HEAD_RANKED_MAX_K {
+                        assert_eq!(surv_all[0], LM_HEAD_TILES_FULL_SENTINEL);
+                        for i in 0..(m as usize * vocab) {
+                            assert!((got_logits[i] - cpu_ref[i]).abs() < 1e-4, "full diff V={vocab} M={m} most={most}");
+                        }
+                    } else {
+                        let tiles = decode_survived_tiles(&surv_all[..1 + nt as usize]).expect("compact list");
+                        assert!(tiles.len() <= nt as usize);
+                        // When mask == 0, row 0 is all-zero -> all `nt` tiles must survive!
+                        if mask == 0 {
+                            assert_eq!(tiles.len(), nt as usize, "zero row 0 should force all {nt} tiles to survive (V={vocab} M={m})");
+                        }
+                        let cfg = SampleCfg { temp: 0.7, top_k: most, top_p: 0.95, min_p: 0.05 };
+                        for r in 0..m as usize {
+                            if mask != 0 && ((mask >> r) & 1) == 0 { continue; }
+                            let want_am = top_k_sorted(&cpu_ref[r * vocab..(r + 1) * vocab], 1)[0].0;
+                            assert_eq!(got_am[r], want_am, "argmax mismatch V={vocab} M={m} r={r} most={most} mask=0x{mask:x}");
+                            let want = target_distribution(&cpu_ref[r * vocab..(r + 1) * vocab], &cfg);
+                            let got = target_distribution_sparse_tiles(&got_logits[r * vocab..(r + 1) * vocab], tiles, 32, vocab, &cfg);
+                            assert_eq!(got.0, want.0, "sparse top-k ids mismatch V={vocab} M={m} r={r} most={most} mask=0x{mask:x}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
