@@ -10840,12 +10840,12 @@ impl Qwen4Gpu {
                 pending_mtp = Some((drafted_by_mtp, cur_pos, kept_toks.to_vec()));
             }
 
+            policy.stepped(ran_df2_draft, k, 1 + n_acc, used_df2_draft.then_some(df2_pred_acc_round));
             if used_df2_draft && use_verify_budget {
                 let labels = df_tree.budget_labels(&path, bonus_tok);
                 self.verify_budget.observe_one(!greedy, &labels);
                 policy.set_acceptance(self.verify_budget.acceptance(!greedy));
             }
-            policy.stepped(ran_df2_draft, k, 1 + n_acc, used_df2_draft.then_some(df2_pred_acc_round));
             burst.push_committed(kept_toks);
             if use_burst {
                 if let Some(ref bp) = burst_prop {

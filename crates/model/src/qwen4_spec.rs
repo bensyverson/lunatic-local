@@ -745,11 +745,11 @@ impl LanePassCosts {
             }
         }
         let min_gap = |j: usize| if j == 4 { self.frags2_min_jump } else { 0.2 };
-        for j in (idx + 1)..8 {
-            self.pass_base_ms[j] = self.pass_base_ms[j].max(self.pass_base_ms[j - 1] + min_gap(j));
-        }
         for j in (0..idx).rev() {
             self.pass_base_ms[j] = self.pass_base_ms[j].min((self.pass_base_ms[j + 1] - min_gap(j + 1)).max(1.0));
+        }
+        for j in 1..8 {
+            self.pass_base_ms[j] = self.pass_base_ms[j].max(self.pass_base_ms[j - 1] + min_gap(j));
         }
         let clamped_draft = draft_ms.min(2.0 * self.draft_ms.max(0.5));
         self.draft_ms += ALPHA * (clamped_draft - self.draft_ms);
@@ -910,7 +910,29 @@ impl DraftPolicy {
     }
 
     /// Attach or update an online-calibrated [`Acceptance`] model from [`VerifyBudget`].
+    ///
+    /// When replacing an already-attached model mid-request, rescales `self.predicted` by the ratio
+    /// of expected chain acceptances (`new / old`) so a server-wide refit does not double-count
+    /// against the per-request residual `logit_bias()`, while tiny warm refits preserve the residual.
     pub fn set_acceptance(&mut self, acceptance: Acceptance) {
+        if let Some(old) = self.acceptance {
+            if old != acceptance {
+                let chain_expected = |acc: Acceptance| -> f32 {
+                    let (mut reach, mut total) = (1.0f32, 0.0f32);
+                    for pos in 0..VERIFY_BUDGET_POSITIONS {
+                        reach *= acc.predict(0.75, pos, 1.0);
+                        total += reach;
+                    }
+                    total
+                };
+                let e_old = chain_expected(old);
+                let e_new = chain_expected(acceptance);
+                if e_old > 1e-4 && e_new.is_finite() {
+                    let ratio = (e_new / e_old).clamp(0.2, 5.0);
+                    self.predicted = (self.predicted * ratio).max(0.25);
+                }
+            }
+        }
         self.acceptance = Some(acceptance);
     }
 
@@ -1278,6 +1300,68 @@ mod tests {
             p.step_prob(0.6, 0) < baseline - 0.05,
             "hard request must back off below server-wide Acceptance: baseline={baseline:.3}, after={:.3}",
             p.step_prob(0.6, 0)
+        );
+    }
+
+    #[test]
+    fn lane_pass_costs_observe_round_low_pass_ms_preserves_monotonicity_and_frags2_cliff() {
+        for &w in &[20usize, 32usize] {
+            let mut c = LanePassCosts::m5_pro_default();
+            for _ in 0..200 {
+                c.observe_round(w, 3, 12, 1.0, 1.0);
+            }
+            assert!(
+                c.pass_base_ms[4] >= c.pass_base_ms[3] + c.frags2_min_jump - 1e-4,
+                "W={w}: W=20 FRAGS=2 cliff collapsed under low pass_ms: {:?}",
+                c.pass_base_ms
+            );
+            for i in 1..8 {
+                assert!(
+                    c.pass_base_ms[i] > c.pass_base_ms[i - 1],
+                    "W={w}: pass_base_ms lost strict monotonicity at {i}: {:?}",
+                    c.pass_base_ms
+                );
+            }
+            assert!(c.pass_base_ms.iter().all(|v| v.is_finite() && *v >= 1.0));
+        }
+    }
+
+    #[test]
+    fn draft_policy_mid_request_refit_does_not_double_count_or_latch_pause() {
+        // Cold server starting at PRIOR, q = 0.85, true acceptance = 42% (above M5 k=1 break-even ~37.3%).
+        let mut vb = VerifyBudget::new();
+        let mut p = DraftPolicy::new(M5, true);
+        p.set_acceptance(vb.acceptance(false));
+        let q = 0.85f32;
+        let lq = (q / (1.0 - q)).ln();
+        for round in 0..64usize {
+            let accepted = (round * 42) % 100 < 42;
+            let pred = p.prior_step_prob(q, 0);
+            p.stepped(true, 1, 1 + usize::from(accepted), Some(pred));
+            vb.observe_one(false, &[BudgetLabel { position: 0, feature: lq, accepted, cap: 1.0 }]);
+            p.set_acceptance(vb.acceptance(false));
+        }
+        let after_refit = p.step_prob(q, 0);
+        assert!(
+            after_refit >= 0.40,
+            "mid-request VerifyBudget refit double-counted negative shift: step_prob({q}, 0)={after_refit:.3}, acc={:?}, bias={:.3}",
+            p.acceptance(),
+            p.logit_bias(),
+        );
+        // Warm server: tiny nudge in Acceptance must preserve genuine per-request residual bias.
+        let mut p2 = DraftPolicy::new(M5, true);
+        let a0 = Acceptance { slope: 0.75, intercepts: [0.3, -0.1, -0.4, -0.5, -0.5, -0.6, -0.4] };
+        p2.set_acceptance(a0);
+        for _ in 0..25 {
+            p2.stepped(true, 7, 1, Some(3.0));
+        }
+        let before_nudge = p2.step_prob(0.6, 0);
+        let a1 = Acceptance { slope: 0.75, intercepts: [0.31, -0.1, -0.4, -0.5, -0.5, -0.6, -0.4] };
+        p2.set_acceptance(a1);
+        let after_nudge = p2.step_prob(0.6, 0);
+        assert!(
+            (after_nudge - before_nudge).abs() < 0.03,
+            "tiny warm refit must preserve per-request residual: before={before_nudge:.3}, after={after_nudge:.3}"
         );
     }
 }
