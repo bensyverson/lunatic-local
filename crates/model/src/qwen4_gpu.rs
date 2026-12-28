@@ -4136,7 +4136,14 @@ impl Qwen4Gpu {
             let mut passes = Vec::new();
             for m in lanes::PASS_WIDTHS {
                 let (mut steps, mut cuts, mut norm_done) = (Vec::new(), Vec::new(), false);
+                let (mut saw_ple, mut pre_ple) = (false, None);
                 for (il, blk) in blocks.iter().enumerate() {
+                    if !saw_ple && blk.ple.is_some() {
+                        saw_ple = true;
+                        if il > 0 {
+                            pre_ple = Some((cuts.len(), steps.len() as u32));
+                        }
+                    }
                     let next_norm = match blocks.get(il + 1) {
                         _ if !allow_hc_fuse => None,
                         Some(nb) => nb.ple.is_none().then_some(nb.i_hc_attn_norm),
@@ -4156,7 +4163,7 @@ impl Qwen4Gpu {
                 } else {
                     append_lm_argmax(&mut steps, &mut pipes, m, i_argmax, true)?;
                 }
-                passes.push(lanes::Pass { cmd: record_steps(&steps, &pipes)?, cuts });
+                passes.push(lanes::Pass { cmd: record_steps(&steps, &pipes)?, cuts, pre_ple });
             }
             let rows = lanes::RowBufs {
                 res_hc: i_res_hc,
@@ -8675,7 +8682,7 @@ impl Qwen4Gpu {
             let ch_anc = t_anc.elapsed().as_secs_f64();
             s_anc += ch_anc;
             n_chunks += 1;
-            if log_pf && prompt.len() >= 1024 {
+            if log_pf {
                 eprintln!(
                     "qwen4: pf chunk #{n_chunks} pos={}..{} n={chunk_n} mode={pf_mode} | gpu={:.1}ms emb={:.1}ms ple={:.1}ms df2={:.1}ms anc={:.1}ms",
                     pos - chunk_n, pos, ch_gpu * 1e3, ch_emb * 1e3, ch_ple * 1e3, ch_df2 * 1e3, ch_anc * 1e3
@@ -8692,7 +8699,7 @@ impl Qwen4Gpu {
             }
         }
 
-        if log_pf && prompt.len() >= 1024 {
+        if log_pf {
             eprintln!(
                 "qwen4: pf total n={} chunks={n_chunks} wall={:.1}ms | gpu={:.1}ms emb={:.1}ms ple={:.1}ms df2={:.1}ms anc={:.1}ms m1={:.1}ms",
                 prompt.len(),

@@ -35,6 +35,73 @@ const SHARED_CHUNK: usize = 1024;
 pub(super) struct Pass {
     pub cmd: RecordedCmd,
     pub cuts: Vec<usize>,
+    /// `(cut_count, step_idx)` right before the first block that reads `i_ple_emb`, if block 0 does not.
+    /// Splitting `runs` here lets `pass_for_lanes` run layers `0..first_ple` asynchronously on GPU while
+    /// CPU `PleTable::gather_into` + `i_ple_emb` upload run in parallel.
+    pub pre_ple: Option<(usize, u32)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PassSeg {
+    Stateless(u32, u32),
+    Cut(usize),
+}
+
+/// Split a lane pass (`cuts`, `n_steps`) into `(pre, post)` segments around `pre_ple = Some((pre_cuts, pre_step))`.
+/// When `pre_ple` is `None` (or empty), `pre` is empty and `post` holds the full pass.
+fn pass_segments(cuts: &[usize], n_steps: u32, pre_ple: Option<(usize, u32)>) -> (Vec<PassSeg>, Vec<PassSeg>) {
+    let mut pre = Vec::new();
+    let mut post = Vec::new();
+    let (split_cuts, split_step) = match pre_ple {
+        Some((c, s)) if c <= cuts.len() && s <= n_steps && (c > 0 || s > 0) && (c < cuts.len() || s < n_steps) => {
+            (c, s)
+        }
+        _ => (0, 0),
+    };
+    let mut from = 0u32;
+    if split_cuts > 0 || split_step > 0 {
+        for (c, &cut) in cuts[..split_cuts].iter().enumerate() {
+            let cut_u32 = cut as u32;
+            if cut_u32 > from {
+                pre.push(PassSeg::Stateless(from, cut_u32 - from));
+            }
+            pre.push(PassSeg::Cut(c));
+            from = cut_u32;
+        }
+        if split_step > from {
+            pre.push(PassSeg::Stateless(from, split_step - from));
+        }
+        from = split_step;
+    }
+    for (rel_c, &cut) in cuts[split_cuts..].iter().enumerate() {
+        let c = split_cuts + rel_c;
+        let cut_u32 = cut as u32;
+        if cut_u32 > from {
+            post.push(PassSeg::Stateless(from, cut_u32 - from));
+        }
+        post.push(PassSeg::Cut(c));
+        from = cut_u32;
+    }
+    if n_steps > from {
+        post.push(PassSeg::Stateless(from, n_steps - from));
+    }
+    (pre, post)
+}
+
+fn build_runs_from_segs<'a>(pass: &'a Pass, recs: &[&'a Recording], segs: &[PassSeg]) -> Vec<Run<'a>> {
+    let mut runs = Vec::new();
+    for &seg in segs {
+        match seg {
+            PassSeg::Stateless(first, count) => {
+                runs.push(Run { cmd: &pass.cmd, first, count, barrier: true });
+            }
+            PassSeg::Cut(c) => {
+                let lanes: Vec<_> = recs.iter().map(|r| (&r.cmd, &r.cuts[c][..])).collect();
+                side_by_side(&lanes, &mut runs);
+            }
+        }
+    }
+    runs
 }
 
 /// Indices into `keep` of the pass's scratch, all with a row for each token.
@@ -2288,61 +2355,96 @@ impl Qwen4Gpu {
             kinds.push((bank_idx, kind, p.width, p.first));
         }
         gpu.write_buf(&self.keep[self.i_res_hc], bytemuck::cast_slice(&self.scratch_res_in))?;
-        if let Some(ple) = &mut self.ple_table {
-            let t_ple = Instant::now();
-            let dim = self.cfg.ple_emb_dim() as usize;
-            let n: usize = parts.iter().map(|p| p.tree.tokens.len()).sum();
-            self.scratch_ple_in.resize(n * dim, 0.0);
-            ple.gather_into(&ple_rows, &mut self.scratch_ple_in)?;
-            let mut at = 0;
-            for p in parts {
-                let len = p.tree.tokens.len() * dim;
-                gpu.write_buf_at(&self.keep[self.i_ple_emb], (p.first * dim * 4) as u64, bytemuck::cast_slice(&self.scratch_ple_in[at..at + len]))?;
-                at += len;
-            }
-            self.ple_io_secs += t_ple.elapsed().as_secs_f64();
-        }
-
-        let l = self.lanes.as_ref().unwrap();
-        gpu.write_buf(&self.keep[l.rows.used], bytemuck::cast_slice(&[used, 0, 0, 0]))?;
-        if let Some(i_cfg) = self.i_lm_cfg {
-            let most = if full_logits {
-                0u32
-            } else {
-                // True 5+3 split ranking (w0 5-bit + w1 3-bit residual) beats single-pass `most=0` up to
-                // top_k=64 for total <= 16 (and enables sparse-tile CPU sampling); keep total > 16 at cap=4.
-                let cap = if total <= 16 {
-                    kernels::qwen4_lm_head::LM_HEAD_RANKED_MAX_K
+        {
+            let l = self.lanes.as_ref().unwrap();
+            gpu.write_buf(&self.keep[l.rows.used], bytemuck::cast_slice(&[used, 0, 0, 0]))?;
+            if let Some(i_cfg) = self.i_lm_cfg {
+                let most = if full_logits {
+                    0u32
                 } else {
-                    4
-                };
-                let mut max_k = 1u32;
-                for p in parts {
-                    if let Some((ref sc, _)) = l.lanes[p.lane].as_ref().unwrap().sample {
-                        if sc.temp > 0.0 {
-                            max_k = if sc.top_k == 0 || sc.top_k > cap { 0 } else { max_k.max(sc.top_k) };
-                            if max_k == 0 {
-                                break;
+                    // True 5+3 split ranking (w0 5-bit + w1 3-bit residual) beats single-pass `most=0` up to
+                    // top_k=64 for total <= 16 (and enables sparse-tile CPU sampling); keep total > 16 at cap=4.
+                    let cap = if total <= 16 {
+                        kernels::qwen4_lm_head::LM_HEAD_RANKED_MAX_K
+                    } else {
+                        4
+                    };
+                    let mut max_k = 1u32;
+                    for p in parts {
+                        if let Some((ref sc, _)) = l.lanes[p.lane].as_ref().unwrap().sample {
+                            if sc.temp > 0.0 {
+                                max_k = if sc.top_k == 0 || sc.top_k > cap { 0 } else { max_k.max(sc.top_k) };
+                                if max_k == 0 {
+                                    break;
+                                }
                             }
                         }
                     }
+                    max_k
+                };
+                gpu.write_buf(&self.keep[i_cfg], bytemuck::cast_slice(&[most, used, 0u32, 0u32]))?;
+            }
+        }
+
+        let pass_idx = total / 4 - 1;
+        let allow_ple_overlap = self.ple_table.is_some();
+        let (pre_segs, post_segs) = {
+            let pass = &self.lanes.as_ref().unwrap().passes[pass_idx];
+            pass_segments(&pass.cuts, pass.cmd.n_steps(), if allow_ple_overlap { pass.pre_ple } else { None })
+        };
+        let tk_pre = if !pre_segs.is_empty() {
+            let l = self.lanes.as_ref().unwrap();
+            let pass = &l.passes[pass_idx];
+            let recs: Vec<&Recording> = parts.iter().zip(&kinds).map(|(p, key)| &l.recordings[p.lane][key]).collect();
+            let runs_pre = build_runs_from_segs(pass, &recs, &pre_segs);
+            Some(gpu.submit_runs_async(&runs_pre)?)
+        } else {
+            None
+        };
+
+        if self.ple_table.is_some() {
+            let ple_res: Result<()> = (|| {
+                let t_ple = Instant::now();
+                let dim = self.cfg.ple_emb_dim() as usize;
+                let n: usize = parts.iter().map(|p| p.tree.tokens.len()).sum();
+                self.scratch_ple_in.resize(n * dim, 0.0);
+                self.ple_table.as_mut().unwrap().gather_into(&ple_rows, &mut self.scratch_ple_in)?;
+                let mut at = 0;
+                for p in parts {
+                    let len = p.tree.tokens.len() * dim;
+                    gpu.write_buf_at(&self.keep[self.i_ple_emb], (p.first * dim * 4) as u64, bytemuck::cast_slice(&self.scratch_ple_in[at..at + len]))?;
+                    at += len;
                 }
-                max_k
-            };
-            gpu.write_buf(&self.keep[i_cfg], bytemuck::cast_slice(&[most, used, 0u32, 0u32]))?;
+                self.ple_io_secs += t_ple.elapsed().as_secs_f64();
+                Ok(())
+            })();
+            if let Err(e) = ple_res {
+                if let Some(tk) = tk_pre {
+                    let _ = gpu.wait_cmd(tk);
+                }
+                return Err(e);
+            }
         }
-        let pass = &l.passes[total / 4 - 1];
-        let recs: Vec<&Recording> = parts.iter().zip(&kinds).map(|(p, key)| &l.recordings[p.lane][key]).collect();
-        let mut runs = Vec::new();
-        let mut from = 0;
-        for (c, &cut) in pass.cuts.iter().enumerate() {
-            runs.push(Run { cmd: &pass.cmd, first: from, count: cut as u32 - from, barrier: true });
-            from = cut as u32;
-            let lanes: Vec<_> = recs.iter().map(|r| (&r.cmd, &r.cuts[c][..])).collect();
-            side_by_side(&lanes, &mut runs);
-        }
-        runs.push(Run { cmd: &pass.cmd, first: from, count: pass.cmd.n_steps() - from, barrier: true });
-        let secs = gpu.submit_runs(&runs)?;
+
+        let secs_post = {
+            let l = self.lanes.as_ref().unwrap();
+            let pass = &l.passes[pass_idx];
+            let recs: Vec<&Recording> = parts.iter().zip(&kinds).map(|(p, key)| &l.recordings[p.lane][key]).collect();
+            let runs_post = build_runs_from_segs(pass, &recs, &post_segs);
+            match gpu.submit_runs(&runs_post) {
+                Ok(s) => s,
+                Err(e) => {
+                    if let Some(tk) = tk_pre {
+                        let _ = gpu.wait_cmd(tk);
+                    }
+                    return Err(e);
+                }
+            }
+        };
+        let secs = match tk_pre {
+            Some(tk) => gpu.wait_cmd(tk)? + secs_post,
+            None => secs_post,
+        };
         let totals = &mut self.lanes.as_mut().unwrap().totals;
         totals.pass_gpu_secs += secs;
         totals.pass_secs += t0.elapsed().as_secs_f64();
@@ -2520,5 +2622,40 @@ mod tests {
         let low = [0.01; 7];
         let r3 = share_rows(&[&low, &low, &low], true);
         assert_eq!(r3, vec![8, 8, 8]);
+    }
+
+    #[test]
+    fn pass_segments_split_before_first_ple_matches_whole_pass() {
+        use super::{pass_segments, PassSeg};
+        // 3 cuts at steps [5, 14, 22], total 30 steps; layer 0 ends at cut 1, step 10 (before layer 1 PLE).
+        let cuts = [5usize, 14, 22];
+        let (pre, post) = pass_segments(&cuts, 30, Some((1, 10)));
+        assert_eq!(pre, vec![PassSeg::Stateless(0, 5), PassSeg::Cut(0), PassSeg::Stateless(5, 5)]);
+        assert_eq!(
+            post,
+            vec![
+                PassSeg::Stateless(10, 4),
+                PassSeg::Cut(1),
+                PassSeg::Stateless(14, 8),
+                PassSeg::Cut(2),
+                PassSeg::Stateless(22, 8),
+            ]
+        );
+        // Concatenating pre + post covers every step in 0..30 and every cut 0..3 in order.
+        let (whole_pre, whole_post) = pass_segments(&cuts, 30, None);
+        assert!(whole_pre.is_empty());
+        let step_sum = |segs: &[PassSeg]| -> u32 {
+            segs.iter().map(|s| match *s { PassSeg::Stateless(_, c) => c, PassSeg::Cut(_) => 0 }).sum()
+        };
+        assert_eq!(step_sum(&pre) + step_sum(&post), 30);
+        assert_eq!(step_sum(&whole_post), 30);
+        // Boundary: pre_step == cuts[pre_cuts - 1] emits no zero-length trailing stateless run.
+        let (pre2, post2) = pass_segments(&cuts, 30, Some((1, 5)));
+        assert_eq!(pre2, vec![PassSeg::Stateless(0, 5), PassSeg::Cut(0)]);
+        assert_eq!(post2[0], PassSeg::Stateless(5, 9));
+        // Invalid/empty split (pre_cuts == 0 && pre_step == 0) produces empty pre.
+        let (pre3, post3) = pass_segments(&cuts, 30, Some((0, 0)));
+        assert!(pre3.is_empty());
+        assert_eq!(post3, whole_post);
     }
 }
