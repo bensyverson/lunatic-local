@@ -26,7 +26,7 @@
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-constexpr constant bool KV_Q8 = SPEC_1 != 0u;
+constexpr constant uint KV_FMT = SPEC_1;
 constexpr constant bool DENSE = SPEC_2 != 0u;
 constexpr constant uint HD = 256u;                 // dimensions a head
 constexpr constant uint HEADS = 8u;                // query heads a KV head
@@ -34,7 +34,7 @@ constexpr constant uint M = 4u * HEADS;            // rows: 4 tokens of 8 heads
 constexpr constant uint SGS = 8u;                  // simdgroups
 constexpr constant uint ENTRIES = 32u;             // blocks a step
 constexpr constant uint TOKENS = 4u * ENTRIES;
-constexpr constant uint ROW = KV_Q8 ? 272u : 512u; // bytes of a KV row: 8 half scales and int8, or halves
+constexpr constant uint ROW = (KV_FMT == 2u) ? 144u : ((KV_FMT == 1u) ? 272u : 512u); // bytes of a KV row
 constexpr constant uint LIST_STRIDE = 2049u;
 
 #if SPEC_0 == 3 || SPEC_0 == 8 || SPEC_0 == 9
@@ -110,13 +110,29 @@ struct Scratch {
     atomic_uint raised; // a bit a row
 };
 
-// Dimensions d to d + 3 of a KV row, all within one block of 32, given its hoisted Q8 scale.
+// Dimensions d to d + 3 of a KV row, all within one block of 32 (Q8) or 16 (NVFP4), given its hoisted scale.
 inline half4 kv4_scaled(device const uchar* row, uint d, half sc) {
 #if SPEC_1 == 0
     return *reinterpret_cast<device const half4*>(row + 2u * d);
 #else
     return half4(*reinterpret_cast<device const char4*>(row + 16u + d)) * sc;
 #endif
+}
+
+constant half NVFP4_LUT_PF[16] = {
+     0.0h,  0.5h,  1.0h,  1.5h,  2.0h,  3.0h,  4.0h,  6.0h,
+    -0.0h, -0.5h, -1.0h, -1.5h, -2.0h, -3.0h, -4.0h, -6.0h,
+};
+
+inline half4 kv4_nvfp4(device const uchar* row, uint d, uint sb) {
+    const half sc_h = as_type<half>(ushort((sb & 0x7Fu) << 7u)) * 256.0h;
+    const ushort nan_h = (sb == 0x7Fu) ? ushort(0x7E00u) : ushort(0u);
+    const uint p16 = uint(*reinterpret_cast<device const ushort*>(row + 16u + (d >> 1u)));
+    const half4 raw = half4(NVFP4_LUT_PF[p16 & 0xFu],
+                            NVFP4_LUT_PF[(p16 >> 4u) & 0xFu],
+                            NVFP4_LUT_PF[(p16 >> 8u) & 0xFu],
+                            NVFP4_LUT_PF[(p16 >> 12u) & 0xFu]) * sc_h;
+    return as_type<half4>(as_type<ushort4>(raw) | nan_h);
 }
 
 inline float row_sum(float v) { v += simd_shuffle_xor(v, 1u); return v + simd_shuffle_xor(v, 8u); }
@@ -212,7 +228,10 @@ kernel void main0(
             const bool ok0 = (r0 != 0xFFFFFFFFu), ok1 = (r1 != 0xFFFFFFFFu);
             device const uchar* p0 = ok0 ? (keys + ulong(r0) * slot) : keys;
             device const uchar* p1 = ok1 ? (keys + ulong(r1) * slot) : keys;
-#if SPEC_1 != 0
+#if SPEC_1 == 2
+            const uint4 s0_raw = ok0 ? *reinterpret_cast<device const uint4*>(p0) : uint4(0u);
+            const uint4 s1_raw = ok1 ? *reinterpret_cast<device const uint4*>(p1) : uint4(0u);
+#elif SPEC_1 == 1
             const half4 s0_lo = ok0 ? *reinterpret_cast<device const half4*>(p0) : half4(0.0h);
             const half4 s0_hi = ok0 ? *reinterpret_cast<device const half4*>(p0 + 8u) : half4(0.0h);
             const half4 s1_lo = ok1 ? *reinterpret_cast<device const half4*>(p1) : half4(0.0h);
@@ -221,16 +240,24 @@ kernel void main0(
             #pragma unroll
             for (uint blk = 0u; blk < 8u; ++blk) {
                 const uint d = blk * 32u;
-#if SPEC_1 != 0
+#if SPEC_1 == 1
                 const half sc0 = (blk < 4u) ? s0_lo[blk] : s0_hi[blk - 4u];
                 const half sc1 = (blk < 4u) ? s1_lo[blk] : s1_hi[blk - 4u];
-#else
+#elif SPEC_1 == 0
                 const half sc0 = 1.0h, sc1 = 1.0h;
 #endif
                 #pragma unroll
                 for (uint t = 0u; t < 2u; ++t) {
+#if SPEC_1 == 2
+                    const uint nb = 2u * blk + t;
+                    const uint sb0 = (s0_raw[nb >> 2u] >> ((nb & 3u) * 8u)) & 0xFFu;
+                    const uint sb1 = (s1_raw[nb >> 2u] >> ((nb & 3u) * 8u)) & 0xFFu;
+                    const half4 a = ok0 ? kv4_nvfp4(p0, d + 16u * t + x, sb0) : half4(0.0h);
+                    const half4 b = ok1 ? kv4_nvfp4(p1, d + 16u * t + x, sb1) : half4(0.0h);
+#else
                     const half4 a = ok0 ? kv4_scaled(p0, d + 16u * t + x, sc0) : half4(0.0h);
                     const half4 b = ok1 ? kv4_scaled(p1, d + 16u * t + x, sc1) : half4(0.0h);
+#endif
                     #pragma unroll
                     for (uint i = 0u; i < 4u; ++i) {
                         k[8u * t + i] = a[i];
@@ -310,14 +337,21 @@ kernel void main0(
                 const uint r_phys = scratch.tok_row[cur][b * 32u + y + 8u * j];
                 const bool ok = (r_phys != 0xFFFFFFFFu);
                 device const uchar* vp = ok ? (values + ulong(r_phys) * slot) : values;
-#if SPEC_1 != 0
+#if SPEC_1 == 2
+                const uint sv_pair = ok ? uint(*reinterpret_cast<device const ushort*>(vp + sg * 2u)) : 0u;
+#elif SPEC_1 == 1
                 const half sv = ok ? reinterpret_cast<device const half*>(vp)[sg] : 0.0h;
 #else
                 const half sv = 1.0h;
 #endif
                 #pragma unroll
                 for (uint t = 0u; t < 2u; ++t) {
+#if SPEC_1 == 2
+                    const uint sb = (t == 0u) ? (sv_pair & 0xFFu) : (sv_pair >> 8u);
+                    const half4 a = ok ? kv4_nvfp4(vp, sg * 32u + 16u * t + x, sb) : half4(0.0h);
+#else
                     const half4 a = ok ? kv4_scaled(vp, sg * 32u + 16u * t + x, sv) : half4(0.0h);
+#endif
                     #pragma unroll
                     for (uint i = 0u; i < 4u; ++i) { v[4u * (4u * (j / 2u) + 2u * t + j % 2u) + i] = a[i]; }
                 }
@@ -933,7 +967,7 @@ kernel void main0(
     alignas(16) threadgroup uchar sh_blk[256][4];
 
     const uint tok = b * 4u + sg;
-    const ulong slot = 2u * pc.n_kv * 272u;
+    const ulong slot = 2u * pc.n_kv * ROW;
     const uint sb = lane >> 2u;          // 0..7 (32-dim scale block)
     const uint off = (lane & 3u) * 8u;   // 0, 8, 16, 24 within the 32-dim block
 
@@ -941,10 +975,22 @@ kernel void main0(
     uchar4 q0 = (is_v != 0u) ? uchar4(0x80u) : uchar4(0u);
     uchar4 q1 = q0;
     if (tok < total_toks) {
-        device const uchar* row = kv + ulong(pc.layer) * pc.ctx * slot + ulong(tok) * slot + ulong(is_v * pc.n_kv + kvh) * 272u;
+        device const uchar* row = kv + ulong(pc.layer) * pc.ctx * slot + ulong(tok) * slot + ulong(is_v * pc.n_kv + kvh) * ROW;
+#if SPEC_1 == 2
+        const uint sc_b = uint(row[lane >> 1u]);
+        const float scaled = float(as_type<half>(ushort((sc_b & 0x7Fu) << 7u))) * 0x1p22f;
+        const uint w = *reinterpret_cast<device const uint*>(row + 16u + lane * 4u);
+        const ushort4 n0 = ushort4(ushort(w)) >> ushort4(0u, 4u, 8u, 12u);
+        const ushort4 n1 = ushort4(ushort(w >> 16u)) >> ushort4(0u, 4u, 8u, 12u);
+        const ushort4 h0 = ((n0 & ushort4(7u)) << 9u) | ((n0 & ushort4(8u)) << 12u);
+        const ushort4 h1 = ((n1 & ushort4(7u)) << 9u) | ((n1 & ushort4(8u)) << 12u);
+        const float4 x0 = (sc_b == 0x7Fu) ? as_type<float4>(uint4(0x7FC00000u)) : (float4(as_type<half4>(h0)) * scaled);
+        const float4 x1 = (sc_b == 0x7Fu) ? as_type<float4>(uint4(0x7FC00000u)) : (float4(as_type<half4>(h1)) * scaled);
+#else
         const float sc = float(reinterpret_cast<device const half*>(row)[sb]);
         const float4 x0 = float4(*reinterpret_cast<device const char4*>(row + 16u + sb * 32u + off)) * sc;
         const float4 x1 = float4(*reinterpret_cast<device const char4*>(row + 16u + sb * 32u + off + 4u)) * sc;
+#endif
         const float4 a0 = abs(x0), a1 = abs(x1);
         const float amax = simd_max(max(max(max(a0.x, a0.y), max(a0.z, a0.w)), max(max(a1.x, a1.y), max(a1.z, a1.w))));
         const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;

@@ -314,7 +314,7 @@ impl Qwen4Prefill {
         blocks: &[BlockW],
         mtp_w: Option<&MtpW>,
         ctx: u32,
-        kv_q8: bool,
+        kv_fmt: Qwen4KvFmt,
         i_dummy: usize,
         i_res_hc_m1: usize,
         i_mtp_h_in: usize,
@@ -453,7 +453,7 @@ impl Qwen4Prefill {
             && !matches!(std::env::var("LUNATIC_IDX_BITMAP").ok().as_deref(), Some("0" | "false" | "off"));
         let allow_moe_reuse_x = !matches!(std::env::var("LUNATIC_MOE_REUSE_X").ok().as_deref(), Some("0" | "false" | "off"));
         let use_qsa_1scale = qsa_nax
-            && kv_q8
+            && matches!(kv_fmt, Qwen4KvFmt::Q8 | Qwen4KvFmt::Nvfp4)
             && qsa_nax_int8_ok(gpu)
             && !matches!(std::env::var("LUNATIC_QSA_INT8").ok().as_deref(), Some("0" | "false" | "off"));
         // On M5+ the feed-forward half adds the mixer's output (`i_attn_out`, F16 there) to the streams along with its own,
@@ -1053,7 +1053,7 @@ impl Qwen4Prefill {
                         add_mm(&mut trunk_steps, &mut pipes, w_idx_k, &bufs[i_pf_cur_f16], &bufs[i_idx_k], true, 0, 64, 64, 64, 128, 1, false, 1, 1, dummy, dummy, None, false)?;
                         let p_prep_kv = push_pipe(
                             &mut pipes,
-                            pipe_q4_qsa_kv(gpu, QSA_OP_PREP, 1, kv_q8, &bufs[i_big0], &bufs[i_k_in], &bufs[i_v_in], &keep[*i_qk_norms], &bufs[i_big1], &bufs[i_big2], &keep[i_kv_cache], &bufs[i_pf_frame])?,
+                            pipe_q4_qsa_kv(gpu, QSA_OP_PREP, 1, kv_fmt, &bufs[i_big0], &bufs[i_k_in], &bufs[i_v_in], &keep[*i_qk_norms], &bufs[i_big1], &bufs[i_big2], &keep[i_kv_cache], &bufs[i_pf_frame])?,
                         );
                         let pc_prep = PcQ4Qsa { op: QSA_OP_PREP, layer: *qsa_idx, ctx, n_head: nh as u32, n_kv: nkv as u32, hd: hd as u32, n_rot: cfg.rope_dims, top_blk: top_blk as u32, f0: eps, f1: cfg.rope_base };
                         trunk_steps.push(PfStep::Op {
@@ -1091,7 +1091,7 @@ impl Qwen4Prefill {
                         if !prep_nax {
                             let p_prep = push_pipe(
                                 &mut pipes,
-                                pipe_q4_qsa_kv(gpu, QSA_OP_PREP, 1, kv_q8, &bufs[i_big0], &bufs[i_k_in], &bufs[i_v_in], &keep[*i_qk_norms], &bufs[i_big1], &bufs[i_big2], &keep[i_kv_cache], &bufs[i_pf_frame])?,
+                                pipe_q4_qsa_kv(gpu, QSA_OP_PREP, 1, kv_fmt, &bufs[i_big0], &bufs[i_k_in], &bufs[i_v_in], &keep[*i_qk_norms], &bufs[i_big1], &bufs[i_big2], &keep[i_kv_cache], &bufs[i_pf_frame])?,
                             );
                             let pc_prep = PcQ4Qsa { op: QSA_OP_PREP, layer: *qsa_idx, ctx, n_head: nh as u32, n_kv: nkv as u32, hd: hd as u32, n_rot: cfg.rope_dims, top_blk: top_blk as u32, f0: eps, f1: cfg.rope_base };
                             trunk_steps.push(PfStep::Op {
@@ -1115,21 +1115,21 @@ impl Qwen4Prefill {
                     // Dense FA2 (pos0+n <= 2050) + 4-Query Union Gather Sparse XMX FA2 (pos0+n > 2050)!
                     // Note: OP 2 writes `union_blks [ceil(N/4), 2049 u32]` (~4 MiB) right into dead `i_big0`!
                     let (q, gate, kv, out, fr, lists) = (&bufs[i_big1], &bufs[i_big2], &keep[i_kv_cache], &bufs[i_med0], &bufs[i_pf_frame], &bufs[i_union_blks]);
-                    let nax = i_qsa_q.map(|i| pipe_q4_qsa_prefill_nax(gpu, kv_q8, q, gate, kv, out, fr, lists, &bufs[i])).transpose()?;
+                    let nax = i_qsa_q.map(|i| pipe_q4_qsa_prefill_nax(gpu, kv_fmt, q, gate, kv, out, fr, lists, &bufs[i])).transpose()?;
                     let (p_stage, p_sparse, p_dense) = match nax {
                         Some([_, sparse, dense]) if prep_nax => {
-                            let stage = pipe_q4_qsa_prep_nax(gpu, kv_q8, eps, cfg.rope_base, q, &bufs[i_k_in], &bufs[i_v_in], &keep[*i_qk_norms], &bufs[i_qsa_q.unwrap()], gate, kv, fr)?;
+                            let stage = pipe_q4_qsa_prep_nax(gpu, kv_fmt, eps, cfg.rope_base, q, &bufs[i_k_in], &bufs[i_v_in], &keep[*i_qk_norms], &bufs[i_qsa_q.unwrap()], gate, kv, fr)?;
                             (Some(stage), Some(sparse), dense)
                         }
                         Some([stage, sparse, dense]) => (Some(stage), Some(sparse), dense),
-                        None => (None, None, pipe_q4_qsa_fa_opt(gpu, kv_q8, false, q, gate, kv, out, fr, dummy, dummy)?),
+                        None => (None, None, pipe_q4_qsa_fa_opt(gpu, kv_fmt, false, q, gate, kv, out, fr, dummy, dummy)?),
                     };
                     let pi_stage = p_stage.map(|p| push_pipe(&mut pipes, p));
                     let pi_dense = push_pipe(&mut pipes, p_dense);
                     let (pi_sparse, pi_iq_mm, pi_iq_mm_lg, iq_nax, pi_iq_prep, pi_idx_sc, pi_idx_i8, pi_idx_top, pi_idx_union) = if allow_sparse {
                         let p_sparse = match p_sparse {
                             Some(p) => p,
-                            None => pipe_q4_qsa_fa_sparse(gpu, kv_q8, q, gate, kv, out, fr, lists)?,
+                            None => pipe_q4_qsa_fa_sparse(gpu, kv_fmt, q, gate, kv, out, fr, lists)?,
                         };
                         let pi_sparse = push_pipe(&mut pipes, p_sparse);
                         let (pi_iq_mm, pi_iq_mm_lg, iq_nax) = if mm_prefill_nax_supported(gpu, w_idx_q.canon, 0, w_idx_q.rows, w_idx_q.k, 1) {
@@ -1170,7 +1170,7 @@ impl Qwen4Prefill {
                     let pi_qsa_1s = if use_qsa_1scale {
                         if let Some(i_st) = i_qsa_q {
                             let [p_rep, p_sp1, p_dn1] = pipe_q4_qsa_prefill_1scale_nax(
-                                gpu, &bufs[i_big0], gate, kv, out, fr, lists, &bufs[i_st],
+                                gpu, kv_fmt, &bufs[i_big0], gate, kv, out, fr, lists, &bufs[i_st],
                             )?;
                             Some((push_pipe(&mut pipes, p_rep), push_pipe(&mut pipes, p_sp1), push_pipe(&mut pipes, p_dn1)))
                         } else {
@@ -1545,7 +1545,7 @@ impl Qwen4Prefill {
                 add_mm(&mut ms, &mut pipes, w_idx_k, &bufs[i_pf_cur_f16], &bufs[i_idx_k], true, 0, 64, 64, 64, 128, 1, false, 1, 1, dummy, dummy, None, false)?;
                 let p_prep = push_pipe(
                     &mut pipes,
-                    pipe_q4_qsa_kv(gpu, QSA_OP_PREP, 1, kv_q8, &bufs[i_big0], &bufs[i_k_in], &bufs[i_v_in], &keep[*i_qk_norms], &bufs[i_big1], &bufs[i_big2], &keep[i_kv_cache], &bufs[i_pf_frame])?,
+                    pipe_q4_qsa_kv(gpu, QSA_OP_PREP, 1, kv_fmt, &bufs[i_big0], &bufs[i_k_in], &bufs[i_v_in], &keep[*i_qk_norms], &bufs[i_big1], &bufs[i_big2], &keep[i_kv_cache], &bufs[i_pf_frame])?,
                 );
                 let pc_prep = PcQ4Qsa { op: QSA_OP_PREP, layer: *qsa_idx, ctx, n_head: nh as u32, n_kv: nkv as u32, hd: hd as u32, n_rot: cfg.rope_dims, top_blk: (cfg.idx_top_k / cfg.idx_kpool), f0: eps, f1: cfg.rope_base };
                 ms.push(PfStep::Op {

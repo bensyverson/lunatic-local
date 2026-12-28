@@ -446,7 +446,7 @@ impl Lanes {
 
         if kind == Kind::Commit {
             let n_qsa = self.layers.iter().filter(|l| matches!(l, LaneLayer::Qsa { .. })).count() as u32;
-            let head_words = if s.kv_q8 { 68 } else { s.hd / 2 };
+            let head_words = s.kv_fmt.head_u32(s.hd as usize) as u32;
             let tap_words = taps.as_ref().map_or(0, |(_, bytes)| (bytes / 4) as u32);
             let (d, t) = (gdn.dummy, taps.as_ref().map_or(gdn.dummy, |(b, _)| b));
             let p = push_pipe(&mut pipes, pipe_q4_op(gpu, Q4_OP_TREE_COMPACT_KV, m, &bank.kv, t, d, d, d, &own.frame)?);

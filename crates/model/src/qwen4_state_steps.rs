@@ -64,7 +64,7 @@ pub(super) struct StateShape {
     pub idx_hd: u32,
     pub top_blk: u32,
     pub qsa_dec_sk: u32,
-    pub kv_q8: bool,
+    pub kv_fmt: Qwen4KvFmt,
     pub n_rot: u32,
     pub rope_base: f32,
     pub eps: f32,
@@ -289,7 +289,7 @@ pub(super) fn qsa_state_steps(
     let d = b.dummy;
     let bytes = |pc: &PcQ4Qsa| bytemuck::bytes_of(pc).to_vec();
     let rows = b.kv_rows;
-    let p_prep = push_pipe(pipes, pipe_q4_qsa_kv(gpu, QSA_OP_PREP, m, s.kv_q8, b.q_gate, b.k_in, b.v_in, qk_norms, b.q_buf, b.gate_buf, b.kv, b.frame)?);
+    let p_prep = push_pipe(pipes, pipe_q4_qsa_kv(gpu, QSA_OP_PREP, m, s.kv_fmt, b.q_gate, b.k_in, b.v_in, qk_norms, b.q_buf, b.gate_buf, b.kv, b.frame)?);
     let main = |op: u32| PcQ4Qsa { n_head: s.nh, n_kv: s.nkv, hd: s.hd, ..s.qsa(op, qsa_idx, rows) };
     steps.push(q4_step(p_prep, bytes(&main(QSA_OP_PREP)), if kv_done { s.nh } else { s.nh + s.nkv }, m, true));
     let eff_idx_h = if need_idx_q { s.idx_h } else { 0 };
@@ -319,12 +319,12 @@ pub(super) fn qsa_state_steps(
     // Split-K (SK=8) GQA-8 XMX Decode Attention (8x less KV reads + 32x fewer barriers!) + Reduce/Gate/Quant!
     if (gpu.coopmat.supported && gpu.coopmat.f16_m == 8) || (s.hd == 256 && use_qsa_wave32(gpu)) {
         let p_dec0 = if s.nax(gpu, m) && s.nh == 8 * s.nkv && s.hd == 256 {
-            kernels::qwen4::pipe_q4_qsa_dec_nax_m(gpu, m, s.kv_q8, b.q_buf, b.kv, b.idx_sel, b.part_o, b.part_ml, b.frame)?
+            kernels::qwen4::pipe_q4_qsa_dec_nax_m(gpu, m, s.kv_fmt, b.q_buf, b.kv, b.idx_sel, b.part_o, b.part_ml, b.frame)?
         } else {
-            pipe_q4_qsa_dec_xmx(gpu, 0, s.kv_q8, b.q_buf, b.kv, b.idx_sel, b.part_o, b.part_ml, b.frame)?
+            pipe_q4_qsa_dec_xmx(gpu, 0, s.kv_fmt, b.q_buf, b.kv, b.idx_sel, b.part_o, b.part_ml, b.frame)?
         };
         let p_dec0 = push_pipe(pipes, p_dec0);
-        let p_dec1 = push_pipe(pipes, pipe_q4_qsa_dec_xmx(gpu, 1, s.kv_q8, b.gate_buf, b.part_o, b.part_ml, b.attn_q8, b.attn_sa, b.frame)?);
+        let p_dec1 = push_pipe(pipes, pipe_q4_qsa_dec_xmx(gpu, 1, s.kv_fmt, b.gate_buf, b.part_o, b.part_ml, b.attn_q8, b.attn_sa, b.frame)?);
         let pc = PcQ4QsaDecXmx {
             layer: qsa_idx,
             ctx: rows,
@@ -338,7 +338,7 @@ pub(super) fn qsa_state_steps(
         steps.push(q4_step(p_dec0, bytemuck::bytes_of(&pc).to_vec(), s.qsa_dec_sk, m * s.nkv * q_blks, true));
         steps.push(q4_step(p_dec1, bytemuck::bytes_of(&pc).to_vec(), s.nh, m, true));
     } else {
-        let p_att = push_pipe(pipes, pipe_q4_qsa_kv(gpu, QSA_OP_ATTN_GATE_Q, m, s.kv_q8, b.q_buf, b.gate_buf, b.kv, b.idx_sel, d, b.frame, b.attn_q8, b.attn_sa)?);
+        let p_att = push_pipe(pipes, pipe_q4_qsa_kv(gpu, QSA_OP_ATTN_GATE_Q, m, s.kv_fmt, b.q_buf, b.gate_buf, b.kv, b.idx_sel, d, b.frame, b.attn_q8, b.attn_sa)?);
         let pc = PcQ4Qsa { f0: 1.0 / (s.hd as f32).sqrt(), f1: 0.0, ..main(QSA_OP_ATTN_GATE_Q) };
         steps.push(q4_step(p_att, bytes(&pc), s.nh, m, true));
     }

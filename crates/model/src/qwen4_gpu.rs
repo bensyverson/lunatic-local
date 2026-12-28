@@ -1486,12 +1486,14 @@ fn ranked_verify_mode_for_sample(sc: &SampleCfg, m: usize) -> VerifyLogits {
     }
 }
 
+pub use kernels::qwen4::Qwen4KvFmt;
+
 pub struct Qwen4Gpu {
     pub cfg: Qwen4Config,
     pub ctx: u32,
     pub batch_m: usize,
     pub has_mtp: bool,
-    pub kv_q8: bool,
+    pub kv_fmt: Qwen4KvFmt,
     pub gdn_f16: bool,
     pub replay_ssm: bool,
     pub last_prefix_hit: usize,
@@ -1818,13 +1820,75 @@ fn prefix_slot_res_end_survives_logits_eviction_and_clears_on_ephemeral_reset() 
     assert_eq!(eph[1].exact_pred, Some(42));
 }
 
-/// Whether the KV cache is Q8_0: automatic past 8K ctx (1.46 GiB at 131K vs 2.75 GiB F16), or `QWEN4_KV_Q8=0|1`.
-fn qwen4_kv_q8(ctx_aligned: u32) -> bool {
-    match std::env::var("QWEN4_KV_Q8").ok().as_deref() {
-        Some("1") | Some("true") => true,
-        Some("0") | Some("false") => false,
-        _ => ctx_aligned > 8192,
+/// KV cache storage format for Qwen4 QSA layers:
+/// 1. `QWEN4_KV_FMT=f16|q8|nvfp4` (explicit override; `nvfp4` requires macOS Metal + `hd == 256`).
+/// 2. Legacy `QWEN4_KV_Q8=0|1` (`0 -> F16`, `1 -> Q8`).
+/// 3. Auto: `Nvfp4` on macOS Metal when `ctx_aligned > 8192 && hd == 256 && !exact`,
+///    otherwise `Q8` when `ctx_aligned > 8192`, `F16` when `<= 8192`.
+fn qwen4_kv_fmt_from(ctx_aligned: u32, hd: usize, exact: bool, env_fmt: Option<&str>, env_q8: Option<&str>) -> Qwen4KvFmt {
+    if let Some(raw) = env_fmt {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "f16" | "fp16" => return Qwen4KvFmt::F16,
+            "q8" | "q8_0" => return Qwen4KvFmt::Q8,
+            "nvfp4" => {
+                if cfg!(target_os = "macos") && hd == 256 {
+                    return Qwen4KvFmt::Nvfp4;
+                }
+                eprintln!("qwen4: QWEN4_KV_FMT=nvfp4 requires macOS Metal with head_dim=256; falling back to q8_0");
+                return Qwen4KvFmt::Q8;
+            }
+            "" => {}
+            other => eprintln!("qwen4: unknown QWEN4_KV_FMT={other:?} (expected f16|q8|nvfp4); using default"),
+        }
     }
+    match env_q8 {
+        Some("1") | Some("true") => Qwen4KvFmt::Q8,
+        Some("0") | Some("false") => Qwen4KvFmt::F16,
+        _ if ctx_aligned > 8192 => {
+            if cfg!(target_os = "macos") && hd == 256 && !exact {
+                Qwen4KvFmt::Nvfp4
+            } else {
+                Qwen4KvFmt::Q8
+            }
+        }
+        _ => Qwen4KvFmt::F16,
+    }
+}
+
+fn qwen4_kv_fmt(ctx_aligned: u32, hd: usize, exact: bool) -> Qwen4KvFmt {
+    qwen4_kv_fmt_from(
+        ctx_aligned,
+        hd,
+        exact,
+        std::env::var("QWEN4_KV_FMT").ok().as_deref(),
+        std::env::var("QWEN4_KV_Q8").ok().as_deref(),
+    )
+}
+
+#[test]
+fn qwen4_kv_fmt_selection_rules() {
+    // Explicit QWEN4_KV_FMT takes precedence over legacy QWEN4_KV_Q8.
+    assert_eq!(qwen4_kv_fmt_from(4096, 256, false, Some("f16"), Some("1")), Qwen4KvFmt::F16);
+    assert_eq!(qwen4_kv_fmt_from(4096, 256, false, Some("q8"), Some("0")), Qwen4KvFmt::Q8);
+    assert_eq!(qwen4_kv_fmt_from(4096, 256, false, Some("q8_0"), Some("0")), Qwen4KvFmt::Q8);
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(qwen4_kv_fmt_from(4096, 256, false, Some("nvfp4"), Some("0")), Qwen4KvFmt::Nvfp4);
+        assert_eq!(qwen4_kv_fmt_from(16384, 256, false, None, None), Qwen4KvFmt::Nvfp4);
+        // Exact verify or non-256 head_dim falls back to Q8 past 8K.
+        assert_eq!(qwen4_kv_fmt_from(16384, 256, true, None, None), Qwen4KvFmt::Q8);
+        assert_eq!(qwen4_kv_fmt_from(16384, 128, false, None, None), Qwen4KvFmt::Q8);
+        assert_eq!(qwen4_kv_fmt_from(16384, 128, false, Some("nvfp4"), None), Qwen4KvFmt::Q8);
+    }
+    // Legacy QWEN4_KV_Q8 honored when QWEN4_KV_FMT unset.
+    assert_eq!(qwen4_kv_fmt_from(16384, 256, false, None, Some("1")), Qwen4KvFmt::Q8);
+    assert_eq!(qwen4_kv_fmt_from(16384, 256, false, None, Some("0")), Qwen4KvFmt::F16);
+    // <= 8192 defaults to F16.
+    assert_eq!(qwen4_kv_fmt_from(8192, 256, false, None, None), Qwen4KvFmt::F16);
+    // Head sizes.
+    assert_eq!(Qwen4KvFmt::F16.head_bytes(256), 512);
+    assert_eq!(Qwen4KvFmt::Q8.head_bytes(256), 272);
+    assert_eq!(Qwen4KvFmt::Nvfp4.head_bytes(256), 144);
 }
 
 impl Qwen4Gpu {
@@ -2023,6 +2087,8 @@ impl Qwen4Gpu {
         let nv = cfg.dt_rank as usize;
         let nk = cfg.n_group as usize;
         let d_state = cfg.d_state as usize;
+        let exact = exact_verify(gpu);
+        let kv_fmt = qwen4_kv_fmt(ctx_aligned, hd, exact);
         let vocab = cfg.vocab_size as usize;
 
         // Open lazy SSD PLE table if model uses PLE
@@ -2052,7 +2118,7 @@ impl Qwen4Gpu {
                 .filter(|e| !e.name.starts_with("per_layer_token_embd"))
                 .map(|e| e.codes_len + e.params_len)
                 .sum();
-            let est_kv_head_bytes = if qwen4_kv_q8(ctx_aligned) { 68 * 4 } else { hd * 2 };
+            let est_kv_head_bytes = kv_fmt.head_bytes(hd);
             let est_kv_tok_bytes = (n_qsa_total as u64)
                 .saturating_mul((2 * nkv * est_kv_head_bytes) as u64);
             let est_kv_bank_bytes = (ctx_aligned as u64).saturating_mul(est_kv_tok_bytes);
@@ -2324,8 +2390,7 @@ impl Qwen4Gpu {
                 if heap == 0 {
                     true
                 } else {
-                    let kv_q8_est = qwen4_kv_q8(ctx_aligned);
-                    let kv_head_u32_est = if kv_q8_est { 68u64 } else { (hd / 2) as u64 };
+                    let kv_head_u32_est = kv_fmt.head_u32(hd) as u64;
                     let bank_est = (n_qsa_total as u64)
                         * ((ctx_aligned as u64) * 2 * (nkv as u64) * kv_head_u32_est * 4
                             + ((ctx_aligned / 4) as u64) * (idx_hd as u64) * 2);
@@ -2394,8 +2459,7 @@ impl Qwen4Gpu {
             }
         };
         let moe_streamer = if is_moe_streaming {
-            let kv_q8_est = qwen4_kv_q8(ctx_aligned);
-            let kv_head_u32_est = if kv_q8_est { 68u64 } else { (hd / 2) as u64 };
+            let kv_head_u32_est = kv_fmt.head_u32(hd) as u64;
             let kv_bytes_exact = (ctx_aligned as u64)
                 .saturating_mul(n_qsa_total as u64)
                 .saturating_mul(2 * (nkv as u64) * kv_head_u32_est * 4)
@@ -2558,8 +2622,7 @@ impl Qwen4Gpu {
         let i_ple_conv = alloc_bytes(&mut keep, gpu, (n_slots_state * ple_conv_bytes) as u64)?;
 
         let max_pool = (ctx_aligned / 4) as usize;
-        let kv_q8 = qwen4_kv_q8(ctx_aligned);
-        let kv_head_u32 = if kv_q8 { 68usize } else { hd / 2 };
+        let kv_head_u32 = kv_fmt.head_u32(hd);
         let i_kv_cache = alloc_bytes(
             &mut keep,
             gpu,
@@ -2761,7 +2824,7 @@ impl Qwen4Gpu {
             idx_hd: idx_hd as u32,
             top_blk: top_blk as u32,
             qsa_dec_sk: qsa_dec_sk as u32,
-            kv_q8,
+            kv_fmt,
             n_rot: cfg.rope_dims,
             rope_base: cfg.rope_base,
             eps,
@@ -3043,7 +3106,7 @@ impl Qwen4Gpu {
                         steps.push(q4_step(pik, pushik, gik, giky, false));
                         let p_prep = push_pipe(
                             pipes,
-                            pipe_q4_qsa_kv(gpu, QSA_OP_PREP, m, kv_q8, &keep[i_q_gate], &keep[i_k_in], &keep[i_v_in], &keep[*i_qk_norms], &keep[i_q_buf], &keep[i_gate_buf], &keep[i_kv_cache], &keep[frame_buf])?,
+                            pipe_q4_qsa_kv(gpu, QSA_OP_PREP, m, kv_fmt, &keep[i_q_gate], &keep[i_k_in], &keep[i_v_in], &keep[*i_qk_norms], &keep[i_q_buf], &keep[i_gate_buf], &keep[i_kv_cache], &keep[frame_buf])?,
                         );
                         // Pure KV-only prep (`n_head = 0` skips all 32 Q workgroups!)
                         let pc_prep = PcQ4Qsa { op: QSA_OP_PREP, layer: *qsa_idx, ctx: ctx_aligned, n_head: 0, n_kv: nkv as u32, hd: hd as u32, n_rot: cfg.rope_dims, top_blk: top_blk as u32, f0: eps, f1: cfg.rope_base };
@@ -4029,7 +4092,7 @@ impl Qwen4Gpu {
                 &blocks,
                 mtp_w.as_ref(),
                 ctx_aligned,
-                kv_q8,
+                kv_fmt,
                 i_dummy,
                 i_res_hc,
                 i_mtp_h_in,
@@ -4395,7 +4458,8 @@ impl Qwen4Gpu {
             let total_anchors = slots + bonus_anchors;
             let init_mib = (kv0 + pool0) as f64 / (1u64 << 20) as f64;
             eprintln!(
-                "Qwen4: {slots} prompt history banks (up to {:.2} GiB/bank, starting at {init_mib:.1} MiB / {cap0} rows) + {total_anchors} recurrent branch anchors ({:.1} MiB/anchor)",
+                "Qwen4: {slots} prompt history banks (kv={}, up to {:.2} GiB/bank, starting at {init_mib:.1} MiB / {cap0} rows) + {total_anchors} recurrent branch anchors ({:.1} MiB/anchor)",
+                kv_fmt.label(),
                 bank_bytes as f64 / (1u64 << 30) as f64,
                 anchor_bytes as f64 / (1u64 << 20) as f64,
             );
@@ -4467,7 +4531,7 @@ impl Qwen4Gpu {
             ctx: ctx_aligned,
             batch_m: m_cap,
             has_mtp: mtp_w.is_some(),
-            kv_q8,
+            kv_fmt,
             gdn_f16,
             replay_ssm,
             last_prefix_hit: 0,
@@ -4658,8 +4722,8 @@ impl Qwen4Gpu {
             .filter(|h| real && !h.is_empty())
             .map(|h| Path::new(&h).join("Library/Caches/lunatic-local/qwen4-step-costs.txt"));
         let rest = format!(
-            "{} nax={} m={} kv_q8={} ctx={}",
-            gpu.device_name(), gpu.has_nax(), self.batch_m, self.kv_q8, self.ctx
+            "{} nax={} m={} kv={} ctx={}",
+            gpu.device_name(), gpu.has_nax(), self.batch_m, self.kv_fmt.label(), self.ctx
         );
         let key = qwen4_spec::cost_key(&files, &rest);
         if let Some(t) = file.as_ref().filter(|_| !refresh).and_then(|f| CostTable::load(f, &key)) {
@@ -7009,7 +7073,7 @@ impl Qwen4Gpu {
         put_u64(&mut w, KV_SNAPSHOT_MAGIC as u64 | (KV_SNAPSHOT_VERSION as u64) << 32);
         for v in ident.into_iter().chain([
             self.ctx as u64,
-            self.kv_q8 as u64,
+            self.kv_fmt as u64,
             self.gdn_f16 as u64,
             self.n_qsa_total as u64,
             self.kv_token_bytes,

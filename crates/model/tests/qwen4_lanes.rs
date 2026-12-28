@@ -1070,11 +1070,28 @@ fn requests_of_any_size_end() -> Result<()> {
     Ok(())
 }
 
-/// How alike two copies of a part of the state are: the convolution inputs are FP32, the KV cache may be Q8_0, whose
-/// scales are few enough to pass for codes, the rest is FP16.
-fn state_cosine(part: &str, a: &[u8], b: &[u8], kv_q8: bool) -> f64 {
+/// How alike two copies of a part of the state are: the convolution inputs are FP32, the KV cache may be Q8_0 or NVFP4,
+/// the rest is FP16.
+fn state_cosine(part: &str, a: &[u8], b: &[u8], kv_fmt: model::qwen4_gpu::Qwen4KvFmt) -> f64 {
+    const NVFP4_MAG: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
     let floats = |v: &[u8]| -> Vec<f32> {
-        if part == "kv" && kv_q8 {
+        if part == "kv" && kv_fmt == model::qwen4_gpu::Qwen4KvFmt::Nvfp4 {
+            let mut out = Vec::with_capacity((v.len() / 144) * 256);
+            for head in v.chunks_exact(144) {
+                for b in 0..16 {
+                    let sc = f16::from_bits(u16::from(head[b] & 0x7F) << 7).to_f32() * 256.0;
+                    for i in 0..8 {
+                        let byte = head[16 + b * 8 + i];
+                        for k in 0..2 {
+                            let nib = (byte >> (4 * k)) & 0xF;
+                            let mag = NVFP4_MAG[(nib & 7) as usize] * sc;
+                            out.push(if (nib & 8) != 0 { -mag } else { mag });
+                        }
+                    }
+                }
+            }
+            out
+        } else if part == "kv" && kv_fmt == model::qwen4_gpu::Qwen4KvFmt::Q8 {
             v.iter().map(|&x| f32::from(x as i8)).collect()
         } else if part.ends_with("conv") {
             v.chunks_exact(4).map(|x| f32::from_le_bytes([x[0], x[1], x[2], x[3]])).collect()
@@ -1128,7 +1145,7 @@ fn lanes_and_everything_else_share_one_prefix_cache() -> Result<()> {
                     continue;
                 }
                 same = false;
-                let cos = state_cosine(part.0, &part.1, &want.1, long);
+                let cos = state_cosine(part.0, &part.1, &want.1, eng.kv_fmt);
                 let low = lowest.entry(part.0).or_insert(1.0f64);
                 *low = low.min(cos);
                 assert!(cos > 0.9, "{tag}: {} after {hit} tokens has cosine {cos} to a fresh one", part.0);
@@ -1598,7 +1615,7 @@ fn segmented_cold_lane_admit_matches_single_and_handles_identicals_and_cancel() 
                     assert_same(&st_b, &st_s, &format!("{label} drafter={drafter} sampled={sampled} lane={i}"));
                 } else {
                     for (a, b) in st_b.iter().zip(&st_s) {
-                        let cos = state_cosine(a.0, &a.1, &b.1, false);
+                        let cos = state_cosine(a.0, &a.1, &b.1, model::qwen4_gpu::Qwen4KvFmt::F16);
                         assert!(cos > 0.99999, "{label} drafter={drafter} sampled={sampled} lane={i} part {}: cos={cos:.8}", a.0);
                     }
                 }

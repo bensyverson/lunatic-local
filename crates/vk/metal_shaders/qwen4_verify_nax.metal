@@ -1434,11 +1434,11 @@ kernel void main0(
 // share a KV head) with keys and values going straight into `matmul2d`. A threadgroup has 4 simdgroups: for the
 // scores each takes 32 of a step's 128 KV rows, for the output each takes 64 of the 256 dimensions.
 struct Pc { uint layer; uint ctx; uint n_head; uint n_kv; uint top_blk; uint split_k; float scale; };
-constexpr constant bool KV_Q8 = SPEC_1 != 0u;
+constexpr constant uint KV_FMT = SPEC_1;
 constexpr constant uint HD = 256u;
-constexpr constant uint ROW = KV_Q8 ? 272u : 512u; // bytes of a KV row: 8 half scales and int8, or half
+constexpr constant uint ROW = (KV_FMT == 2u) ? 144u : ((KV_FMT == 1u) ? 272u : 512u);
 
-// Four dimensions `d .. d + 3` of a row, with preloaded Q8 block scale `sc` when `KV_Q8`.
+// Four dimensions `d .. d + 3` of a row, with preloaded Q8 block scale `sc` when `KV_FMT == 1`.
 inline half4 kv4_sc(device const uchar* row, uint d, float sc) {
 #if SPEC_1 == 0
     (void)sc;
@@ -1446,6 +1446,22 @@ inline half4 kv4_sc(device const uchar* row, uint d, float sc) {
 #else
     return half4(float4(*reinterpret_cast<device const char4*>(row + 16u + d)) * sc);
 #endif
+}
+
+constant half NVFP4_LUT_DEC[16] = {
+     0.0h,  0.5h,  1.0h,  1.5h,  2.0h,  3.0h,  4.0h,  6.0h,
+    -0.0h, -0.5h, -1.0h, -1.5h, -2.0h, -3.0h, -4.0h, -6.0h,
+};
+
+inline half4 kv4_nvfp4(device const uchar* row, uint d, uint sb) {
+    const half sc_h = as_type<half>(ushort((sb & 0x7Fu) << 7u)) * 256.0h;
+    const ushort nan_h = (sb == 0x7Fu) ? ushort(0x7E00u) : ushort(0u);
+    const uint p16 = uint(*reinterpret_cast<device const ushort*>(row + 16u + (d >> 1u)));
+    const half4 raw = half4(NVFP4_LUT_DEC[p16 & 0xFu],
+                            NVFP4_LUT_DEC[(p16 >> 4u) & 0xFu],
+                            NVFP4_LUT_DEC[(p16 >> 8u) & 0xFu],
+                            NVFP4_LUT_DEC[(p16 >> 12u) & 0xFu]) * sc_h;
+    return as_type<half4>(as_type<ushort4>(raw) | nan_h);
 }
 
 kernel void main0(
@@ -1554,18 +1570,31 @@ kernel void main0(
             }
             #pragma unroll
             for (uint b = 0u; b < HD / STEP; ++b) {
+#if SPEC_1 == 2
+                uint ksc_pair[4];
+                #pragma unroll
+                for (uint j = 0u; j < 4u; ++j) {
+                    ksc_pair[j] = uint(*reinterpret_cast<device const ushort*>(k[j] + b * 2u));
+                }
+#else
                 float ksc[4];
                 #pragma unroll
                 for (uint j = 0u; j < 4u; ++j) {
-                    ksc[j] = KV_Q8 ? float(reinterpret_cast<device const half*>(k[j])[b]) : 0.0f;
+                    ksc[j] = (KV_FMT == 1u) ? float(reinterpret_cast<device const half*>(k[j])[b]) : 0.0f;
                 }
+#endif
                 #pragma unroll
                 for (uint t = 0u; t < 2u; ++t) {
                     #pragma unroll
                     for (uint i = 0u; i < 4u; ++i) { xs[8u * t + i] = q[2u * b + t][i]; }
                     #pragma unroll
                     for (uint j = 0u; j < 4u; ++j) {
+#if SPEC_1 == 2
+                        const uint sb = (t == 0u) ? (ksc_pair[j] & 0xFFu) : (ksc_pair[j] >> 8u);
+                        const half4 v = kv4_nvfp4(k[j], b * STEP + 16u * t + k0, sb);
+#else
                         const half4 v = kv4_sc(k[j], b * STEP + 16u * t + k0, ksc[j]);
+#endif
                         #pragma unroll
                         for (uint i = 0u; i < 4u; ++i) { ks[4u * (4u * t + j) + i] = v[i]; }
                     }
@@ -1621,10 +1650,19 @@ kernel void main0(
                 // Right element 4 (4 (j / 2) + 2 t + j % 2) + i is KV row lane_row + 8 j, dimension 16 t + lane_k + i.
                 #pragma unroll
                 for (uint j = 0u; j < 4u; ++j) {
-                    const float vsc = KV_Q8 ? float(reinterpret_cast<device const half*>(v[j])[vblk]) : 0.0f;
+#if SPEC_1 == 2
+                    const uint vsc_pair = uint(*reinterpret_cast<device const ushort*>(v[j] + vblk * 2u));
+#else
+                    const float vsc = (KV_FMT == 1u) ? float(reinterpret_cast<device const half*>(v[j])[vblk]) : 0.0f;
+#endif
                     #pragma unroll
                     for (uint t = 0u; t < 2u; ++t) {
+#if SPEC_1 == 2
+                        const uint sb = (t == 0u) ? (vsc_pair & 0xFFu) : (vsc_pair >> 8u);
+                        const half4 a = kv4_nvfp4(v[j], sg * 64u + d * 32u + 16u * t + k0, sb);
+#else
                         const half4 a = kv4_sc(v[j], sg * 64u + d * 32u + 16u * t + k0, vsc);
+#endif
                         #pragma unroll
                         for (uint i = 0u; i < 4u; ++i) { vo[4u * (4u * (j / 2u) + 2u * t + j % 2u) + i] = a[i]; }
                     }

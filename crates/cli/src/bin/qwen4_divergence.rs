@@ -724,7 +724,7 @@ fn main() -> Result<()> {
     let mut q4 = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, args.ctx, args.batch_m, None, false, None, 1)?;
     let vocab = cfg.vocab_size as usize;
     let widths = q4.verify_widths();
-    let kv = if q4.kv_q8 { "q8_0" } else { "f16" };
+    let kv = q4.kv_fmt.label();
     println!(
         "{} | ctx={} kv={kv} nax={} verify widths={widths:?} | loaded in {:.1}s",
         gpu.device_name(), args.ctx, gpu.has_nax(), t.elapsed().as_secs_f64()

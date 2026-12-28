@@ -16,7 +16,7 @@ using namespace metal;
 
 constexpr constant uint SPEC_OP = SPEC_0;
 constexpr constant uint BATCH_M = SPEC_1;
-constexpr constant uint KV_Q8   = SPEC_2;
+constexpr constant uint KV_FMT  = SPEC_2;
 
 constexpr constant uint QSA_OP_PREP        = 0u;
 constexpr constant uint QSA_OP_IDX_PREP    = 1u;
@@ -70,11 +70,84 @@ inline void store_kv_q8_b6(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
+// NVFP4 KV quantize/dequantize adapted from Splash 1.9.2 runtime/metal/kernels/common/kv_nvfp4.h (commit 9b9c018, Apache-2.0).
+constant float NVFP4_MIDPOINTS[7] = {0.25f, 0.75f, 1.25f, 1.75f, 2.5f, 3.5f, 5.0f};
+constexpr constant uint NVFP4_NAN_SCALE = 0x7Fu;
+
+inline float nvfp4_scale(float amax) {
+    const float y = clamp(amax * (1.0f / 6.0f), 0x1p-9f, 448.0f);
+    const uint exponent = max(as_type<uint>(y) >> 23u, 127u - 6u) - 3u;
+    const float quantum = as_type<float>(exponent << 23u);
+    const float inverse = as_type<float>((254u - exponent) << 23u);
+    return rint(y * inverse) * quantum;
+}
+
+inline uint nvfp4_scale_byte(float scale) {
+    return uint(as_type<ushort>(half(scale * (1.0f / 256.0f)))) >> 7u;
+}
+
+inline uint nvfp4_code(float value, float scale) {
+    const float magnitude = as_type<float>(as_type<uint>(value) & 0x7FFFFFFFu);
+    uint code = 0u;
+    #pragma unroll
+    for (uint m = 0u; m < 7u; ++m) {
+        code += uint((m & 1u) != 0u ? (magnitude >= NVFP4_MIDPOINTS[m] * scale)
+                                    : (magnitude >  NVFP4_MIDPOINTS[m] * scale));
+    }
+    return (code != 0u && (as_type<uint>(value) & 0x80000000u) != 0u) ? (code | 8u) : code;
+}
+
+inline void store_kv_nvfp4_b6(
+    device uint* b6u,
+    threadgroup float* sm,
+    uint head_base,
+    float val,
+    uint t,
+    uint warp,
+    uint lane
+) {
+    const uint bits = as_type<uint>(val);
+    uint nonfinite = uint((bits & 0x7F800000u) == 0x7F800000u);
+    float amax = (nonfinite != 0u) ? 0.0f : as_type<float>(bits & 0x7FFFFFFFu);
+    #pragma unroll
+    for (ushort mask = 8u; mask > 0u; mask >>= 1u) {
+        amax = max(amax, simd_shuffle_xor(amax, mask));
+        nonfinite |= simd_shuffle_xor(nonfinite, mask);
+    }
+    const float scale = nvfp4_scale(amax);
+    const uint sc_byte = (nonfinite != 0u) ? NVFP4_NAN_SCALE : nvfp4_scale_byte(scale);
+    const uint code = nvfp4_code(val, scale);
+    const uint b0 = code | (simd_shuffle_xor(code, 1u) << 4u);
+    const uint p16 = b0 | (simd_shuffle_xor(b0, 2u) << 8u);
+    const uint p32 = p16 | (simd_shuffle_xor(p16, 4u) << 16u);
+    if ((lane & 7u) == 0u) {
+        b6u[head_base + 4u + (t >> 3u)] = p32;
+    }
+    if ((lane & 15u) == 0u) {
+        reinterpret_cast<threadgroup uchar*>(sm)[warp * 2u + (lane >> 4u)] = uchar(sc_byte);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < 4u) {
+        b6u[head_base + t] = reinterpret_cast<threadgroup uint*>(sm)[t];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
 inline float load_kv_b2(device const uint* b2u, uint head_base, uint t, uint warp, uint hd) {
     if (t >= hd) return 0.0f;
-    if (KV_Q8 == 0u) {
+    if (KV_FMT == 0u) {
         half2 p = as_type<half2>(b2u[head_base + (t >> 1u)]);
         return float(((t & 1u) != 0u) ? p.y : p.x);
+    }
+    if (KV_FMT == 2u) {
+        const uint nb = t >> 4u;
+        const uint sb = (b2u[head_base + (nb >> 2u)] >> ((nb & 3u) * 8u)) & 0xFFu;
+        const float scaled = float(as_type<half>(ushort((sb & 0x7Fu) << 7u))) * 0x1p22f;
+        const uint nan_f = (sb == NVFP4_NAN_SCALE) ? 0x7FC00000u : 0u;
+        const uint w = b2u[head_base + 4u + (t >> 3u)];
+        const uint nib = (w >> ((t & 7u) * 4u)) & 0xFu;
+        const float mag = float(as_type<half>(ushort((nib & 7u) << 9u))) * scaled;
+        return as_type<float>(as_type<uint>(mag) | ((nib & 8u) << 28u) | nan_f);
     }
     half2 ds = as_type<half2>(b2u[head_base + (warp >> 1u)]);
     float d = float(((warp & 1u) != 0u) ? ds.y : ds.x);
@@ -221,7 +294,7 @@ kernel void main0(
             if (t < hd) kv = kv * sc * b3f[hd + t];
             uint3 rp = read_mrope_b7(b7u, tok_m, pos);
             kv = apply_partial_imrope(sm_rope, kv, t, rp.x, rp.y, rp.z, pc.n_rot, pc.f1);
-            if (KV_Q8 == 0u) {
+            if (KV_FMT == 0u) {
                 float kv_hi = simd_shuffle_xor(kv, 1u);
                 float vv_hi = simd_shuffle_xor(vv, 1u);
                 if (t < hd && (t & 1u) == 0u) {
@@ -231,6 +304,12 @@ kernel void main0(
                     b6u[base + h * hd2 + (t >> 1u)]              = as_type<uint>(half2(half(kv), half(kv_hi)));
                     b6u[base + (pc.n_kv + h) * hd2 + (t >> 1u)] = as_type<uint>(half2(half(vv), half(vv_hi)));
                 }
+            } else if (KV_FMT == 2u) {
+                uint head_u32 = 36u;
+                uint slot_stride = 2u * pc.n_kv * head_u32;
+                uint base = (pc.layer * pc.ctx + pos) * slot_stride;
+                store_kv_nvfp4_b6(b6u, sm, base + h * head_u32, kv, t, warp, lane);
+                store_kv_nvfp4_b6(b6u, sm, base + (pc.n_kv + h) * head_u32, vv, t, warp, lane);
             } else {
                 uint head_u32 = 68u;
                 uint slot_stride = 2u * pc.n_kv * head_u32;
@@ -576,7 +655,7 @@ kernel void main0(
         uint q_off = (tok_m * pc.n_head + h) * hd;
         float qv = (t < hd) ? (b0f[q_off + t] * pc.f0) : 0.0f;
 
-        uint head_u32 = (KV_Q8 != 0u) ? 68u : hd2;
+        uint head_u32 = (KV_FMT == 2u) ? 36u : ((KV_FMT == 1u) ? 68u : hd2);
         uint slot_stride = 2u * pc.n_kv * head_u32;
         uint k_layer_base = pc.layer * pc.ctx * slot_stride + kvh * head_u32;
         uint v_layer_base = pc.layer * pc.ctx * slot_stride + (pc.n_kv + kvh) * head_u32;

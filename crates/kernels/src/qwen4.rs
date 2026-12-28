@@ -4,6 +4,58 @@
 use anyhow::Result;
 use vk::{Buf, Gpu, Pipe};
 
+/// Storage format of a Qwen4 QSA KV cache row (per head of `hd` dimensions).
+/// Passed to Metal/Vulkan shaders as specialization constant `KV_FMT` (`0 = F16`, `1 = Q8_0`, `2 = NVFP4`).
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Qwen4KvFmt {
+    /// Packed FP16 (`hd * 2` bytes = `512 B` for `hd = 256`).
+    F16 = 0,
+    /// Per-32-element Q8_0 (`16 B` FP16 scales + `hd` int8 codes = `272 B` for `hd = 256`).
+    Q8 = 1,
+    /// Native QAT NVFP4 (`16 B` E4M3 scales + `hd / 2` packed E2M1 nibbles = `144 B` for `hd = 256`, Metal only).
+    Nvfp4 = 2,
+}
+
+impl Qwen4KvFmt {
+    #[inline]
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+
+    /// Number of `u32` words per KV head row of `hd` dimensions.
+    #[inline]
+    pub const fn head_u32(self, hd: usize) -> usize {
+        match self {
+            Self::F16 => hd / 2,
+            Self::Q8 => 4 + hd / 4,
+            Self::Nvfp4 => 4 + hd / 8,
+        }
+    }
+
+    /// Number of bytes per KV head row of `hd` dimensions.
+    #[inline]
+    pub const fn head_bytes(self, hd: usize) -> usize {
+        self.head_u32(hd) * 4
+    }
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::F16 => "f16",
+            Self::Q8 => "q8_0",
+            Self::Nvfp4 => "nvfp4",
+        }
+    }
+}
+
+impl From<bool> for Qwen4KvFmt {
+    #[inline]
+    fn from(kv_q8: bool) -> Self {
+        if kv_q8 { Self::Q8 } else { Self::F16 }
+    }
+}
+
 pub const QWEN4_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_ops.spv"));
 pub const QWEN4_GDN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_gdn.spv"));
 pub const QWEN4_QSA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa.spv"));
@@ -233,15 +285,15 @@ pub struct PcQ4QsaFa {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn int8_qk(gpu: &Gpu, kv_q8: bool) -> bool {
-    kv_q8 && use_qsa_wave32(gpu) && gpu.coop_mat_i8_rdna3
+fn int8_qk(gpu: &Gpu, kv_fmt: Qwen4KvFmt) -> bool {
+    kv_fmt == Qwen4KvFmt::Q8 && use_qsa_wave32(gpu) && gpu.coop_mat_i8_rdna3
         && std::env::var("LUNATIC_QSA_INT8").as_deref() == Ok("1")
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn pipe_q4_qsa_fa_opt(
     gpu: &Gpu,
-    kv_q8: bool,
+    kv_fmt: impl Into<Qwen4KvFmt>,
     sparse: bool,
     q_buf: &Buf,
     gate: &Buf,
@@ -251,10 +303,13 @@ pub fn pipe_q4_qsa_fa_opt(
     smask: &Buf,
     tmask: &Buf,
 ) -> Result<Pipe> {
+    let kv_fmt = kv_fmt.into();
+    #[cfg(not(target_os = "macos"))]
+    anyhow::ensure!(kv_fmt != Qwen4KvFmt::Nvfp4, "NVFP4 KV cache is only supported on macOS Metal");
     let use_w32 = gpu.coopmat.f16_m == 16;
     let shader = if use_w32 { QWEN4_QSA_FA_WMMA_SPV } else { QWEN4_QSA_FA_SPV };
     #[cfg(not(target_os = "macos"))]
-    let shader = if int8_qk(gpu, kv_q8) {
+    let shader = if int8_qk(gpu, kv_fmt) {
         &include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_fa_wmma_int8.spv"))[..]
     } else { shader };
     gpu.new_pipe_sg(
@@ -262,7 +317,7 @@ pub fn pipe_q4_qsa_fa_opt(
         &[q_buf, gate, kv_cache, out_f16, frame, smask, tmask],
         32,
         256,
-        &[(0, kv_q8 as u32), (1, sparse as u32)],
+        &[(0, kv_fmt.as_u32()), (1, sparse as u32)],
         if use_w32 { 32 } else { 16 },
     )
 }
@@ -293,7 +348,7 @@ pub struct PcQ4QsaFaSparse {
 #[allow(clippy::too_many_arguments)]
 pub fn pipe_q4_qsa_fa_sparse(
     gpu: &Gpu,
-    kv_q8: bool,
+    kv_fmt: impl Into<Qwen4KvFmt>,
     q_buf: &Buf,
     gate: &Buf,
     kv_cache: &Buf,
@@ -301,16 +356,19 @@ pub fn pipe_q4_qsa_fa_sparse(
     frame: &Buf,
     union_blks: &Buf,
 ) -> Result<Pipe> {
+    let kv_fmt = kv_fmt.into();
+    #[cfg(not(target_os = "macos"))]
+    anyhow::ensure!(kv_fmt != Qwen4KvFmt::Nvfp4, "NVFP4 KV cache is only supported on macOS Metal");
     #[cfg(not(target_os = "macos"))]
     if use_qsa_wave32(gpu) {
         return gpu.new_pipe_sg(
-            if int8_qk(gpu, kv_q8) {
+            if int8_qk(gpu, kv_fmt) {
                 include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_fa_wmma_gather_int8.spv"))
             } else {
                 include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_fa_wmma_gather.spv"))
             },
             &[q_buf, gate, kv_cache, out_f16, frame, union_blks], 28, 256,
-            &[(0, kv_q8 as u32)], 32,
+            &[(0, kv_fmt.as_u32())], 32,
         );
     }
     gpu.new_pipe_sg(
@@ -318,7 +376,7 @@ pub fn pipe_q4_qsa_fa_sparse(
         &[q_buf, gate, kv_cache, out_f16, frame, union_blks],
         28,
         256,
-        &[(0, kv_q8 as u32)],
+        &[(0, kv_fmt.as_u32())],
         16,
     )
 }
@@ -345,7 +403,7 @@ pub fn use_qsa_wave32(gpu: &Gpu) -> bool {
 pub fn pipe_q4_qsa_dec_xmx(
     gpu: &Gpu,
     spec_op: u32,
-    kv_q8: bool,
+    kv_fmt: impl Into<Qwen4KvFmt>,
     b0: &Buf,
     b1: &Buf,
     b2: &Buf,
@@ -353,12 +411,15 @@ pub fn pipe_q4_qsa_dec_xmx(
     b4: &Buf,
     b5: &Buf,
 ) -> Result<Pipe> {
+    let kv_fmt = kv_fmt.into();
+    #[cfg(not(target_os = "macos"))]
+    anyhow::ensure!(kv_fmt != Qwen4KvFmt::Nvfp4, "NVFP4 KV cache is only supported on macOS Metal");
     #[cfg(not(target_os = "macos"))]
     if use_qsa_wave32(gpu) {
         return gpu.new_pipe_sg(
             include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_dec_wave32.spv")),
             &[b0, b1, b2, b3, b4, b5], 28, 256,
-            &[(0, spec_op), (1, kv_q8 as u32)], 32,
+            &[(0, spec_op), (1, kv_fmt.as_u32())], 32,
         );
     }
     let wg = if spec_op == 0 { 128u32 } else { 256u32 };
@@ -367,7 +428,7 @@ pub fn pipe_q4_qsa_dec_xmx(
         &[b0, b1, b2, b3, b4, b5],
         28,
         wg,
-        &[(0, spec_op), (1, kv_q8 as u32), (2, wg)],
+        &[(0, spec_op), (1, kv_fmt.as_u32()), (2, wg)],
         16,
     )
 }
@@ -566,7 +627,7 @@ pub fn qsa_nax_scratch(n_kv: usize, groups: usize) -> u64 {
 #[allow(clippy::too_many_arguments)]
 pub fn pipe_q4_qsa_prefill_nax(
     gpu: &Gpu,
-    kv_q8: bool,
+    kv_fmt: impl Into<Qwen4KvFmt>,
     q_buf: &Buf,
     gate: &Buf,
     kv_cache: &Buf,
@@ -575,10 +636,11 @@ pub fn pipe_q4_qsa_prefill_nax(
     union_blks: &Buf,
     staged: &Buf,
 ) -> Result<[Pipe; 3]> {
+    let kv_fmt = kv_fmt.into();
     anyhow::ensure!(qsa_nax_ok(gpu), "pipe_q4_qsa_prefill_nax needs an M5 or later");
     let bufs = [q_buf, gate, kv_cache, out_f16, frame, union_blks, staged];
     let pipe = |kind: u32, dense: u32| {
-        require_threads(gpu.new_pipe_sg(QWEN4_QSA_NAX, &bufs, 28, 256, &[(0, kind), (1, kv_q8 as u32), (2, dense)], 32)?, "the prompt attention")
+        require_threads(gpu.new_pipe_sg(QWEN4_QSA_NAX, &bufs, 28, 256, &[(0, kind), (1, kv_fmt.as_u32()), (2, dense)], 32)?, "the prompt attention")
     };
     Ok([pipe(0, 0)?, pipe(1, 0)?, pipe(1, 1)?])
 }
@@ -1143,16 +1205,17 @@ pub fn pipe_q4_idx_score_verify_nax(gpu: &Gpu, m: u32, queries: &Buf, pool: &Buf
 /// When `m <= 8`, tree ancestor masks are read from `frame[10..12]` (8 bits/token); when `m > 8`, from `frame[16..24]`
 /// (16 bits/token). Same buffers, push constants and grid as `pipe_q4_qsa_dec_xmx`.
 #[allow(clippy::too_many_arguments)]
-pub fn pipe_q4_qsa_dec_nax_m(gpu: &Gpu, m: u32, kv_q8: bool, q: &Buf, kv: &Buf, sel: &Buf, part_o: &Buf, part_ml: &Buf, frame: &Buf) -> Result<Pipe> {
+pub fn pipe_q4_qsa_dec_nax_m(gpu: &Gpu, m: u32, kv_fmt: impl Into<Qwen4KvFmt>, q: &Buf, kv: &Buf, sel: &Buf, part_o: &Buf, part_ml: &Buf, frame: &Buf) -> Result<Pipe> {
+    let kv_fmt = kv_fmt.into();
     anyhow::ensure!((1..=16).contains(&m) && verify_nax_ok(gpu), "pipe_q4_qsa_dec_nax_m: m={m}");
     let bufs = [q, kv, sel, part_o, part_ml, frame, part_o, part_o, part_o, part_o];
-    verify_pipe(gpu, &bufs, 28, 128, &[(0, 8), (1, kv_q8 as u32), (2, m), (3, 32)])
+    verify_pipe(gpu, &bufs, 28, 128, &[(0, 8), (1, kv_fmt.as_u32()), (2, m), (3, 32)])
 }
 
 /// Operator 0 of `pipe_q4_qsa_dec_xmx` on the M5+ matrix units, for 8 query heads of 256 per KV head (up to 8 tokens).
 #[allow(clippy::too_many_arguments)]
-pub fn pipe_q4_qsa_dec_nax(gpu: &Gpu, kv_q8: bool, q: &Buf, kv: &Buf, sel: &Buf, part_o: &Buf, part_ml: &Buf, frame: &Buf) -> Result<Pipe> {
-    pipe_q4_qsa_dec_nax_m(gpu, 8, kv_q8, q, kv, sel, part_o, part_ml, frame)
+pub fn pipe_q4_qsa_dec_nax(gpu: &Gpu, kv_fmt: impl Into<Qwen4KvFmt>, q: &Buf, kv: &Buf, sel: &Buf, part_o: &Buf, part_ml: &Buf, frame: &Buf) -> Result<Pipe> {
+    pipe_q4_qsa_dec_nax_m(gpu, 8, kv_fmt, q, kv, sel, part_o, part_ml, frame)
 }
 
 /// Push constants of `pipe_q4_gdn_verify_nax`: `PcQ4Gdn`'s and `Q4_OP_GDN_NORM_GATE_Q`'s.
@@ -1535,8 +1598,9 @@ pub fn pipe_q4_pf_ple_conv_nax(gpu: &Gpu, ple_in: &Buf, conv_w: &Buf, states: &B
 /// `QSA_OP_PREP` and the first of `pipe_q4_qsa_prefill_nax` in one, with the latter's grid and push, for 64 rotated
 /// values a head: F16 projections to staged queries, FP32 gates and the cache's keys and values.
 #[allow(clippy::too_many_arguments)]
-pub fn pipe_q4_qsa_prep_nax(gpu: &Gpu, kv_q8: bool, eps: f32, rope_base: f32, q_f16: &Buf, k_f16: &Buf, v_f16: &Buf, norms: &Buf, staged: &Buf, gates: &Buf, kv: &Buf, frame: &Buf) -> Result<Pipe> {
-    let spec = [(0, 3), (1, kv_q8 as u32), (2, eps.to_bits()), (3, rope_base.to_bits())];
+pub fn pipe_q4_qsa_prep_nax(gpu: &Gpu, kv_fmt: impl Into<Qwen4KvFmt>, eps: f32, rope_base: f32, q_f16: &Buf, k_f16: &Buf, v_f16: &Buf, norms: &Buf, staged: &Buf, gates: &Buf, kv: &Buf, frame: &Buf) -> Result<Pipe> {
+    let kv_fmt = kv_fmt.into();
+    let spec = [(0, 3), (1, kv_fmt.as_u32()), (2, eps.to_bits()), (3, rope_base.to_bits())];
     pf_ops_nax_pipe(gpu, &[q_f16, k_f16, v_f16, norms, staged, gates, kv, frame, frame, frame, frame, frame], 28, 256, &spec)
 }
 
@@ -2068,7 +2132,7 @@ pub fn pipe_q4_qsa_kv(
     gpu: &Gpu,
     spec_op: u32,
     batch_m: u32,
-    kv_q8: bool,
+    kv_fmt: impl Into<Qwen4KvFmt>,
     b0: &Buf,
     b1: &Buf,
     b2: &Buf,
@@ -2078,13 +2142,16 @@ pub fn pipe_q4_qsa_kv(
     b6: &Buf,
     b7: &Buf,
 ) -> Result<Pipe> {
+    let kv_fmt = kv_fmt.into();
+    #[cfg(not(target_os = "macos"))]
+    anyhow::ensure!(kv_fmt != Qwen4KvFmt::Nvfp4, "NVFP4 KV cache is only supported on macOS Metal");
     if gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 {
         gpu.new_pipe_sg(
             QWEN4_QSA_SPV,
             &[b0, b1, b2, b3, b4, b5, b6, b7],
             40,
             256,
-            &[(0, spec_op), (1, batch_m), (2, kv_q8 as u32)],
+            &[(0, spec_op), (1, batch_m), (2, kv_fmt.as_u32())],
             32,
         )
     } else {
@@ -2093,7 +2160,7 @@ pub fn pipe_q4_qsa_kv(
             &[b0, b1, b2, b3, b4, b5, b6, b7],
             40,
             256,
-            &[(0, spec_op), (1, batch_m), (2, kv_q8 as u32)],
+            &[(0, spec_op), (1, batch_m), (2, kv_fmt.as_u32())],
         )
     }
 }
@@ -2221,6 +2288,7 @@ pub fn probe_qsa_u8_layouts(gpu: &Gpu) -> Result<Vec<u32>> {
 #[allow(clippy::too_many_arguments)]
 pub fn pipe_q4_qsa_prefill_1scale_nax(
     gpu: &Gpu,
+    kv_fmt: impl Into<Qwen4KvFmt>,
     kv1_scratch: &Buf,
     gate: &Buf,
     kv_cache: &Buf,
@@ -2229,15 +2297,20 @@ pub fn pipe_q4_qsa_prefill_1scale_nax(
     union_blks: &Buf,
     staged: &Buf,
 ) -> Result<[Pipe; 3]> {
+    let kv_fmt = kv_fmt.into();
     anyhow::ensure!(qsa_nax_int8_ok(gpu), "pipe_q4_qsa_prefill_1scale_nax needs Apple10+ INT8 NAX");
+    anyhow::ensure!(
+        matches!(kv_fmt, Qwen4KvFmt::Q8 | Qwen4KvFmt::Nvfp4),
+        "pipe_q4_qsa_prefill_1scale_nax requires Q8 or NVFP4 KV"
+    );
     let bufs = [kv1_scratch, gate, kv_cache, out_f16, frame, union_blks, staged];
     let repack = require_threads(
-        gpu.new_pipe_sg(QWEN4_QSA_NAX, &bufs, 28, 128, &[(0, 10), (1, 1), (2, 0)], 32)?,
+        gpu.new_pipe_sg(QWEN4_QSA_NAX, &bufs, 28, 128, &[(0, 10), (1, kv_fmt.as_u32()), (2, 0)], 32)?,
         "1-scale KV repack",
     )?;
     let fa = |dense: u32| {
         require_threads(
-            gpu.new_pipe_sg(QWEN4_QSA_NAX, &bufs, 28, 256, &[(0, 11), (1, 1), (2, dense)], 32)?,
+            gpu.new_pipe_sg(QWEN4_QSA_NAX, &bufs, 28, 256, &[(0, 11), (1, kv_fmt.as_u32()), (2, dense)], 32)?,
             "1-scale INT8 prompt attention",
         )
     };

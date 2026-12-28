@@ -442,21 +442,78 @@ kernel void main0(
 }
 
 #else
-constexpr constant uint KV_Q8 = SPEC_1;
+constexpr constant uint KV_FMT = SPEC_1;
 constexpr constant float EPS = as_type<float>(SPEC_2), ROPE_BASE = as_type<float>(SPEC_3);
 constexpr constant uint HD = 256u, HEADS = 8u, RUNS = HD / 128u; // dimensions a head, query heads a KV head
 constexpr constant uint ROPED = 64u;                             // of a head's first dimensions, in pairs 32 apart
-constexpr constant uint KV_WORDS = KV_Q8 != 0u ? 4u + HD / 4u : HD / 2u; // of a head's row of keys or values
+constexpr constant uint KV_WORDS = (KV_FMT == 2u) ? (4u + HD / 8u) : ((KV_FMT == 1u) ? (4u + HD / 4u) : (HD / 2u));
 
 struct Pc { uint layer; uint ctx; uint n_head; uint n_kv; uint n_tokens; uint top_blk; float scale; }; // `qwen4_qsa_nax`'s
 
-// Each 32 values of a row share a scale, which lies ahead of them all.
+// NVFP4 KV quantization adapted from Splash 1.9.2 runtime/metal/kernels/common/kv_nvfp4.h (commit 9b9c018, Apache-2.0).
+constant float NVFP4_MIDPOINTS[7] = {0.25f, 0.75f, 1.25f, 1.75f, 2.5f, 3.5f, 5.0f};
+constexpr constant uint NVFP4_NAN_SCALE = 0x7Fu;
+
+inline float nvfp4_scale(float amax) {
+    const float y = clamp(amax * (1.0f / 6.0f), 0x1p-9f, 448.0f);
+    const uint exponent = max(as_type<uint>(y) >> 23u, 127u - 6u) - 3u;
+    const float quantum = as_type<float>(exponent << 23u);
+    const float inverse = as_type<float>((254u - exponent) << 23u);
+    return rint(y * inverse) * quantum;
+}
+
+inline uint nvfp4_scale_byte(float scale) {
+    return uint(as_type<ushort>(half(scale * (1.0f / 256.0f)))) >> 7u;
+}
+
+inline uint nvfp4_code(float value, float scale) {
+    const float magnitude = as_type<float>(as_type<uint>(value) & 0x7FFFFFFFu);
+    uint code = 0u;
+    #pragma unroll
+    for (uint m = 0u; m < 7u; ++m) {
+        code += uint((m & 1u) != 0u ? (magnitude >= NVFP4_MIDPOINTS[m] * scale)
+                                    : (magnitude >  NVFP4_MIDPOINTS[m] * scale));
+    }
+    return (code != 0u && (as_type<uint>(value) & 0x80000000u) != 0u) ? (code | 8u) : code;
+}
+
+// Store a head's row of keys or values in F16 (`KV_FMT == 0`), Q8_0 (`KV_FMT == 1`), or NVFP4 (`KV_FMT == 2`).
 inline void store_kv(device uint* row, thread const float4 (&v)[RUNS], uint lane) {
     #pragma unroll
     for (uint i = 0u; i < RUNS; ++i) {
         const uint at = i * 32u + lane;
-        if (KV_Q8 == 0u) {
+        if (KV_FMT == 0u) {
             reinterpret_cast<device half4*>(row)[at] = to_f16(v[i]);
+            continue;
+        }
+        if (KV_FMT == 2u) {
+            const uint4 bits = as_type<uint4>(v[i]);
+            uint nf = uint((bits.x & 0x7F800000u) == 0x7F800000u)
+                    | uint((bits.y & 0x7F800000u) == 0x7F800000u)
+                    | uint((bits.z & 0x7F800000u) == 0x7F800000u)
+                    | uint((bits.w & 0x7F800000u) == 0x7F800000u);
+            const float4 a = select(as_type<float4>(bits & 0x7FFFFFFFu), float4(0.0f), (bits & 0x7F800000u) == 0x7F800000u);
+            float most = max(max(a.x, a.y), max(a.z, a.w));
+            most = max(most, simd_shuffle_xor(most, 1u));
+            most = max(most, simd_shuffle_xor(most, 2u));
+            nf |= simd_shuffle_xor(nf, 1u);
+            nf |= simd_shuffle_xor(nf, 2u);
+            const float scale = nvfp4_scale(most);
+            const uint sc_byte = (nf != 0u) ? NVFP4_NAN_SCALE : nvfp4_scale_byte(scale);
+            const uint p16 = nvfp4_code(v[i].x, scale)
+                           | (nvfp4_code(v[i].y, scale) << 4u)
+                           | (nvfp4_code(v[i].z, scale) << 8u)
+                           | (nvfp4_code(v[i].w, scale) << 12u);
+            const uint p32 = p16 | (simd_shuffle_xor(p16, 1u) << 16u);
+            if ((lane & 1u) == 0u) {
+                row[4u + i * 16u + (lane >> 1u)] = p32;
+            }
+            const uint s1 = simd_shuffle_xor(sc_byte, 4u);
+            const uint s2 = simd_shuffle_xor(sc_byte, 8u);
+            const uint s3 = simd_shuffle_xor(s1, 8u);
+            if ((lane & 15u) == 0u) {
+                row[i * 2u + (lane >> 4u)] = sc_byte | (s1 << 8u) | (s2 << 16u) | (s3 << 24u);
+            }
             continue;
         }
         const float4 a = abs(v[i]);

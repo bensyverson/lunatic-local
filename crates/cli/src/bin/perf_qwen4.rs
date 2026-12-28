@@ -678,7 +678,7 @@ fn main() -> Result<()> {
             q4.dflash2.as_ref().map(|d| d.cfg.n_layer).unwrap_or(0),
             q4.num_steps(),
             q4.ctx,
-            if q4.kv_q8 { "q8_0" } else { "f16" },
+            q4.kv_fmt.label(),
             if q4.gdn_f16 { "f16" } else { "f32" },
             q4.replay_ssm,
             q4.batch_m,

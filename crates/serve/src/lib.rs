@@ -3167,7 +3167,7 @@ impl Engine {
                             "plain"
                         };
                         let stream_tag = if q4.moe_stream_stats().is_some() { "+moe-stream" } else { "" };
-                        return format!("{rt} ({spec}+f16gdn{stream_tag})");
+                        return format!("{rt} ({spec}+f16gdn+kv_{}{stream_tag})", q4.kv_fmt.label());
                     }
                     if let ModelGraph::Qwen35(q35, nd) = graph {
                         if q35.moe_stream_stats().is_some() {

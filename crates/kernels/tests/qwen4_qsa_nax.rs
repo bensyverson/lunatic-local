@@ -920,7 +920,7 @@ fn qsa_1scale_parity() {
         let pc = PcQ4QsaFaSparse { layer: 0, ctx: ctx as u32, n_head: NH as u32, n_kv: NKV as u32, n_tokens: n as u32, top_blk: 512, scale: 1.0 / 16.0 };
         let push = bytemuck::bytes_of(&pc);
         let [st, sp_ref, dn_ref] = pipe_q4_qsa_prefill_nax(&g, true, &b_q, &b_g, &b_kv, &out_ref, &b_f, &b_l, &staged).unwrap();
-        let [repack, sp_1s, dn_1s] = pipe_q4_qsa_prefill_1scale_nax(&g, &kv1, &b_g, &b_kv, &out_got, &b_f, &b_l, &staged).unwrap();
+        let [repack, sp_1s, dn_1s] = pipe_q4_qsa_prefill_1scale_nax(&g, true, &kv1, &b_g, &b_kv, &out_got, &b_f, &b_l, &staged).unwrap();
         g.run_items(&[
             Item::Dispatch3(&st, push, g4 as u32, NKV as u32, 1, false),
             Item::Dispatch3(if dense { &dn_ref } else { &sp_ref }, push, g4 as u32, NKV as u32, 1, true),
@@ -972,7 +972,7 @@ fn qsa_1scale_speed() {
         let pc = PcQ4QsaFaSparse { layer: 0, ctx: ctx as u32, n_head: NH as u32, n_kv: NKV as u32, n_tokens: n as u32, top_blk: 512, scale: 1.0 / 16.0 };
         let push = bytemuck::bytes_of(&pc);
         let [st, sp_fp16, dn_fp16] = pipe_q4_qsa_prefill_nax(&g, true, &q, &gate, &kv, &out, &frame, &bl4, &staged).unwrap();
-        let [repack, sp_1s, dn_1s] = pipe_q4_qsa_prefill_1scale_nax(&g, &kv1, &gate, &kv, &out, &frame, &bl4, &staged).unwrap();
+        let [repack, sp_1s, dn_1s] = pipe_q4_qsa_prefill_1scale_nax(&g, true, &kv1, &gate, &kv, &out, &frame, &bl4, &staged).unwrap();
         let fa_fp16 = if dense { &dn_fp16 } else { &sp_fp16 };
         let fa_1s = if dense { &dn_1s } else { &sp_1s };
         let it_fp16 = [Item::Dispatch3(&st, push, g4 as u32, NKV as u32, 1, false), Item::Dispatch3(fa_fp16, push, g4 as u32, NKV as u32, 1, true)];
@@ -1186,7 +1186,7 @@ fn qsa_idx_and_1scale_edge_cases() {
         let pc = PcQ4QsaFaSparse { layer: 0, ctx: ctx as u32, n_head: NH as u32, n_kv: NKV as u32, n_tokens: n as u32, top_blk: 512, scale: 1.0 / 16.0 };
         let push = bytemuck::bytes_of(&pc);
         let [st, sp_ref, dn_ref] = pipe_q4_qsa_prefill_nax(&g, true, &b_q, &b_g, &b_kv, &out_ref, &b_f, &b_l, &staged).unwrap();
-        let [repack, sp_1s, dn_1s] = pipe_q4_qsa_prefill_1scale_nax(&g, &kv1, &b_g, &b_kv, &out_1d, &b_f, &b_l, &staged).unwrap();
+        let [repack, sp_1s, dn_1s] = pipe_q4_qsa_prefill_1scale_nax(&g, true, &kv1, &b_g, &b_kv, &out_1d, &b_f, &b_l, &staged).unwrap();
         g.run_items(&[
             Item::Dispatch3(&st, push, g4 as u32, NKV as u32, 1, false),
             Item::Dispatch3(if dense { &dn_ref } else { &sp_ref }, push, g4 as u32, NKV as u32, 1, true),
