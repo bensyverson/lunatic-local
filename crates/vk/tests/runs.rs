@@ -1,16 +1,12 @@
 #![cfg(target_os = "macos")]
 //! `Gpu::submit_runs`: parts of several recordings in one command buffer.
-use std::sync::Mutex;
 use vk::{Item, Run};
-
-static GPU_LOCK: Mutex<()> = Mutex::new(());
 
 const WORDS: usize = 1 << 18;
 const BYTES: u64 = WORDS as u64 * 4;
 
 #[test]
 fn runs_execute_the_chosen_steps_in_order() -> anyhow::Result<()> {
-    let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(gpu) = vk::Gpu::new() else {
         eprintln!("skipping: no Metal GPU");
         return Ok(());
@@ -65,17 +61,27 @@ fn runs_execute_the_chosen_steps_in_order() -> anyhow::Result<()> {
 
 #[test]
 fn submit_runs_gated_makes_between_writes_visible_and_handles_errors() -> anyhow::Result<()> {
-    let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Runs concurrently with `runs_execute_the_chosen_steps_in_order` on the shared singleton `Gpu`
+    // with NO external mutex, proving `gate_mu` prevents cross-thread stealing or AB-BA deadlock.
     let Ok(gpu) = vk::Gpu::new() else {
         eprintln!("skipping: no Metal GPU");
         return Ok(());
     };
-    let [pre_buf, cpu_buf, dst_buf] = [gpu.alloc(BYTES)?, gpu.alloc(BYTES)?, gpu.alloc(BYTES)?];
+    let [pre_buf, cpu_buf, dst_pre, dst_cpu] = [
+        gpu.alloc(BYTES)?,
+        gpu.alloc(BYTES)?,
+        gpu.alloc(BYTES)?,
+        gpu.alloc(BYTES)?,
+    ];
     let pre_cmd = gpu.record_items(&[
         Item::Fill(&pre_buf, 0, BYTES, 0x0102_0304, true),
         Item::Fill(&pre_buf, 0, BYTES, 0x0506_0708, true),
     ])?;
-    let post_cmd = gpu.record_items(&[Item::Copy(&cpu_buf, 0, &dst_buf, 0, BYTES)])?;
+    // `post_cmd` consumes BOTH `pre_buf` (GPU->GPU visibility across cb1->cb2) and `cpu_buf` (CPU->GPU visibility).
+    let post_cmd = gpu.record_items(&[
+        Item::Copy(&pre_buf, 0, &dst_pre, 0, BYTES),
+        Item::Copy(&cpu_buf, 0, &dst_cpu, 0, BYTES),
+    ])?;
 
     let read = |buf: &vk::Buf| -> anyhow::Result<Vec<u32>> {
         let mut v = vec![0u32; WORDS];
@@ -84,22 +90,27 @@ fn submit_runs_gated_makes_between_writes_visible_and_handles_errors() -> anyhow
     };
 
     // 1. Verify `post_cmd` waits on the shared event until `between` finishes writing `cpu_buf`,
-    //    and observes every written word across repeated rounds.
+    //    observes both `pre_cmd`'s GPU output and `between`'s CPU writes, and reports positive elapsed time.
     let zero = vec![0u32; WORDS];
     for round in 0u32..16 {
         let sentinel = 0xDEAD_0000u32 | round;
         let payload = vec![sentinel; WORDS];
+        gpu.write_buf(&pre_buf, bytemuck::cast_slice(&zero))?;
         gpu.write_buf(&cpu_buf, bytemuck::cast_slice(&zero))?;
+        gpu.write_buf(&dst_pre, bytemuck::cast_slice(&zero))?;
+        gpu.write_buf(&dst_cpu, bytemuck::cast_slice(&zero))?;
         let secs = gpu.submit_runs_gated(&[Run::whole(&pre_cmd)], &[Run::whole(&post_cmd)], || -> anyhow::Result<()> {
             if round % 4 == 0 {
                 std::thread::sleep(std::time::Duration::from_micros(400));
             }
             gpu.write_buf(&cpu_buf, bytemuck::cast_slice(&payload))?;
+            // Allocating and dropping a buffer inside `between` must not AB-BA deadlock with concurrent submitters.
+            let _tmp = gpu.alloc(4096)?;
             Ok(())
         })?;
         assert!(secs > 0.0, "round {round}: submit_runs_gated must report positive elapsed seconds, got secs={secs} (metal4={})", gpu.has_metal4());
-        assert!(read(&dst_buf)?.iter().all(|&v| v == sentinel), "round {round}: post_cmd missed CPU write");
-        assert!(read(&pre_buf)?.iter().all(|&v| v == 0x0506_0708), "round {round}: pre_cmd did not run");
+        assert!(read(&dst_pre)?.iter().all(|&v| v == 0x0506_0708), "round {round}: post_cmd missed pre_cmd GPU output");
+        assert!(read(&dst_cpu)?.iter().all(|&v| v == sentinel), "round {round}: post_cmd missed CPU write");
     }
 
     // 2. Verify empty-pre and empty-post edge cases work cleanly.
@@ -107,18 +118,43 @@ fn submit_runs_gated_makes_between_writes_visible_and_handles_errors() -> anyhow
     gpu.submit_runs_gated(&[], &[Run::whole(&post_cmd)], || -> anyhow::Result<()> {
         gpu.write_buf(&cpu_buf, bytemuck::cast_slice(&payload_empty))
     })?;
-    assert!(read(&dst_buf)?.iter().all(|&v| v == 0xCAFE_BABE));
+    assert!(read(&dst_cpu)?.iter().all(|&v| v == 0xCAFE_BABE));
 
-    // 3. Verify returning `Err` from `between` still signals the gate, drains the GPU without hanging,
-    //    and leaves the queue healthy for subsequent commands.
+    gpu.write_buf(&pre_buf, bytemuck::cast_slice(&zero))?;
+    let mut ran_between = false;
+    let s_pre_only = gpu.submit_runs_gated(&[Run::whole(&pre_cmd)], &[], || -> anyhow::Result<()> {
+        ran_between = true;
+        Ok(())
+    })?;
+    assert!(ran_between && s_pre_only > 0.0);
+    assert!(read(&pre_buf)?.iter().all(|&v| v == 0x0506_0708));
+
+    // 3. Verify returning `Err` from `between` signals, drains cleanly, and leaves the queue healthy.
     let err_res = gpu.submit_runs_gated(&[Run::whole(&pre_cmd)], &[Run::whole(&post_cmd)], || -> anyhow::Result<()> {
         anyhow::bail!("simulated PLE I/O error")
     });
     assert!(err_res.is_err());
 
+    // 4. Verify re-entrant GPU submission inside `between` returns `Err` cleanly instead of self-deadlocking.
+    let reentrant = gpu.submit_runs_gated(&[Run::whole(&pre_cmd)], &[Run::whole(&post_cmd)], || -> anyhow::Result<()> {
+        let inner = gpu.submit_runs(&[Run::whole(&pre_cmd)]);
+        assert!(inner.is_err(), "re-entrant submit_runs inside between must fail fast");
+        Ok(())
+    });
+    assert!(reentrant.is_ok());
+
+    // 5. Verify panic unwind inside `between` still signals and drains without hanging the queue.
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = gpu.submit_runs_gated(&[Run::whole(&pre_cmd)], &[Run::whole(&post_cmd)], || -> anyhow::Result<()> {
+            panic!("simulated between panic")
+        });
+    }));
+    assert!(panicked.is_err());
+
+    // Queue remains healthy after error, re-entrancy rejection, and panic unwind.
     let after = vec![0x1357_9BDFu32; WORDS];
     gpu.write_buf(&cpu_buf, bytemuck::cast_slice(&after))?;
     gpu.submit_runs(&[Run::whole(&post_cmd)])?;
-    assert!(read(&dst_buf)?.iter().all(|&v| v == 0x1357_9BDF));
+    assert!(read(&dst_cpu)?.iter().all(|&v| v == 0x1357_9BDF));
     Ok(())
 }

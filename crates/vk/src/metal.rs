@@ -207,7 +207,14 @@ unsafe extern "C" {
         err_out: *mut c_char,
         err_cap: usize,
     ) -> i32;
-    fn lmtl_signal_gate(dev: *mut LmtlDevice, gate_val: u64);
+    fn lmtl_submit_runs_gated_finish(
+        dev: *mut LmtlDevice,
+        gate_val: u64,
+        ticket: u64,
+        out_secs: *mut f64,
+        err_out: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
     fn lmtl_submit_recorded_pair_async(
         dev: *mut LmtlDevice,
         rec_a: *mut LmtlRecorded,
@@ -1471,31 +1478,40 @@ impl Gpu {
             gpu: &'a Gpu,
             gate_val: u64,
             ticket: u64,
-            signaled: bool,
-            drained: bool,
+            finished: bool,
         }
         impl GateGuard<'_> {
-            fn signal(&mut self) {
-                if !self.signaled {
-                    unsafe { lmtl_signal_gate(self.gpu.dev.raw, self.gate_val) };
-                    self.signaled = true;
+            fn finish(&mut self) -> Result<f64> {
+                if self.finished {
+                    return Ok(0.0);
                 }
+                self.finished = true;
+                let mut secs = 0.0f64;
+                let mut err = [0 as c_char; 1024];
+                let rc = unsafe {
+                    lmtl_submit_runs_gated_finish(
+                        self.gpu.dev.raw,
+                        self.gate_val,
+                        self.ticket,
+                        &mut secs,
+                        err.as_mut_ptr(),
+                        err.len(),
+                    )
+                };
+                if rc != 0 {
+                    bail!("Metal submit_runs_gated_finish failed: {}", err_from_buf(&err));
+                }
+                Ok(secs)
             }
         }
         impl Drop for GateGuard<'_> {
             fn drop(&mut self) {
-                self.signal();
-                if !self.drained {
-                    let _ = self.gpu.wait_cmd(crate::GpuCmdTicket(self.ticket));
-                    self.drained = true;
-                }
+                let _ = self.finish();
             }
         }
-        let mut guard = GateGuard { gpu: self, gate_val, ticket: tk, signaled: false, drained: false };
+        let mut guard = GateGuard { gpu: self, gate_val, ticket: tk, finished: false };
         let between_res = between();
-        guard.signal();
-        let wait_res = self.wait_cmd(crate::GpuCmdTicket(tk));
-        guard.drained = true;
+        let wait_res = guard.finish();
         between_res.map_err(Into::into)?;
         wait_res
     }

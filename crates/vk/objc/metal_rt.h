@@ -176,8 +176,8 @@ int lmtl_submit_runs(
     size_t err_cap
 );
 // Submit `pre_runs`, queue a shared-event wait (`*out_gate_val`), and submit `post_runs` back-to-back on the
-// GPU queue without draining between them. Caller MUST call `lmtl_signal_gate(dev, *out_gate_val)` and then
-// `lmtl_wait_cmd(dev, *out_ticket, ...)` even on error so `post_runs` never stalls.
+// GPU queue without draining between them. Caller MUST call `lmtl_submit_runs_gated_finish` even on error
+// so `post_runs` never stalls and concurrent submitters resume cleanly.
 int lmtl_submit_runs_gated_start(
     LmtlDevice* dev,
     const LmtlRun* pre_runs,
@@ -189,7 +189,14 @@ int lmtl_submit_runs_gated_start(
     char* err_out,
     size_t err_cap
 );
-void lmtl_signal_gate(LmtlDevice* dev, uint64_t gate_val);
+int lmtl_submit_runs_gated_finish(
+    LmtlDevice* dev,
+    uint64_t gate_val,
+    uint64_t ticket,
+    double* out_secs,
+    char* err_out,
+    size_t err_cap
+);
 int lmtl_submit_recorded_pair_async(
     LmtlDevice* dev,
     LmtlRecorded* rec_a,

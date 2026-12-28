@@ -6,8 +6,10 @@
 #include <mach/mach_time.h>
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 #include <cstdlib>
@@ -191,12 +193,48 @@ struct LmtlDevice {
     uint64_t event_seq;
     uint64_t inflight_target;
     double inflight_t0;
+    id<MTLCommandBuffer> inflight_cb3_pre;
     id<MTLCommandBuffer> inflight_cb3;
     id<MTLSharedEvent> pending_io_event;
     uint64_t pending_io_ticket;
 
+    // Coordinates gated two-CB submissions (`submit_runs_gated`) with concurrent/re-entrant submitters.
+    // Lock discipline: `gate_mu` is NEVER held while acquiring `g_mtl_gpu_mu` or `dev->mu` (and vice versa).
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+    bool gate_active = false;
+    std::thread::id gate_owner_tid;
+    uint32_t submit_in_flight = 0;
+
     std::unordered_map<std::string, CachedPso> pso_cache;
     std::mutex mu;
+};
+
+struct SubmitSlotGuard {
+    LmtlDevice* dev = nullptr;
+    bool ok = false;
+
+    SubmitSlotGuard(LmtlDevice* d, char* err_out, size_t err_cap) : dev(d) {
+        if (!dev) return;
+        std::unique_lock<std::mutex> lk(dev->gate_mu);
+        if (dev->gate_active && dev->gate_owner_tid == std::this_thread::get_id()) {
+            set_err(err_out, err_cap, "re-entrant GPU submission inside submit_runs_gated callback");
+            return;
+        }
+        dev->gate_cv.wait(lk, [&] { return !dev->gate_active; });
+        ++dev->submit_in_flight;
+        ok = true;
+    }
+
+    ~SubmitSlotGuard() {
+        if (ok && dev) {
+            std::lock_guard<std::mutex> lk(dev->gate_mu);
+            --dev->submit_in_flight;
+            if (dev->submit_in_flight == 0) {
+                dev->gate_cv.notify_all();
+            }
+        }
+    }
 };
 
 // Process-wide GPU submission & residency teardown mutex across multiple `LmtlDevice` instances
@@ -377,19 +415,43 @@ static void flush_residency_locked(LmtlDevice* dev) {
 }
 
 static int drain_inflight_locked(LmtlDevice* dev, double* out_secs, char* err_out, size_t err_cap) {
-    if (dev->inflight_cb3 != nil) {
+    if (dev->inflight_cb3 != nil || dev->inflight_cb3_pre != nil) {
+        id<MTLCommandBuffer> cb_pre = dev->inflight_cb3_pre;
         id<MTLCommandBuffer> cb = dev->inflight_cb3;
+        dev->inflight_cb3_pre = nil;
         dev->inflight_cb3 = nil;
         dev->inflight_target = 0;
-        [cb waitUntilCompleted];
+        if (cb_pre != nil) {
+            [cb_pre waitUntilCompleted];
+        }
+        if (cb != nil) {
+            [cb waitUntilCompleted];
+        }
         std::atomic_thread_fence(std::memory_order_seq_cst);
         double t1 = now_secs();
-        if (cb.status == MTLCommandBufferStatusError) {
+        if (cb_pre != nil && cb_pre.status == MTLCommandBufferStatusError) {
+            set_err(err_out, err_cap, cb_pre.error ? [[cb_pre.error localizedDescription] UTF8String] : "async pre MTLCommandBuffer execution error");
+            return -1;
+        }
+        if (cb != nil && cb.status == MTLCommandBufferStatusError) {
             set_err(err_out, err_cap, cb.error ? [[cb.error localizedDescription] UTF8String] : "async MTLCommandBuffer execution error");
             return -1;
         }
         if (out_secs) {
-            double gpu_dt = cb.GPUEndTime - cb.GPUStartTime;
+            double gpu_dt = 0.0;
+            if (cb_pre != nil && cb != nil) {
+                if (cb_pre.GPUStartTime > 0.0 && cb.GPUEndTime > cb_pre.GPUStartTime) {
+                    gpu_dt = cb.GPUEndTime - cb_pre.GPUStartTime;
+                } else {
+                    double d1 = cb_pre.GPUEndTime - cb_pre.GPUStartTime;
+                    double d2 = cb.GPUEndTime - cb.GPUStartTime;
+                    if (d1 > 0.0 && d2 > 0.0) gpu_dt = d1 + d2;
+                }
+            } else if (cb != nil) {
+                gpu_dt = cb.GPUEndTime - cb.GPUStartTime;
+            } else if (cb_pre != nil) {
+                gpu_dt = cb_pre.GPUEndTime - cb_pre.GPUStartTime;
+            }
             *out_secs = (gpu_dt > 0.0) ? gpu_dt : (t1 - dev->inflight_t0);
         }
         return 0;
@@ -563,6 +625,7 @@ extern "C" LmtlDevice* lmtl_device_create_streaming(uint64_t residency_cap, char
         dev->event_seq = 0;
         dev->inflight_target = 0;
         dev->inflight_t0 = 0.0;
+        dev->inflight_cb3_pre = nil;
         dev->inflight_cb3 = nil;
         dev->pending_io_event = nil;
         dev->pending_io_ticket = 0;
@@ -623,6 +686,12 @@ extern "C" LmtlDevice* lmtl_device_create_streaming(uint64_t residency_cap, char
 extern "C" void lmtl_device_destroy(LmtlDevice* dev) {
     if (!dev) return;
     @autoreleasepool {
+        {
+            std::unique_lock<std::mutex> gl(dev->gate_mu);
+            if (!dev->gate_active || dev->gate_owner_tid != std::this_thread::get_id()) {
+                dev->gate_cv.wait(gl, [&] { return !dev->gate_active; });
+            }
+        }
         std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
         {
             std::lock_guard<std::mutex> lk(dev->mu);
@@ -1128,6 +1197,7 @@ static int encode_mtl4_spans_locked(
     // omitting redundant per-CB `[cb4 useResidencySet:]` avoids macOS 26 driver validation overhead.
     id<MTL4ComputeCommandEncoder> enc = [cb4 computeCommandEncoder];
     if (!enc) {
+        [cb4 endCommandBuffer];
         set_err(err_out, err_cap, "MTL4CommandBuffer computeCommandEncoder returned nil");
         return -1;
     }
@@ -1493,6 +1563,8 @@ extern "C" int lmtl_run_ops(
         std::vector<uint8_t> push_bytes;
         build_recorded_steps(dev, ops, n_ops, iters, steps, refs, push_bytes);
 
+        SubmitSlotGuard slot(dev, err_out, err_cap);
+        if (!slot.ok) return -1;
         std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
         std::lock_guard<std::mutex> lk(dev->mu);
         if (drain_inflight_locked(dev, nullptr, err_out, err_cap) != 0) {
@@ -1531,6 +1603,8 @@ extern "C" int lmtl_run_ops_async(
         std::vector<uint8_t> push_bytes;
         build_recorded_steps(dev, ops, n_ops, 1, steps, refs, push_bytes);
 
+        SubmitSlotGuard slot(dev, err_out, err_cap);
+        if (!slot.ok) return -1;
         std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
         std::lock_guard<std::mutex> lk(dev->mu);
         if (drain_inflight_locked(dev, nullptr, err_out, err_cap) != 0) {
@@ -1669,6 +1743,8 @@ extern "C" LmtlRecorded* lmtl_record_ops(
 extern "C" int lmtl_submit_streaming(LmtlDevice* dev, LmtlRecorded* const* recs,
                                       size_t count, char* err_out, size_t err_cap) {
     @autoreleasepool {
+        SubmitSlotGuard slot(dev, err_out, err_cap);
+        if (!slot.ok) return -1;
         std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
         std::lock_guard<std::mutex> lk(dev->mu);
         if (dev->use_metal4) {
@@ -1796,6 +1872,8 @@ extern "C" int lmtl_submit_recorded(
     size_t err_cap
 ) {
     @autoreleasepool {
+        SubmitSlotGuard slot(dev, err_out, err_cap);
+        if (!slot.ok) return -1;
         std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
         std::lock_guard<std::mutex> lk(dev->mu);
         return submit_recorded_impl_locked(dev, rec, out_secs, nullptr, err_out, err_cap);
@@ -1810,6 +1888,8 @@ extern "C" int lmtl_submit_recorded_async(
     size_t err_cap
 ) {
     @autoreleasepool {
+        SubmitSlotGuard slot(dev, err_out, err_cap);
+        if (!slot.ok) return -1;
         std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
         std::lock_guard<std::mutex> lk(dev->mu);
         return submit_recorded_impl_locked(dev, rec, nullptr, out_ticket, err_out, err_cap);
@@ -1860,6 +1940,8 @@ extern "C" int lmtl_submit_recorded_triple(
     size_t err_cap
 ) {
     @autoreleasepool {
+        SubmitSlotGuard slot(dev, err_out, err_cap);
+        if (!slot.ok) return -1;
         std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
         std::lock_guard<std::mutex> lk(dev->mu);
         LmtlRecorded* recs[3] = {rec_a, rec_b, rec_c};
@@ -1906,6 +1988,8 @@ extern "C" int lmtl_submit_recorded_pair(
     size_t err_cap
 ) {
     @autoreleasepool {
+        SubmitSlotGuard slot(dev, err_out, err_cap);
+        if (!slot.ok) return -1;
         std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
         std::lock_guard<std::mutex> lk(dev->mu);
         return submit_recorded_pair_impl_locked(dev, rec_a, rec_b, out_secs, nullptr, err_out, err_cap);
@@ -1921,6 +2005,8 @@ extern "C" int lmtl_submit_recorded_pair_async(
     size_t err_cap
 ) {
     @autoreleasepool {
+        SubmitSlotGuard slot(dev, err_out, err_cap);
+        if (!slot.ok) return -1;
         std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
         std::lock_guard<std::mutex> lk(dev->mu);
         return submit_recorded_pair_impl_locked(dev, rec_a, rec_b, nullptr, out_ticket, err_out, err_cap);
@@ -1955,6 +2041,8 @@ extern "C" int lmtl_submit_runs(
             spans.push_back(sp);
             carry_barrier = false;
         }
+        SubmitSlotGuard slot(dev, err_out, err_cap);
+        if (!slot.ok) return -1;
         std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
         std::lock_guard<std::mutex> lk(dev->mu);
         return execute_step_spans_locked(dev, spans.data(), spans.size(), out_secs, err_out, err_cap, nullptr, out_ticket);
@@ -2005,17 +2093,36 @@ extern "C" int lmtl_submit_runs_gated_start(
         if (!collect_run_spans(pre_runs, n_pre, pre_spans, err_out, err_cap)) return -1;
         if (!collect_run_spans(post_runs, n_post, post_spans, err_out, err_cap)) return -1;
 
+        {
+            std::unique_lock<std::mutex> gl(dev->gate_mu);
+            if (dev->gate_active && dev->gate_owner_tid == std::this_thread::get_id()) {
+                set_err(err_out, err_cap, "re-entrant submit_runs_gated inside submit_runs_gated callback");
+                return -1;
+            }
+            dev->gate_cv.wait(gl, [&] { return !dev->gate_active && dev->submit_in_flight == 0; });
+            dev->gate_active = true;
+            dev->gate_owner_tid = std::this_thread::get_id();
+        }
+        auto release_gate_on_err = [&]() {
+            std::lock_guard<std::mutex> gl(dev->gate_mu);
+            dev->gate_active = false;
+            dev->gate_cv.notify_all();
+        };
+
         std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
         std::lock_guard<std::mutex> lk(dev->mu);
         if (drain_inflight_locked(dev, nullptr, err_out, err_cap) != 0) {
+            release_gate_on_err();
             return -1;
         }
         if (pre_spans.empty() || post_spans.empty()) {
             set_err(err_out, err_cap, "lmtl_submit_runs_gated_start requires non-empty pre and post runs");
+            release_gate_on_err();
             return -1;
         }
         if (!dev->gate_event) {
             set_err(err_out, err_cap, "Metal device missing gate MTLSharedEvent");
+            release_gate_on_err();
             return -1;
         }
         flush_residency_locked(dev);
@@ -2032,6 +2139,7 @@ extern "C" int lmtl_submit_runs_gated_start(
                 id<MTL4ArgumentTable> at4_2 = (id<MTL4ArgumentTable>)dev->mtl4_arg_table2;
 
                 if (encode_mtl4_spans_locked(dev, a4, cb4, at4, pre_spans.data(), pre_spans.size(), err_out, err_cap) != 0) {
+                    release_gate_on_err();
                     return -1;
                 }
                 std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -2047,6 +2155,7 @@ extern "C" int lmtl_submit_runs_gated_start(
                     uint64_t drain_t = ++dev->event_seq;
                     [q4 signalEvent:dev->shared_event value:drain_t];
                     wait_shared_event(dev, drain_t);
+                    release_gate_on_err();
                     return -1;
                 }
                 uint64_t gate_val = ++dev->gate_seq;
@@ -2065,7 +2174,13 @@ extern "C" int lmtl_submit_runs_gated_start(
 #endif
 
         // Metal 3 path: commit cb1, then encodeWaitForEvent on cb2 and commit cb2 immediately.
+        // Both cb1 and cb2 are saved so `drain_inflight_locked` waits, checks errors, and times both.
         id<MTLCommandBuffer> cb1 = [dev->queue3 commandBufferWithUnretainedReferences];
+        if (!cb1) {
+            set_err(err_out, err_cap, "MTLCommandQueue commandBufferWithUnretainedReferences returned nil (pre)");
+            release_gate_on_err();
+            return -1;
+        }
         if (macos_at_least(15)) {
             if (dev->residency_set) [cb1 useResidencySet:dev->residency_set];
         }
@@ -2074,9 +2189,15 @@ extern "C" int lmtl_submit_runs_gated_start(
         double t0 = now_secs();
         [cb1 commit];
 
+        id<MTLCommandBuffer> cb2 = [dev->queue3 commandBufferWithUnretainedReferences];
+        if (!cb2) {
+            [cb1 waitUntilCompleted];
+            set_err(err_out, err_cap, "MTLCommandQueue commandBufferWithUnretainedReferences returned nil (post)");
+            release_gate_on_err();
+            return -1;
+        }
         uint64_t gate_val = ++dev->gate_seq;
         uint64_t target = ++dev->event_seq;
-        id<MTLCommandBuffer> cb2 = [dev->queue3 commandBufferWithUnretainedReferences];
         if (macos_at_least(15)) {
             if (dev->residency_set) [cb2 useResidencySet:dev->residency_set];
         }
@@ -2084,6 +2205,7 @@ extern "C" int lmtl_submit_runs_gated_start(
         encode_mtl3_spans_locked(dev, cb2, post_spans.data(), post_spans.size());
         [cb2 commit];
 
+        dev->inflight_cb3_pre = cb1;
         dev->inflight_cb3 = cb2;
         dev->inflight_target = target;
         dev->inflight_t0 = t0;
@@ -2093,10 +2215,34 @@ extern "C" int lmtl_submit_runs_gated_start(
     }
 }
 
-extern "C" void lmtl_signal_gate(LmtlDevice* dev, uint64_t gate_val) {
-    if (!dev || !dev->gate_event) return;
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    dev->gate_event.signaledValue = gate_val;
+extern "C" int lmtl_submit_runs_gated_finish(
+    LmtlDevice* dev,
+    uint64_t gate_val,
+    uint64_t ticket,
+    double* out_secs,
+    char* err_out,
+    size_t err_cap
+) {
+    (void)ticket;
+    if (!dev) return 0;
+    @autoreleasepool {
+        if (dev->gate_event) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            dev->gate_event.signaledValue = gate_val;
+        }
+        int rc = 0;
+        {
+            std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
+            std::lock_guard<std::mutex> lk(dev->mu);
+            rc = drain_inflight_locked(dev, out_secs, err_out, err_cap);
+        }
+        {
+            std::lock_guard<std::mutex> gl(dev->gate_mu);
+            dev->gate_active = false;
+            dev->gate_cv.notify_all();
+        }
+        return rc;
+    }
 }
 
 extern "C" uint32_t lmtl_recorded_steps(LmtlRecorded* rec) {
@@ -2112,6 +2258,8 @@ extern "C" int lmtl_wait_cmd(
 ) {
     (void)ticket;
     @autoreleasepool {
+        SubmitSlotGuard slot(dev, err_out, err_cap);
+        if (!slot.ok) return -1;
         std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
         std::lock_guard<std::mutex> lk(dev->mu);
         return drain_inflight_locked(dev, out_secs, err_out, err_cap);
@@ -2122,9 +2270,20 @@ extern "C" void lmtl_recorded_destroy(LmtlDevice* dev, LmtlRecorded* rec) {
     if (!rec) return;
     @autoreleasepool {
         if (dev) {
+            bool same_gate_owner = false;
+            {
+                std::unique_lock<std::mutex> gl(dev->gate_mu);
+                if (dev->gate_active && dev->gate_owner_tid == std::this_thread::get_id()) {
+                    same_gate_owner = true;
+                } else {
+                    dev->gate_cv.wait(gl, [&] { return !dev->gate_active; });
+                }
+            }
             std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
             std::lock_guard<std::mutex> lk(dev->mu);
-            drain_inflight_locked(dev, nullptr, nullptr, 0);
+            if (!same_gate_owner) {
+                drain_inflight_locked(dev, nullptr, nullptr, 0);
+            }
             if (rec->push_mtl_buf) unregister_residency(dev, rec->push_mtl_buf);
             if (rec->icb) unregister_residency_alloc(dev, (id<MTLAllocation>)rec->icb);
         }
