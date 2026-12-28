@@ -504,8 +504,10 @@ impl DenseW {
             || ea.dims.len() < 2
             || eb.dims.len() < 2
             || ea.dims[0] != eb.dims[0]
+            || ea.dims[1] != eb.dims[1]
             || ea.dims[0] < 128
             || ea.dims[0] % 128 != 0
+            || ea.dims[1] + eb.dims[1] < 32
         {
             return Ok((Self::try_upload_merged_pair(gpu, sc, keep, i_dummy, name_a, name_b)?, 0));
         }
@@ -554,6 +556,7 @@ impl DenseW {
                 && ea.dims[0] == eb.dims[0]
                 && ea.dims[0] >= 128
                 && ea.dims[0] % 128 == 0
+                && ea.dims[1] + eb.dims[1] >= 32
             {
                 let k = ea.dims[0] as usize;
                 let rows = (ea.dims[1] + eb.dims[1]) as usize;
@@ -10418,7 +10421,7 @@ impl Qwen4Gpu {
                     QSA_OP_PREP => "qsa_prep",
                     QSA_OP_IDX_PREP => "qsa_idx_prep",
                     QSA_OP_IDX_SCORE | QSA_OP_IDX_TOPK => "qsa_idx_topk",
-                    QSA_OP_ATTN_GATE_Q => "qsa_attn_q",
+                    QSA_OP_ATTN_GATE_Q | QSA_OP_ATTN_GATE_WHT_Q => "qsa_attn_q",
                     _ => "qsa_other",
                 }
             } else if push.len() == 24 {
@@ -10453,6 +10456,7 @@ impl Qwen4Gpu {
                         Q4_OP_GDN_CONV_SILU | Q4_OP_GDN_QK_NORM_GB | Q4_OP_GDN_NORM_GATE_Q => "gdn_ops",
                         Q4_OP_ROUTER_TOP8 | Q4_OP_ROUTER_DEDUP | kernels::qwen4::Q4_OP_ROUTE_VERIFY => "router_ops",
                         Q4_OP_SWIGLU_Q | Q4_OP_MOE_SHEXP_COMBINE | Q4_OP_MOE_COMBINE_NORM_Q => "moe_ops",
+                        Q4_OP_WHT128_Q8 => "wht128",
                         _ => "misc_ops",
                     }
                 }

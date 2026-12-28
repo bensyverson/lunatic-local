@@ -247,7 +247,8 @@ pub fn pipe_q4_pf_op8(
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true)
     });
-    let spv = if native { QWEN4_PF_OPS_SPV } else { QWEN4_PF_OPS_SC_SPV };
+    // `PF_OP_WHT128_F16` exists only in the native Metal shader (`qwen4_pf_ops.metal`), not the SPIRV-Cross path.
+    let spv = if native || spec_op == PF_OP_WHT128_F16 { QWEN4_PF_OPS_SPV } else { QWEN4_PF_OPS_SC_SPV };
     let pipe = if gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 {
         gpu.new_pipe_sg(
             spv,

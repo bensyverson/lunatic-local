@@ -144,7 +144,7 @@ pub(crate) fn rotate_q8_to_wht128_q4_0(
                                     max_v = v;
                                 }
                             }
-                            let d_h = f16::from_f32(max_v / -8.0);
+                            let d_h = f16::from_f32((max_v / -8.0).clamp(-65504.0, 65504.0));
                             let d_bytes = d_h.to_le_bytes();
                             p4_row[b * 2] = d_bytes[0];
                             p4_row[b * 2 + 1] = d_bytes[1];
@@ -263,5 +263,26 @@ mod tests {
         }
         let rel_rmse = (sq_err / sq_ref).sqrt();
         assert!(rel_rmse < 0.095, "WHT-128 Q4_0 rel_rmse too high: {rel_rmse:.4}");
+    }
+
+    #[test]
+    fn rotate_q8_to_wht128_q4_0_clamps_extreme_f16_scale() {
+        // Constant block of +600_000 (valid Q8_0: d ~= 4724 in f16, q = 127) has WHT-128 DC
+        // bin = 600_000 * sqrt(128) ~= 6.79e6, so max_v / -8.0 overflows f16 without clamping.
+        let (rows, k) = (1usize, 128usize);
+        let d_h = f16::from_f32(4724.0);
+        let c8 = vec![127i8 as u8; k];
+        let p8: Vec<u8> = (0..k / 32).flat_map(|_| d_h.to_le_bytes()).collect();
+        let (c4, p4) = rotate_q8_to_wht128_q4_0(&c8, &p8, rows, k);
+        for b in 0..(k / 32) {
+            let d = f16::from_bits(u16::from_le_bytes([p4[b * 2], p4[b * 2 + 1]])).to_f32();
+            assert!(d.is_finite(), "block {b} produced non-finite f16 scale: {d}");
+            let cb = &c4[b * 16..(b + 1) * 16];
+            for j in 0..16 {
+                let w0 = ((cb[j] & 0x0F) as i32 - 8) as f32 * d;
+                let w1 = ((cb[j] >> 4) as i32 - 8) as f32 * d;
+                assert!(w0.is_finite() && w1.is_finite(), "block {b} j={j} dequantized to NaN/Inf");
+            }
+        }
     }
 }
