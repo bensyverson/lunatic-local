@@ -1521,6 +1521,7 @@ pub struct Qwen4Gpu {
     cmd_out_head: RecordedCmd,
     cmd_out_head_m8: Option<RecordedCmd>,
     cmd_out_logits_m1: RecordedCmd,
+    cmd_out_ranked_m1: Option<RecordedCmd>,
     cmd_lm_full_m1: Option<RecordedCmd>,
     cmd_lm_full_batch: Vec<Option<RecordedCmd>>,
     /// By `(rows, short QSA)`: the verify graph whose head computes every logit, for T > 0.
@@ -2367,7 +2368,7 @@ impl Qwen4Gpu {
         let i_out_hc_norm = upload_f32(&mut keep, gpu, &dequant_gguf_f32(g, "output_hc_norm.weight")?)?;
         let w_out_hc_down = DenseW::upload(gpu, sc, &mut keep, i_dummy, "output_hc_down.weight")?;
         let w_out_hc_up = DenseW::upload(gpu, sc, &mut keep, i_dummy, "output_hc_up.weight")?;
-        let mut split_lm_weights: Option<(usize, usize)> = None;
+        let mut split_lm_weights: Option<(usize, usize, usize)> = None;
         let (w_output, q6kp_lo2_u32) = if sc.tensor("output.weight.q6kp").is_some()
             && vocab >= 16_384
             && e % 256 == 0
@@ -2409,6 +2410,7 @@ impl Qwen4Gpu {
                     let anchor_est = 64u64 << 20;
                     let post_scratch_est = 2150u64 << 20;
                     let split_extra = kernels::qwen4_lm_head::w0_bytes(vocab as u32, e as u32)
+                        + kernels::qwen4_lm_head::w1_bytes(vocab as u32, e as u32)
                         + kernels::qwen4_lm_head::norms_bytes(vocab as u32)
                         + kernels::qwen4_lm_head::tile_am_bytes(32, vocab as u32);
                     let used_now = gpu.allocated.load(std::sync::atomic::Ordering::Relaxed);
@@ -2421,7 +2423,7 @@ impl Qwen4Gpu {
                         <= budget;
                     if !fits {
                         eprintln!(
-                            "qwen4: deferring ranked LM head (+{:.0} MiB w0 exceeds remaining working-set headroom for --slots {slots} --ctx {ctx})",
+                            "qwen4: deferring ranked LM head (+{:.0} MiB w0+w1 exceeds remaining working-set headroom for --slots {slots} --ctx {ctx})",
                             split_extra as f64 / (1u64 << 20) as f64
                         );
                     }
@@ -2451,10 +2453,9 @@ impl Qwen4Gpu {
             } else {
                 let w = DenseW::upload(gpu, sc, &mut keep, i_dummy, "output.weight")?;
                 if use_split_q8_lm {
-                    // Build only the 5-bit leading plane `w0` (303 MiB for 248K x 2048) + `norms` (1 MiB) and
-                    // reuse the already zero-copy mmap'd `w.ci`/`w.pi` directly for Pass-2 surviving tiles and
-                    // full-vocab calls (~212 MiB less Metal working set than storing w0 + w1 + scales).
-                    let (w0, norms) = kernels::qwen4_lm_head::repack_split_q8_gpu(
+                    // Build 5-bit leading plane `w0` (303 MiB) + 3-bit residual plane `w1` (182 MiB) + `norms` (1 MiB)
+                    // for true 5+3 split ranking; zero-copy `w.ci`/`w.pi` handles single-pass full-vocab calls (`most=0`).
+                    let (w0, w1, norms) = kernels::qwen4_lm_head::repack_split_q8_gpu(
                         gpu,
                         &keep[w.ci],
                         &keep[w.pi],
@@ -2463,9 +2464,11 @@ impl Qwen4Gpu {
                     )?;
                     let i_w0 = keep.len();
                     keep.push(w0);
+                    let i_w1 = keep.len();
+                    keep.push(w1);
                     let i_norms = keep.len();
                     keep.push(norms);
-                    split_lm_weights = Some((i_w0, i_norms));
+                    split_lm_weights = Some((i_w0, i_w1, i_norms));
                 }
                 (w, None)
             }
@@ -2774,7 +2777,7 @@ impl Qwen4Gpu {
         let i_am_idxs = alloc_f32(&mut keep, gpu, row_cap * 64)?;
         let i_argmax = alloc_f32(&mut keep, gpu, row_cap)?;
         // Bit-plane split ranked Q8_0 LM head scratch (Apple10 M5+ only; ~2 MB total for 32 rows).
-        let split_lm = if let Some((i_w0, i_norms)) = split_lm_weights {
+        let split_lm = if let Some((i_w0, i_w1, i_norms)) = split_lm_weights {
             let i_ranked = alloc_bytes(&mut keep, gpu, kernels::qwen4_lm_head::ranked_rows_bytes(row_cap as u32))?;
             let i_sum_a = alloc_bytes(&mut keep, gpu, kernels::qwen4_lm_head::sum_a_bytes(row_cap as u32, e as u32))?;
             let i_tile_am = alloc_bytes(&mut keep, gpu, kernels::qwen4_lm_head::tile_am_bytes(row_cap as u32, vocab as u32))?;
@@ -2783,12 +2786,12 @@ impl Qwen4Gpu {
             keep.push(gpu.alloc_readback(kernels::qwen4_lm_head::survived_tiles_bytes(vocab as u32))?);
             gpu.write_buf(&keep[i_cfg], bytemuck::cast_slice(&[1u32, 0, 0, 0]))?;
             gpu.write_buf(&keep[i_tiles], bytemuck::cast_slice(&[kernels::qwen4_lm_head::LM_HEAD_TILES_FULL_SENTINEL]))?;
-            Some((i_w0, i_norms, i_ranked, i_sum_a, i_tile_am, i_cfg, i_tiles))
+            Some((i_w0, i_w1, i_norms, i_ranked, i_sum_a, i_tile_am, i_cfg, i_tiles))
         } else {
             None
         };
-        let i_lm_cfg = split_lm.map(|s| s.5);
-        let i_lm_tiles = split_lm.map(|s| s.6);
+        let i_lm_cfg = split_lm.map(|s| s.6);
+        let i_lm_tiles = split_lm.map(|s| s.7);
         // Tiny Q6KP scratch buffers: give `i_q6kp_up` its own `DEVICE_LOCAL` buffer instead of aliasing
         // `i_logits` (`HOST_CACHED` GTT on AMD RADV), so screened greedy `Q6KP_OP_SCREEN`/`RESCORE` never
         // write/read intermediate u8 bounds across non-`DEVICE_LOCAL` host-cached memory!
@@ -3541,7 +3544,7 @@ impl Qwen4Gpu {
                                most_override: Option<u32>,
                                first_bar: bool|
          -> Result<()> {
-            let (i_w0, i_norms, i_ranked, i_sum_a, i_tile_am, i_cfg, i_tiles) =
+            let (i_w0, i_w1, i_norms, i_ranked, i_sum_a, i_tile_am, i_cfg, i_tiles) =
                 split_lm.expect("append_split_lm requires split_lm");
             let nb = (e / 32) as u32;
             let nt = kernels::qwen4_lm_head::n_tiles(vocab as u32);
@@ -3574,6 +3577,7 @@ impl Qwen4Gpu {
                     write_logits,
                     dynamic_cfg,
                     &keep[i_w0],
+                    &keep[i_w1],
                     &keep[w_output.ci],
                     &keep[w_output.pi],
                     &keep[i_norms],
@@ -3988,6 +3992,16 @@ impl Qwen4Gpu {
                 oh_steps.push(q4_step(plm, pushlm, glm, glmy, true));
             }
             record_steps(&oh_steps, &pipes)?
+        };
+        // Standalone M=1 dynamic-ranked output head (`output_hc_mix + dynamic split lm_head + argmax`)
+        // for sampled prefill tails when `top_k` fits ranked top-K (`1..=LM_HEAD_RANKED_MAX_K`).
+        let cmd_out_ranked_m1 = if split_lm.is_some() {
+            let mut oh_steps = Vec::new();
+            append_hc_mix(&mut oh_steps, &mut pipes, 1, i_res_hc, i_out_hc_norm, &w_out_hc_down, &w_out_hc_up, false, false, false)?;
+            append_split_lm(&mut oh_steps, &mut pipes, 1, Some(i_argmax), true, None, true)?;
+            Some(record_steps(&oh_steps, &pipes)?)
+        } else {
+            None
         };
         // Q6KP scalar steps, split ranked Q8_0 LM head, M=2 dumps and Metal Q8 argmax-only batches need a separate full projection.
         let mut cmd_lm_full_batch: Vec<Option<RecordedCmd>> = (0..=m_cap.max(8)).map(|_| None).collect();
@@ -4567,6 +4581,7 @@ impl Qwen4Gpu {
             cmd_out_head,
             cmd_out_head_m8,
             cmd_out_logits_m1,
+            cmd_out_ranked_m1,
             cmd_lm_full_m1,
             cmd_lm_full_batch,
             cmd_verify_logits,
@@ -9910,24 +9925,56 @@ impl Qwen4Gpu {
                     pred
                 } else {
                     let sc = sample.unwrap();
-                    if single_pass_full_logits {
-                        let _ = gpu.submit_recorded(&self.cmd_out_logits_m1)?;
-                    }
-                    let lo = self.logits_row(gpu, 0, &mut logits_buf)?;
-                    if single_pass_full_logits {
-                        let mut best_i = 0usize;
-                        let mut best_v = f32::NEG_INFINITY;
-                        for (i, &v) in lo.iter().enumerate() {
-                            if v > best_v {
-                                best_v = v;
-                                best_i = i;
-                            }
+                    let use_ranked = single_pass_full_logits
+                        && sc.top_k > 0
+                        && sc.top_k <= kernels::qwen4_lm_head::LM_HEAD_RANKED_MAX_K
+                        && self.cmd_out_ranked_m1.is_some()
+                        && self.i_lm_cfg.is_some();
+                    if use_ranked {
+                        gpu.write_buf(
+                            &self.keep[self.i_lm_cfg.unwrap()],
+                            bytemuck::cast_slice(&[sc.top_k, 0u32, 0u32, 0u32]),
+                        )?;
+                        let _ = gpu.submit_recorded(self.cmd_out_ranked_m1.as_ref().unwrap())?;
+                        let mut am = [0u32; 1];
+                        gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut am))?;
+                        raw_pred = am[0];
+                        let mut tiles_buf = Vec::new();
+                        let sparse_n = self.read_sorted_lm_tiles(gpu, &mut tiles_buf)?;
+                        let lo = self.logits_row(gpu, 0, &mut logits_buf)?;
+                        have_full_logits = sparse_n.is_none();
+                        if let Some(n) = sparse_n {
+                            sample_logits_sparse_tiles(
+                                lo,
+                                &tiles_buf[..n],
+                                kernels::qwen4_lm_head::LM_HEAD_TILE_COLS as usize,
+                                self.cfg.vocab_size as usize,
+                                sc,
+                                rng.as_mut().unwrap(),
+                            )
+                        } else {
+                            sample_logits(lo, sc, rng.as_mut().unwrap())
                         }
-                        raw_pred = best_i as u32;
                     } else {
-                        raw_pred = pred;
+                        if single_pass_full_logits {
+                            let _ = gpu.submit_recorded(&self.cmd_out_logits_m1)?;
+                        }
+                        let lo = self.logits_row(gpu, 0, &mut logits_buf)?;
+                        if single_pass_full_logits {
+                            let mut best_i = 0usize;
+                            let mut best_v = f32::NEG_INFINITY;
+                            for (i, &v) in lo.iter().enumerate() {
+                                if v > best_v {
+                                    best_v = v;
+                                    best_i = i;
+                                }
+                            }
+                            raw_pred = best_i as u32;
+                        } else {
+                            raw_pred = pred;
+                        }
+                        sample_logits(lo, sc, rng.as_mut().unwrap())
                     }
-                    sample_logits(lo, sc, rng.as_mut().unwrap())
                 }
             } else {
                 if use_mtp && pos0 == 0 {

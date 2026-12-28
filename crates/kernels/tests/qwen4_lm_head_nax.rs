@@ -105,9 +105,28 @@ fn top_k_sorted(row: &[f32], k: usize) -> Vec<(u32, f32)> {
     pairs
 }
 
+fn assert_top_k_close(got: &[(u32, f32)], want: &[(u32, f32)], tol: f32, ctx: &str) {
+    assert_eq!(got.len(), want.len(), "{ctx}: top-k len mismatch");
+    let mut max_err = 0.0f32;
+    let mut max_lim = tol;
+    for (idx, (&(gid, gv), &(wid, wv))) in got.iter().zip(want.iter()).enumerate() {
+        assert_eq!(gid, wid, "{ctx}: top-k rank {idx} id mismatch (got=({gid},{gv}) want=({wid},{wv}))");
+        let err = (gv - wv).abs();
+        let lim = tol.max(wv.abs() * 5e-7); // <= 2e-5 for |logit| <= 40, <= 4-7 ULPs for synthetic |logit| ~ 110
+        assert!(
+            err <= lim,
+            "{ctx}: rank {idx} id={gid} logit diff {err:.3e} > {lim:.3e} (got={gv} want={wv})"
+        );
+        max_err = max_err.max(err);
+        max_lim = max_lim.max(lim);
+    }
+    let _ = (max_err, max_lim);
+}
+
 fn run_split_lm(
     gpu: &Gpu,
     w0: &Buf,
+    w1: &Buf,
     src_codes: &Buf,
     src_params: &Buf,
     norms: &Buf,
@@ -144,6 +163,7 @@ fn run_split_lm(
         write_logits,
         dynamic_cfg,
         w0,
+        w1,
         src_codes,
         src_params,
         norms,
@@ -206,22 +226,26 @@ fn repack_roundtrip_and_norms_match_cpu() -> Result<()> {
 
         let b_codes = upload(&gpu, &codes);
         let b_params = upload(&gpu, &params);
-        let (b_w0, b_norms) = repack_split_q8_gpu(&gpu, &b_codes, &b_params, vocab as u32, k as u32)?;
+        let (b_w0, b_w1, b_norms) = repack_split_q8_gpu(&gpu, &b_codes, &b_params, vocab as u32, k as u32)?;
 
         let w0 = read::<u8>(&gpu, &b_w0, w0_bytes(vocab as u32, k as u32) as usize);
+        let w1 = read::<u8>(&gpu, &b_w1, w1_bytes(vocab as u32, k as u32) as usize);
         let norms = read::<f32>(&gpu, &b_norms, (n_tiles(vocab as u32) * 32) as usize);
+        assert_eq!(w1.len(), (n_tiles(vocab as u32) as usize) * nb * 384);
 
-        // Verify bit-for-bit 5-bit leading code packing and exact residual norms.
+        // Verify bit-for-bit 5-bit leading code packing (`w0`), 3-bit residual packing (`w1`), and exact residual norms.
         for r in 0..vocab {
             let tile = r / 32;
             let lane = r % 32;
             let j_grp = lane >> 3;
             let y_row = lane & 7;
             let tile_w0 = &w0[tile * nb * 640..(tile + 1) * nb * 640];
+            let tile_w1 = &w1[tile * nb * 384..(tile + 1) * nb * 384];
             let mut moved_sq = 0.0f64;
             let mut whole_sq = 0.0f64;
             for b in 0..nb {
                 let p0 = &tile_w0[b * 640..(b + 1) * 640];
+                let p1 = &tile_w1[b * 384..(b + 1) * 384];
                 let fd = f16::from_bits(params[r * nb + b]).to_f32() as f64;
                 let mut blk_m = 0.0f64;
                 let mut blk_w = 0.0f64;
@@ -230,13 +254,22 @@ fn repack_roundtrip_and_norms_match_cpu() -> Result<()> {
                     let hi_byte = (y_row * 4 + c) * 4 + j_grp;
                     let low4 = u32::from_le_bytes(p0[slot * 4..slot * 4 + 4].try_into().unwrap());
                     let hi1 = p0[512 + hi_byte] as u32;
+                    let lo2_off = (if j_grp < 2 { 0 } else { 128 }) + ((y_row * 4 + c) * 2 + (j_grp & 1)) * 2;
+                    let lo2 = u16::from_le_bytes(p1[lo2_off..lo2_off + 2].try_into().unwrap()) as u32;
+                    let b2 = p1[256 + hi_byte] as u32;
                     for i in 0..4 {
                         let q5_lo_got = (((low4 >> (4 * i)) & 0xF) as i32) - ((((hi1 >> i) & 1) as i32) << 4);
                         let q5_hi_got = (((low4 >> (16 + 4 * i)) & 0xF) as i32) - ((((hi1 >> (4 + i)) & 1) as i32) << 4);
+                        let q3_lo_got = (((lo2 >> (2 * i)) & 3) | (((b2 >> i) & 1) << 2)) as i32;
+                        let q3_hi_got = (((lo2 >> (8 + 2 * i)) & 3) | (((b2 >> (4 + i)) & 1) << 2)) as i32;
                         let ql_exp = codes[r * k + b * 32 + 4 * c + i];
                         let qh_exp = codes[r * k + b * 32 + 16 + 4 * c + i];
                         assert_eq!(q5_lo_got, i32::from(ql_exp >> 3), "lo q5 mismatch r={r} b={b} c={c} i={i}");
                         assert_eq!(q5_hi_got, i32::from(qh_exp >> 3), "hi q5 mismatch r={r} b={b} c={c} i={i}");
+                        assert_eq!(q3_lo_got, i32::from((ql_exp as u8) & 7), "lo q3 mismatch r={r} b={b} c={c} i={i}");
+                        assert_eq!(q3_hi_got, i32::from((qh_exp as u8) & 7), "hi q3 mismatch r={r} b={b} c={c} i={i}");
+                        assert_eq!(8 * q5_lo_got + q3_lo_got, i32::from(ql_exp), "lo 5+3 reconstruct mismatch r={r}");
+                        assert_eq!(8 * q5_hi_got + q3_hi_got, i32::from(qh_exp), "hi 5+3 reconstruct mismatch r={r}");
 
                         let tl = (ql_exp as u8 & 7) as f64 - 3.5;
                         let th = (qh_exp as u8 & 7) as f64 - 3.5;
@@ -251,9 +284,23 @@ fn repack_roundtrip_and_norms_match_cpu() -> Result<()> {
             let rel = (f64::from(norms[r]) - norm_exp).abs() / norm_exp.max(1e-12);
             assert!(rel < 1e-5, "norm mismatch at r={r}: got={} exp={} rel={rel}", norms[r], norm_exp);
         }
-        // Padding rows must have zero norms.
+        // Padding rows must have zero norms and zero `w1` residual codes.
         for r in vocab..(n_tiles(vocab as u32) * 32) as usize {
             assert_eq!(norms[r], 0.0, "padding norm nonzero at r={r}");
+            let tile = r / 32;
+            let lane = r % 32;
+            let j_grp = lane >> 3;
+            let y_row = lane & 7;
+            let tile_w1 = &w1[tile * nb * 384..(tile + 1) * nb * 384];
+            for b in 0..nb {
+                let p1 = &tile_w1[b * 384..(b + 1) * 384];
+                for c in 0..4 {
+                    let hi_byte = (y_row * 4 + c) * 4 + j_grp;
+                    let lo2_off = (if j_grp < 2 { 0 } else { 128 }) + ((y_row * 4 + c) * 2 + (j_grp & 1)) * 2;
+                    assert_eq!(u16::from_le_bytes(p1[lo2_off..lo2_off + 2].try_into().unwrap()), 0, "padding w1 lo2 nonzero r={r}");
+                    assert_eq!(p1[256 + hi_byte], 0, "padding w1 b2 nonzero r={r}");
+                }
+            }
         }
     }
     Ok(())
@@ -299,7 +346,7 @@ fn ranked_and_full_exactness_all_shapes() -> Result<()> {
 
         let b_codes = upload(&gpu, &codes);
         let b_params = upload(&gpu, &params);
-        let (b_w0, b_norms) = repack_split_q8_gpu(&gpu, &b_codes, &b_params, vocab as u32, k as u32)?;
+        let (b_w0, b_w1, b_norms) = repack_split_q8_gpu(&gpu, &b_codes, &b_params, vocab as u32, k as u32)?;
         let b_act_q8 = upload(&gpu, &act_q8);
         let b_act_sa = upload(&gpu, &act_sa);
 
@@ -309,7 +356,7 @@ fn ranked_and_full_exactness_all_shapes() -> Result<()> {
             for &splits in &[4u32, 8] {
                 // 1. Full mode (most = 0): exact across all rows & columns.
                 let (am_full, lg_full, _, _) = run_split_lm(
-                    &gpu, &b_w0, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa,
+                    &gpu, &b_w0, &b_w1, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa,
                     vocab as u32, k as u32, m, splits, 0, true, false,
                 )?;
                 let mut max_diff = 0.0f32;
@@ -327,24 +374,26 @@ fn ranked_and_full_exactness_all_shapes() -> Result<()> {
 
                 // 2. Greedy ranked (most = 1, WRITE_LOGITS = 0): exact argmax.
                 let (am_g, _, _, _) = run_split_lm(
-                    &gpu, &b_w0, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa,
+                    &gpu, &b_w0, &b_w1, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa,
                     vocab as u32, k as u32, m, splits, 1, false, false,
                 )?;
                 assert_eq!(am_g, am_full, "greedy ranked argmax mismatch V={vocab} M={m} splits={splits}");
 
-                // 3. Top-20 & Top-64 sampled ranked (static + dynamic cfg): exact top-K IDs & logits!
+                // 3. Top-20 & Top-64 sampled ranked (static + dynamic cfg): exact top-K IDs & logits <= 2e-5!
                 for &(most, dyn_cfg) in &[(20u32, false), (20u32, true), (64u32, true)] {
                     let (am_r, lg_r, _, _) = run_split_lm(
-                        &gpu, &b_w0, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa,
+                        &gpu, &b_w0, &b_w1, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa,
                         vocab as u32, k as u32, m, splits, most, true, dyn_cfg,
                     )?;
                     assert_eq!(am_r, am_full, "ranked most={most} argmax mismatch V={vocab} M={m}");
                     for t in 0..m as usize {
                         let ref_top = top_k_sorted(&lg_full[t * vocab..(t + 1) * vocab], most as usize);
                         let got_top = top_k_sorted(&lg_r[t * vocab..(t + 1) * vocab], most as usize);
-                        assert_eq!(
-                            got_top, ref_top,
-                            "top-{most} mismatch V={vocab} M={m} splits={splits} dyn={dyn_cfg} t={t}"
+                        assert_top_k_close(
+                            &got_top,
+                            &ref_top,
+                            2e-5,
+                            &format!("V={vocab} M={m} splits={splits} most={most} dyn={dyn_cfg} t={t}"),
                         );
                         // Every non-finite entry must be -inf (never NaN or +inf).
                         for &v in &lg_r[t * vocab..(t + 1) * vocab] {
@@ -422,12 +471,12 @@ fn ranked_adversarial_edge_cases() -> Result<()> {
 
     let b_codes = upload(&gpu, &codes);
     let b_params = upload(&gpu, &params);
-    let (b_w0, b_norms) = repack_split_q8_gpu(&gpu, &b_codes, &b_params, vocab as u32, k as u32)?;
+    let (b_w0, b_w1, b_norms) = repack_split_q8_gpu(&gpu, &b_codes, &b_params, vocab as u32, k as u32)?;
     let b_act_q8 = upload(&gpu, &act_q8);
     let b_act_sa = upload(&gpu, &act_sa);
 
     let (am_full, lg_full, _, _) = run_split_lm(
-        &gpu, &b_w0, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa,
+        &gpu, &b_w0, &b_w1, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa,
         vocab as u32, k as u32, 4, 8, 0, true, false,
     )?;
     // Verify row 0 picks 4090, row 1 picks 7, row 3 picks 0, and row 2 max logit is strictly < 0 (Wait: token 7 has +32 so let's check row 2 separately!).
@@ -436,20 +485,22 @@ fn ranked_adversarial_edge_cases() -> Result<()> {
     assert_eq!(am_full[3], 0, "row 3 zero-input setup check");
 
     let (am_g, _, _, _) = run_split_lm(
-        &gpu, &b_w0, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa,
+        &gpu, &b_w0, &b_w1, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa,
         vocab as u32, k as u32, 4, 8, 1, false, false,
     )?;
     assert_eq!(am_g, am_full, "adversarial greedy mismatch");
 
     let (am_20, lg_20, _, _) = run_split_lm(
-        &gpu, &b_w0, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa,
+        &gpu, &b_w0, &b_w1, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa,
         vocab as u32, k as u32, 4, 8, 20, true, false,
     )?;
     assert_eq!(am_20, am_full, "adversarial top-20 argmax mismatch");
     for t in 0..4 {
         let ref_top = top_k_sorted(&lg_full[t * vocab..(t + 1) * vocab], 20);
         let got_top = top_k_sorted(&lg_20[t * vocab..(t + 1) * vocab], 20);
-        assert_eq!(got_top, ref_top, "adversarial top-20 mismatch on row {t}");
+        // Row 0 has magnitude ~1310 where 1 ULP ~ 1.2e-4; allow 5e-4 for |logit| ~ 1310 and 2e-5 otherwise.
+        let tol = if t == 0 { 5e-4 } else { 2e-5 };
+        assert_top_k_close(&got_top, &ref_top, tol, &format!("adversarial row {t}"));
     }
 
     // Separate pure all-negative test (every single logit in [-80, -10]).
@@ -461,27 +512,27 @@ fn ranked_adversarial_edge_cases() -> Result<()> {
         codes[3999 * k + i] = -5;
     }
     let b_codes_neg = upload(&gpu, &codes);
-    let (b_w0n, b_normsn) = repack_split_q8_gpu(&gpu, &b_codes_neg, &b_params, vocab as u32, k as u32)?;
+    let (b_w0n, b_w1n, b_normsn) = repack_split_q8_gpu(&gpu, &b_codes_neg, &b_params, vocab as u32, k as u32)?;
     let (am_fn, lg_fn, _, _) = run_split_lm(
-        &gpu, &b_w0n, &b_codes_neg, &b_params, &b_normsn, &b_act_q8, &b_act_sa,
+        &gpu, &b_w0n, &b_w1n, &b_codes_neg, &b_params, &b_normsn, &b_act_q8, &b_act_sa,
         vocab as u32, k as u32, 1, 8, 0, true, false,
     )?;
     // Use row 1's all-+1 input as M=1:
     let b_a1 = upload(&gpu, &act_q8[k..2 * k]);
     let b_s1 = upload(&gpu, &act_sa[nb..2 * nb]);
     let (am_fn2, lg_fn2, _, _) = run_split_lm(
-        &gpu, &b_w0n, &b_codes_neg, &b_params, &b_normsn, &b_a1, &b_s1,
+        &gpu, &b_w0n, &b_w1n, &b_codes_neg, &b_params, &b_normsn, &b_a1, &b_s1,
         vocab as u32, k as u32, 1, 8, 0, true, false,
     )?;
     let _ = (am_fn, lg_fn);
     assert!(lg_fn2.iter().all(|&v| v < -1.0), "all-negative test must have all logits < -1");
     assert_eq!(am_fn2[0], 3999);
     let (am_gn2, lg_gn2, _, _) = run_split_lm(
-        &gpu, &b_w0n, &b_codes_neg, &b_params, &b_normsn, &b_a1, &b_s1,
+        &gpu, &b_w0n, &b_w1n, &b_codes_neg, &b_params, &b_normsn, &b_a1, &b_s1,
         vocab as u32, k as u32, 1, 8, 20, true, false,
     )?;
     assert_eq!(am_gn2, am_fn2);
-    assert_eq!(top_k_sorted(&lg_gn2, 20), top_k_sorted(&lg_fn2, 20));
+    assert_top_k_close(&top_k_sorted(&lg_gn2, 20), &top_k_sorted(&lg_fn2, 20), 2e-4, "all-negative top-20");
     Ok(())
 }
 
@@ -538,7 +589,7 @@ fn isolated_lm_head_bench_248k() -> Result<()> {
     let b_codes = upload(&gpu, &codes);
     let b_params = upload(&gpu, &params);
     let t_rep = std::time::Instant::now();
-    let (b_w0, b_norms) = repack_split_q8_gpu(&gpu, &b_codes, &b_params, vocab as u32, k as u32)?;
+    let (b_w0, b_w1, b_norms) = repack_split_q8_gpu(&gpu, &b_codes, &b_params, vocab as u32, k as u32)?;
     let repack_ms = t_rep.elapsed().as_secs_f64() * 1e3;
     let b_act_q8 = upload(&gpu, &act_q8);
     let b_act_sa = upload(&gpu, &act_sa);
@@ -590,8 +641,8 @@ fn isolated_lm_head_bench_248k() -> Result<()> {
 
         let pc_prep = PcLmPrep { m, n_blocks: nb as u32, pad0: 0, pad1: 0 };
         for &splits in &[4u32, 8] {
-            let p_rg = pipe_lm_head_split_nax(&gpu, m, splits, false, false, &b_w0, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa, &sum_a, &ranked, &out_logits, &out_am, &cfg_stats)?;
-            let p_rs = pipe_lm_head_split_nax(&gpu, m, splits, true, false, &b_w0, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa, &sum_a, &ranked, &out_logits, &out_am, &cfg_stats)?;
+            let p_rg = pipe_lm_head_split_nax(&gpu, m, splits, false, false, &b_w0, &b_w1, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa, &sum_a, &ranked, &out_logits, &out_am, &cfg_stats)?;
+            let p_rs = pipe_lm_head_split_nax(&gpu, m, splits, true, false, &b_w0, &b_w1, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa, &sum_a, &ranked, &out_logits, &out_am, &cfg_stats)?;
 
             let pc_g = PcLmSplit { n_rows: vocab as u32, n_blocks: nb as u32, most: 1, flags: 1 };
             let rg_ms = time_rec(&[
@@ -639,10 +690,11 @@ fn isolated_lm_head_bench_248k() -> Result<()> {
                 assert!(max_d < 1e-4, "248K full diff={max_d} M={m} splits={splits}");
             }
             for t in 0..m as usize {
-                assert_eq!(
-                    top_k_sorted(&got_lg_20[t * vocab..(t + 1) * vocab], 20),
-                    top_k_sorted(&got_lg_f[t * vocab..(t + 1) * vocab], 20),
-                    "248K top-20 bit-exact mismatch M={m} splits={splits} t={t}"
+                assert_top_k_close(
+                    &top_k_sorted(&got_lg_20[t * vocab..(t + 1) * vocab], 20),
+                    &top_k_sorted(&got_lg_f[t * vocab..(t + 1) * vocab], 20),
+                    2e-5,
+                    &format!("248K top-20 M={m} splits={splits} t={t}"),
                 );
             }
 
@@ -709,7 +761,7 @@ fn multilane_widths_row_mask_and_most_oob_guard() -> Result<()> {
 
     let b_codes = upload(&gpu, &codes);
     let b_params = upload(&gpu, &params);
-    let (b_w0, b_norms) = repack_split_q8_gpu(&gpu, &b_codes, &b_params, vocab as u32, k as u32)?;
+    let (b_w0, b_w1, b_norms) = repack_split_q8_gpu(&gpu, &b_codes, &b_params, vocab as u32, k as u32)?;
     let b_act_q8 = upload(&gpu, &act_q8);
     let b_act_sa = upload(&gpu, &act_sa);
     let cpu_ref = cpu_q8_matmul(&codes, &params, &act_q8, &act_sa, vocab, k, 28);
@@ -717,7 +769,7 @@ fn multilane_widths_row_mask_and_most_oob_guard() -> Result<()> {
     // 1. Non-power-of-2 multi-lane widths M = 12, 20, 24, 28 (`PASS_WIDTHS`).
     for &m in &[12u32, 20, 24, 28] {
         let (am_f, lg_f, _, _) = run_split_lm(
-            &gpu, &b_w0, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa,
+            &gpu, &b_w0, &b_w1, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa,
             vocab as u32, k as u32, m, 4, 0, true, true,
         )?;
         let mut max_diff = 0.0f32;
@@ -726,15 +778,16 @@ fn multilane_widths_row_mask_and_most_oob_guard() -> Result<()> {
         }
         assert!(max_diff < 1e-4, "M={m} full diff={max_diff}");
         let (am_r, lg_r, _, _) = run_split_lm(
-            &gpu, &b_w0, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa,
+            &gpu, &b_w0, &b_w1, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa,
             vocab as u32, k as u32, m, 4, 20, true, true,
         )?;
         assert_eq!(am_r, am_f, "M={m} ranked argmax mismatch");
         for t in 0..m as usize {
-            assert_eq!(
-                top_k_sorted(&lg_r[t * vocab..(t + 1) * vocab], 20),
-                top_k_sorted(&lg_f[t * vocab..(t + 1) * vocab], 20),
-                "M={m} t={t} top-20 mismatch"
+            assert_top_k_close(
+                &top_k_sorted(&lg_r[t * vocab..(t + 1) * vocab], 20),
+                &top_k_sorted(&lg_f[t * vocab..(t + 1) * vocab], 20),
+                2e-5,
+                &format!("M={m} t={t} top-20"),
             );
         }
     }
@@ -756,7 +809,7 @@ fn multilane_widths_row_mask_and_most_oob_guard() -> Result<()> {
         }
         let b_cb = upload(&gpu, &codes_big);
         let b_pb = upload(&gpu, &params_big);
-        let (b_w0b, b_nb) = repack_split_q8_gpu(&gpu, &b_cb, &b_pb, v_big as u32, k as u32)?;
+        let (b_w0b, b_w1b, b_nb) = repack_split_q8_gpu(&gpu, &b_cb, &b_pb, v_big as u32, k as u32)?;
         let ranked = gpu.alloc(ranked_rows_bytes(m))?;
         let sum_a = gpu.alloc(sum_a_bytes(m, k as u32))?;
         let out_logits = gpu.alloc((u64::from(m) * v_big as u64 * 4).max(4))?;
@@ -766,7 +819,7 @@ fn multilane_widths_row_mask_and_most_oob_guard() -> Result<()> {
         let cfg_stats = upload(&gpu, &[1u32, 0u32, 0u32, 0u32]);
         let p_prep = pipe_rank_rows(&gpu, &b_act_q8, &b_act_sa, &ranked, &sum_a, &cfg_stats)?;
         let p_lm = pipe_lm_head_split_nax(
-            &gpu, m, 4, true, true, &b_w0b, &b_cb, &b_pb, &b_nb,
+            &gpu, m, 4, true, true, &b_w0b, &b_w1b, &b_cb, &b_pb, &b_nb,
             &b_act_q8, &b_act_sa, &sum_a, &ranked, &out_logits, &out_am, &cfg_stats,
         )?;
         let p_red = pipe_ink_op_spec(&gpu, OP_ARGMAX_REDUCE, &out_am, &dummy, &dummy, &out_am, &out_argmax, &dummy)?;
@@ -811,7 +864,7 @@ fn multilane_widths_row_mask_and_most_oob_guard() -> Result<()> {
     {
         let m = 4u32;
         let (am_80, lg_80, survived, total) = run_split_lm(
-            &gpu, &b_w0, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa,
+            &gpu, &b_w0, &b_w1, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa,
             vocab as u32, k as u32, m, 4, 80, true, true,
         )?;
         assert_eq!(survived, total, "most=80 (>64) should run full exact pass on all tiles");
@@ -883,7 +936,7 @@ fn compact_survived_tiles_vocab_4096_integration() -> Result<()> {
     let b_act_sa = upload(&gpu, &act_sa);
     let cpu_ref = cpu_q8_matmul(&codes, &params, &act_q8, &act_sa, vocab, k, 16);
 
-    let (b_w0, b_norms) = repack_split_q8_gpu(&gpu, &b_codes, &b_params, vocab as u32, k as u32)?;
+    let (b_w0, b_w1, b_norms) = repack_split_q8_gpu(&gpu, &b_codes, &b_params, vocab as u32, k as u32)?;
     for &m in &[1u32, 4, 8, 12, 16] {
         let ranked = gpu.alloc(ranked_rows_bytes(m))?;
         let sum_a = gpu.alloc(sum_a_bytes(m, k as u32))?;
@@ -897,8 +950,14 @@ fn compact_survived_tiles_vocab_4096_integration() -> Result<()> {
         let p_prep = pipe_rank_rows_compact(&gpu, &b_act_q8, &b_act_sa, &ranked, &sum_a, &cfg_stats, &survived_buf)?;
         let p_lm = pipe_lm_head_split_nax_compact(
             &gpu, m, 4, true, true,
-            &b_w0, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa, &sum_a,
+            &b_w0, &b_w1, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa, &sum_a,
             &ranked, &out_logits, &out_am, &cfg_stats, &survived_buf,
+        )?;
+        let p_prep_leg = pipe_rank_rows(&gpu, &b_act_q8, &b_act_sa, &ranked, &sum_a, &cfg_stats)?;
+        let p_lm_leg = pipe_lm_head_split_nax(
+            &gpu, m, 4, true, true,
+            &b_w0, &b_w1, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa, &sum_a,
+            &ranked, &out_logits, &out_am, &cfg_stats,
         )?;
         let p_red = pipe_ink_op_spec(&gpu, OP_ARGMAX_REDUCE, &out_am, &dummy, &dummy, &out_am, &out_argmax, &dummy)?;
         let pc_prep = PcLmPrep { m, n_blocks: nb as u32, pad0: 0, pad1: 0 };
@@ -907,6 +966,11 @@ fn compact_survived_tiles_vocab_4096_integration() -> Result<()> {
         let items = [
             Item::Dispatch2(&p_prep, bytemuck::bytes_of(&pc_prep), m, 1, false),
             Item::Dispatch2(&p_lm, bytemuck::bytes_of(&pc_lm), nt, 1, true),
+            Item::Dispatch2(&p_red, &push_red, 1, m, true),
+        ];
+        let items_leg = [
+            Item::Dispatch2(&p_prep_leg, bytemuck::bytes_of(&pc_prep), m, 1, false),
+            Item::Dispatch2(&p_lm_leg, bytemuck::bytes_of(&pc_lm), nt, 1, true),
             Item::Dispatch2(&p_red, &push_red, 1, m, true),
         ];
 
@@ -962,7 +1026,8 @@ fn compact_survived_tiles_vocab_4096_integration() -> Result<()> {
                 seen[tile as usize] = true;
             }
 
-            // Zero-write verification: rejected tiles MUST retain the untouched +999.0 poison!
+            // Zero-write verification: rejected tiles MUST retain the untouched +999.0 poison,
+            // and surviving tiles must match `full_logits` within <= 2e-5 (true 5+3 FP32 rounding).
             for tile in 0..nt as usize {
                 let start = tile * LM_HEAD_TILE_COLS as usize;
                 let end = (start + LM_HEAD_TILE_COLS as usize).min(vocab);
@@ -977,23 +1042,35 @@ fn compact_survived_tiles_vocab_4096_integration() -> Result<()> {
                     }
                 } else {
                     for t in 0..m as usize {
-                        assert_eq!(
-                            &got_logits[t * vocab + start..t * vocab + end],
-                            &full_logits[t * vocab + start..t * vocab + end],
-                            "surviving tile {tile} logits differ from full! m={m} most={most}"
-                        );
+                        for c in start..end {
+                            let fv = full_logits[t * vocab + c];
+                            let diff = (got_logits[t * vocab + c] - fv).abs();
+                            let lim = 2e-5_f32.max(fv.abs() * 5e-7);
+                            assert!(
+                                diff <= lim,
+                                "surviving tile {tile} col {c} diff={diff:.3e} > {lim:.3e} (fv={fv})! m={m} most={most} t={t}"
+                            );
+                        }
                     }
                 }
             }
 
-            // Active rows must match full argmax AND bit-exact `target_distribution` / `sample`!
+            // Also run legacy COMPACT_TILES=0 at the same `most` to verify bit-exact compact vs legacy invariance!
+            gpu.write_buf(&out_logits, bytemuck::cast_slice(&poison))?;
+            gpu.write_buf(&cfg_stats, bytemuck::cast_slice(&[most, active_mask, 0, 0]))?;
+            gpu.run_items(&items_leg, 1)?;
+            let leg_logits = read::<f32>(&gpu, &out_logits, m as usize * vocab);
+
+            // Active rows must match full argmax, exact top-K IDs vs full_logits, AND bit-exact
+            // `target_distribution` / `sample` against legacy COMPACT_TILES=0!
             let cfg = SampleCfg { temp: 0.7, top_k: most, top_p: 0.95, min_p: 0.05 };
             for t in 0..m as usize {
                 if active_mask != 0 && ((active_mask >> t) & 1) == 0 {
                     continue;
                 }
                 assert_eq!(got_am[t], full_am[t], "argmax mismatch m={m} most={most} t={t}");
-                let (want_ids, want_probs) = target_distribution(&full_logits[t * vocab..(t + 1) * vocab], &cfg);
+                let (full_ids, full_probs) = target_distribution(&full_logits[t * vocab..(t + 1) * vocab], &cfg);
+                let (want_ids, want_probs) = target_distribution(&leg_logits[t * vocab..(t + 1) * vocab], &cfg);
                 let (got_ids, got_probs) = target_distribution_sparse_tiles(
                     &got_logits[t * vocab..(t + 1) * vocab],
                     tiles,
@@ -1001,17 +1078,21 @@ fn compact_survived_tiles_vocab_4096_integration() -> Result<()> {
                     vocab,
                     &cfg,
                 );
-                assert_eq!(got_ids, want_ids, "sparse ids mismatch m={m} most={most} t={t}");
+                assert_eq!(got_ids, full_ids, "sparse ids vs full mismatch m={m} most={most} t={t}");
+                for (&gp, &fp) in got_probs.iter().zip(full_probs.iter()) {
+                    assert!((gp - fp).abs() <= 2e-5, "sparse prob vs full diff m={m} most={most} t={t}");
+                }
+                assert_eq!(got_ids, want_ids, "sparse ids vs legacy mismatch m={m} most={most} t={t}");
                 let got_bits: Vec<u32> = got_probs.iter().map(|v| v.to_bits()).collect();
                 let want_bits: Vec<u32> = want_probs.iter().map(|v| v.to_bits()).collect();
-                assert_eq!(got_bits, want_bits, "sparse probs bits mismatch m={m} most={most} t={t}");
+                assert_eq!(got_bits, want_bits, "sparse probs bits vs legacy mismatch m={m} most={most} t={t}");
 
                 let mut r1 = SampleRng::new(0x1357_2468 ^ t as u64);
                 let mut r2 = r1.clone();
                 for _ in 0..4 {
                     assert_eq!(
                         sample_logits_sparse_tiles(&got_logits[t * vocab..(t + 1) * vocab], tiles, LM_HEAD_TILE_COLS as usize, vocab, &cfg, &mut r2),
-                        sample(&full_logits[t * vocab..(t + 1) * vocab], &cfg, &mut r1),
+                        sample(&leg_logits[t * vocab..(t + 1) * vocab], &cfg, &mut r1),
                     );
                     assert_eq!(r2.next_u64(), r1.next_u64());
                 }
@@ -1032,7 +1113,7 @@ fn compact_survived_tiles_vocab_4096_integration() -> Result<()> {
         }
         let b_cb = upload(&gpu, &codes_big);
         let b_pb = upload(&gpu, &params_big);
-        let (b_w0b, b_nb) = repack_split_q8_gpu(&gpu, &b_cb, &b_pb, v_big as u32, k as u32)?;
+        let (b_w0b, b_w1b, b_nb) = repack_split_q8_gpu(&gpu, &b_cb, &b_pb, v_big as u32, k as u32)?;
         let m = 12u32;
         let ranked = gpu.alloc(ranked_rows_bytes(m))?;
         let sum_a = gpu.alloc(sum_a_bytes(m, k as u32))?;
@@ -1046,7 +1127,7 @@ fn compact_survived_tiles_vocab_4096_integration() -> Result<()> {
         let p_prep = pipe_rank_rows_compact(&gpu, &b_act_q8, &b_act_sa, &ranked, &sum_a, &cfg_stats, &survived_buf)?;
         let p_lm = pipe_lm_head_split_nax_compact(
             &gpu, m, 4, true, true,
-            &b_w0b, &b_cb, &b_pb, &b_nb, &b_act_q8, &b_act_sa, &sum_a,
+            &b_w0b, &b_w1b, &b_cb, &b_pb, &b_nb, &b_act_q8, &b_act_sa, &sum_a,
             &ranked, &out_logits, &out_am, &cfg_stats, &survived_buf,
         )?;
         let p_red = pipe_ink_op_spec(&gpu, OP_ARGMAX_REDUCE, &out_am, &dummy, &dummy, &out_am, &out_argmax, &dummy)?;
@@ -1092,7 +1173,10 @@ fn compact_survived_tiles_vocab_4096_integration() -> Result<()> {
         for row in 0..11 {
             let want = target_distribution(&full_logits[row * v_big..(row + 1) * v_big], &cfg);
             let got = target_distribution_sparse_tiles(&got_logits[row * v_big..(row + 1) * v_big], &tiles, 32, v_big, &cfg);
-            assert_eq!(got, want, "compact V={v_big} row={row} sparse sampling mismatch");
+            assert_eq!(got.0, want.0, "compact V={v_big} row={row} sparse sampling id mismatch");
+            for (&gp, &wp) in got.1.iter().zip(want.1.iter()) {
+                assert!((gp - wp).abs() <= 2e-5, "compact V={v_big} row={row} prob diff={}", (gp - wp).abs());
+            }
         }
     }
     Ok(())
@@ -1139,7 +1223,7 @@ fn compact_tiles_bench_248k() -> Result<()> {
 
     let b_codes = upload(&gpu, &codes);
     let b_params = upload(&gpu, &params);
-    let (b_w0, b_norms) = repack_split_q8_gpu(&gpu, &b_codes, &b_params, vocab as u32, k as u32)?;
+    let (b_w0, b_w1, b_norms) = repack_split_q8_gpu(&gpu, &b_codes, &b_params, vocab as u32, k as u32)?;
     let b_act_q8 = upload(&gpu, &act_q8);
     let b_act_sa = upload(&gpu, &act_sa);
 
@@ -1175,13 +1259,13 @@ fn compact_tiles_bench_248k() -> Result<()> {
         let p_prep_leg = pipe_rank_rows(&gpu, &b_act_q8, &b_act_sa, &ranked, &sum_a, &cfg_stats)?;
         let p_lm_leg = pipe_lm_head_split_nax(
             &gpu, m, 4, true, false,
-            &b_w0, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa, &sum_a,
+            &b_w0, &b_w1, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa, &sum_a,
             &ranked, &out_logits, &out_am, &cfg_stats,
         )?;
         let p_prep_cmp = pipe_rank_rows_compact(&gpu, &b_act_q8, &b_act_sa, &ranked, &sum_a, &cfg_stats, &survived_buf)?;
         let p_lm_cmp = pipe_lm_head_split_nax_compact(
             &gpu, m, 4, true, false,
-            &b_w0, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa, &sum_a,
+            &b_w0, &b_w1, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa, &sum_a,
             &ranked, &out_logits, &out_am, &cfg_stats, &survived_buf,
         )?;
         let rec_leg = gpu.record_items(&[
@@ -1281,7 +1365,7 @@ fn probe_compact_tiles_tail_vocab_all_survive_and_m32_mask() -> Result<()> {
 
         let b_codes = upload(&gpu, &codes);
         let b_params = upload(&gpu, &params);
-        let (b_w0, b_norms) = repack_split_q8_gpu(&gpu, &b_codes, &b_params, vocab as u32, k as u32)?;
+        let (b_w0, b_w1, b_norms) = repack_split_q8_gpu(&gpu, &b_codes, &b_params, vocab as u32, k as u32)?;
         let b_act_q8 = upload(&gpu, &act_q8);
         let b_act_sa = upload(&gpu, &act_sa);
 
@@ -1299,7 +1383,7 @@ fn probe_compact_tiles_tail_vocab_all_survive_and_m32_mask() -> Result<()> {
             let p_prep = pipe_rank_rows_compact(&gpu, &b_act_q8, &b_act_sa, &ranked, &sum_a, &cfg_stats, &survived_buf)?;
             let p_lm = pipe_lm_head_split_nax_compact(
                 &gpu, m, 4, true, true,
-                &b_w0, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa, &sum_a,
+                &b_w0, &b_w1, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa, &sum_a,
                 &ranked, &out_logits, &out_am, &cfg_stats, &survived_buf,
             )?;
             let p_red = pipe_ink_op_spec(&gpu, OP_ARGMAX_REDUCE, &out_am, &dummy, &dummy, &out_am, &out_argmax, &dummy)?;
@@ -1352,6 +1436,316 @@ fn probe_compact_tiles_tail_vocab_all_survive_and_m32_mask() -> Result<()> {
                         }
                     }
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// TDD test for True `5+3` split Pass 1 + Pass 2:
+/// 1. Forces >80% of tiles to survive Pass 1 so Pass 2 (`w1` 3-bit residual in-place) runs on >80% of tiles.
+/// 2. Passes a **POISONED** `src_codes` buffer (`0x7F` everywhere) when `most > 0` to prove Pass 2 reads
+///    ZERO bytes from `src_codes` (pure `w0` + `w1` + `src_params`!), while `most == 0` uses real `src_codes`.
+/// 3. Asserts `<= 2e-5` max error against exact CPU `cpu_q8_matmul` across EVERY surviving tile and
+///    `0` argmax/top-K flips across `M = 1, 2, 4, 8, 16, 32` and `most = 1, 20, 64` (plus `most = 0`),
+///    on non-multiple-of-32 vocabularies `1000` and `4099`.
+#[test]
+fn split_5plus3_high_survival_exactness_no_src_codes() -> Result<()> {
+    let Some(gpu) = try_gpu() else {
+        eprintln!("SKIPPING: no M5+ NAX GPU");
+        return Ok(());
+    };
+    let mut rng = Rng(0x5353_5353_CAFE_BEEF);
+    let k = 2048usize;
+    let nb = k / 32;
+
+    for &vocab in &[1000usize, 4099usize] {
+        let nt = n_tiles(vocab as u32) as usize;
+        let mut codes = vec![0i8; vocab * k];
+        let mut params = vec![0u16; vocab * nb];
+        for c in &mut codes {
+            *c = rng.i8_range();
+        }
+        // Extreme int8 codes in row 0.
+        for e in 0..32 {
+            codes[e] = [-128i8, -127, -16, -8, -1, 0, 1, 7, 8, 15, 126, 127][e % 12];
+        }
+        for p in &mut params {
+            *p = f16::from_f32(rng.f32_sym(0.00025)).to_bits();
+        }
+        let mut x_f32 = vec![0.0f32; 32 * k];
+        for v in &mut x_f32 {
+            *v = rng.f32_sym(1.5);
+        }
+        let (act_q8, act_sa) = quantize_act_q8(&x_f32, 32, k);
+
+        // Give ~88% of tiles a high enough dot product with row 0 (just below rank-0 top-1)
+        // at realistic LLM logit scale (~20-35) so >80% of tiles genuinely survive Pass 1 even at `most = 1`
+        // and execute Pass 2 (`5+3` in-place residual).
+        let surv_tiles = (nt * 88) / 100;
+        for tile in 0..surv_tiles {
+            let r = tile * 32 + (tile % 32);
+            if r >= vocab {
+                continue;
+            }
+            for b in 0..nb {
+                params[r * nb + b] = f16::from_f32(0.000215).to_bits();
+                for e in 0..32 {
+                    // Mix aligned signal with non-zero random low 3 bits so w1 residual is heavily exercised!
+                    let base = i32::from(act_q8[b * 32 + e]);
+                    let jitter = (rng.next() % 7) as i32 - 3;
+                    codes[r * k + b * 32 + e] = (base + jitter).clamp(-128, 127) as i8;
+                }
+            }
+        }
+        // Plant clear top-64 tokens for each row t so top-K order is well-separated (no accidental near-tie flips).
+        for t in 0..32 {
+            for rank in 0..64 {
+                let r = (rank * 13 + t * 3 + 1) % vocab;
+                let gain = 0.00022 * (1.0 - rank as f32 * 0.003);
+                for b in 0..nb {
+                    params[r * nb + b] = f16::from_f32(gain).to_bits();
+                    for e in 0..32 {
+                        let base = i32::from(act_q8[t * k + b * 32 + e]);
+                        let jitter = (rng.next() % 7) as i32 - 3;
+                        codes[r * k + b * 32 + e] = (base + jitter).clamp(-128, 127) as i8;
+                    }
+                }
+            }
+        }
+
+        let b_codes = upload(&gpu, &codes);
+        let poison_codes = vec![127i8; vocab * k];
+        let b_codes_poison = upload(&gpu, &poison_codes);
+        let b_params = upload(&gpu, &params);
+        let (b_w0, b_w1, b_norms) = repack_split_q8_gpu(&gpu, &b_codes, &b_params, vocab as u32, k as u32)?;
+        let b_act_q8 = upload(&gpu, &act_q8);
+        let b_act_sa = upload(&gpu, &act_sa);
+        let cpu_ref = cpu_q8_matmul(&codes, &params, &act_q8, &act_sa, vocab, k, 32);
+
+        for &m in &[1u32, 2, 4, 8, 16, 32] {
+            // 1. Full path (`most = 0`) uses real `src_codes`.
+            let (am_f, lg_f, surv_f, tot_f) = run_split_lm(
+                &gpu, &b_w0, &b_w1, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa,
+                vocab as u32, k as u32, m, 4, 0, true, false,
+            )?;
+            assert_eq!(surv_f, tot_f);
+            let mut max_full_err = 0.0f32;
+            for i in 0..(m as usize * vocab) {
+                max_full_err = max_full_err.max((lg_f[i] - cpu_ref[i]).abs());
+            }
+            assert!(max_full_err <= 2e-5, "most=0 CPU err={max_full_err:.3e} V={vocab} M={m}");
+
+            // 2. Ranked `most = 1, 20, 64` with **POISONED** `src_codes`!
+            for &most in &[1u32, 20, 64] {
+                let (am_r, lg_r, survived, total) = run_split_lm(
+                    &gpu, &b_w0, &b_w1, &b_codes_poison, &b_params, &b_norms, &b_act_q8, &b_act_sa,
+                    vocab as u32, k as u32, m, 4, most, true, false,
+                )?;
+                let surv_frac = survived as f64 / total.max(1) as f64;
+                assert!(
+                    surv_frac > 0.80,
+                    "expected >80% tile survival to heavily exercise 5+3 Pass 2, got {:.1}% ({survived}/{total}) V={vocab} M={m} most={most}",
+                    surv_frac * 100.0
+                );
+                assert_eq!(am_r, am_f, "5+3 argmax mismatch V={vocab} M={m} most={most}");
+                let mut max_surv_err = 0.0f32;
+                for t in 0..m as usize {
+                    for c in 0..vocab {
+                        let v = lg_r[t * vocab + c];
+                        if v.is_finite() {
+                            max_surv_err = max_surv_err.max((v - cpu_ref[t * vocab + c]).abs());
+                        }
+                    }
+                    let want_top = top_k_sorted(&cpu_ref[t * vocab..(t + 1) * vocab], most as usize);
+                    let got_top = top_k_sorted(&lg_r[t * vocab..(t + 1) * vocab], most as usize);
+                    assert_top_k_close(
+                        &got_top,
+                        &want_top,
+                        2e-5,
+                        &format!("5+3 high-surv V={vocab} M={m} most={most} t={t}"),
+                    );
+                }
+                assert!(
+                    max_surv_err <= 2e-5,
+                    "5+3 surviving-tile max error vs CPU {max_surv_err:.3e} > 2e-5 (V={vocab} M={m} most={most})"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Isolated A/B benchmark at `V = 248_320, K = 2048` comparing true `5+3` ranked (`most = 1`, `most = 20`)
+/// against single-pass full 8-bit (`most = 0`) across `M = 1, 8, 16` at realistic, ~50%, and ~85% survival.
+/// Alternates A/B/A/B (5 runs each) and reports median + [min..max] range.
+#[test]
+fn split_5plus3_bench_248k_survival_sweep() -> Result<()> {
+    let Some(gpu) = try_gpu() else {
+        eprintln!("SKIPPING: no M5+ NAX GPU");
+        return Ok(());
+    };
+    let vocab = 248_320usize;
+    let k = 2048usize;
+    let nb = k / 32;
+    let nt = n_tiles(vocab as u32);
+    let mut rng = Rng(0x2026_1228_5353);
+
+    // Base random background pool.
+    let pool_rows = 4096usize;
+    let mut pool_c = vec![0i8; pool_rows * k];
+    let mut pool_p = vec![0u16; pool_rows * nb];
+    for c in &mut pool_c {
+        *c = ((rng.next() % 161) as i32 - 80) as i8;
+    }
+    for p in &mut pool_p {
+        *p = f16::from_f32(0.00055).to_bits();
+    }
+
+    let mut x_f32 = vec![0.0f32; 16 * k];
+    for v in &mut x_f32 {
+        *v = rng.f32_sym(1.7);
+    }
+    let (act_q8, act_sa) = quantize_act_q8(&x_f32, 16, k);
+    let b_act_q8 = upload(&gpu, &act_q8);
+    let b_act_sa = upload(&gpu, &act_sa);
+
+    let ranked = gpu.alloc(ranked_rows_bytes(16))?;
+    let sum_a = gpu.alloc(sum_a_bytes(16, k as u32))?;
+    let out_logits = gpu.alloc_readback((16 * vocab * 4) as u64)?;
+    let out_am = gpu.alloc(tile_am_bytes(16, vocab as u32))?;
+    let out_argmax = gpu.alloc_readback(16 * 4)?;
+    let dummy = gpu.alloc(16)?;
+    let cfg_stats = upload(&gpu, &[0u32; 4]);
+    let survived_buf = gpu.alloc_readback(survived_tiles_bytes(vocab as u32))?;
+    let p_red = pipe_ink_op_spec(&gpu, OP_ARGMAX_REDUCE, &out_am, &dummy, &dummy, &out_am, &out_argmax, &dummy)?;
+
+    let time_once = |rec: &vk::RecordedCmd| -> Result<f64> {
+        let mut ts = Vec::with_capacity(7);
+        for _ in 0..7 {
+            ts.push(gpu.submit_recorded(rec)? * 1e3);
+        }
+        ts.sort_by(f64::total_cmp);
+        Ok(ts[3])
+    };
+    let stats_str = |vals: &[f64]| -> (f64, String) {
+        let mut s = vals.to_vec();
+        s.sort_by(f64::total_cmp);
+        let med = s[s.len() / 2];
+        (med, format!("{med:.3}ms [{:.3}..{:.3}]", s[0], s[s.len() - 1]))
+    };
+
+    eprintln!("\n=== True 5+3 Split vs Full 8-bit A/B Sweep (V=248,320, K=2048, splits=4, 5x A/B) ===");
+    for &(regime, boost_frac) in &[("realistic", 0.0f64), ("~50%-surv", 0.50f64), ("~85%-surv", 0.85f64)] {
+        let mut codes = vec![0i8; vocab * k];
+        let mut params = vec![0u16; vocab * nb];
+        for r in 0..vocab {
+            let pr = r % pool_rows;
+            codes[r * k..(r + 1) * k].copy_from_slice(&pool_c[pr * k..(pr + 1) * k]);
+            params[r * nb..(r + 1) * nb].copy_from_slice(&pool_p[pr * nb..(pr + 1) * nb]);
+        }
+        // Boost `boost_frac` of tiles so one column per boosted tile has Pass-1 upper bound slightly above top-20 floor
+        // (`logit ~ 74.0`, `bound ~ 76.3 > 75.0`) while true logit stays below rank-19 (`~75.0`),
+        // deterministically exercising Pass 2 on ~50% / ~85% of tiles!
+        let n_boost = ((nt as f64) * boost_frac) as usize;
+        for tile in 0..n_boost {
+            let r = tile * 32;
+            for b in 0..nb {
+                params[r * nb + b] = f16::from_f32(0.000502).to_bits();
+                for e in 0..32 {
+                    codes[r * k + b * 32 + e] = act_q8[b * 32 + e];
+                }
+            }
+        }
+        // Plant peaked top-20 tokens in tiles 0..20 for each row (`rank=19 => d=0.0005088`, `logit ~ 75.0`).
+        for t in 0..16 {
+            for rank in 0..20 {
+                let r = rank * 32 + 1 + t;
+                let d = 0.00060 * (1.0 - rank as f32 * 0.008);
+                for b in 0..nb {
+                    params[r * nb + b] = f16::from_f32(d).to_bits();
+                    for e in 0..32 {
+                        codes[r * k + b * 32 + e] = act_q8[t * k + b * 32 + e];
+                    }
+                }
+            }
+        }
+
+        let b_codes = upload(&gpu, &codes);
+        let b_params = upload(&gpu, &params);
+        let (b_w0, b_w1, b_norms) = repack_split_q8_gpu(&gpu, &b_codes, &b_params, vocab as u32, k as u32)?;
+
+        for &m in &[1u32, 8, 16] {
+            let pc_prep = PcLmPrep { m, n_blocks: nb as u32, pad0: 0, pad1: 0 };
+            let push_red = ink_op_push(OP_ARGMAX_REDUCE, nt, m * nt, 0, 0, 0, 0.0, 0.0);
+            let p_prep = pipe_rank_rows_compact(&gpu, &b_act_q8, &b_act_sa, &ranked, &sum_a, &cfg_stats, &survived_buf)?;
+            let p_lm_w = pipe_lm_head_split_nax_compact(
+                &gpu, m, 4, true, false,
+                &b_w0, &b_w1, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa, &sum_a,
+                &ranked, &out_logits, &out_am, &cfg_stats, &survived_buf,
+            )?;
+            let p_lm_g = pipe_lm_head_split_nax_compact(
+                &gpu, m, 4, false, false,
+                &b_w0, &b_w1, &b_codes, &b_params, &b_norms, &b_act_q8, &b_act_sa, &sum_a,
+                &ranked, &out_logits, &out_am, &cfg_stats, &survived_buf,
+            )?;
+            let pc_f = PcLmSplit { n_rows: vocab as u32, n_blocks: nb as u32, most: 0, flags: 0 };
+            let pc_20 = PcLmSplit { n_rows: vocab as u32, n_blocks: nb as u32, most: 20, flags: 1 };
+            let pc_1 = PcLmSplit { n_rows: vocab as u32, n_blocks: nb as u32, most: 1, flags: 1 };
+
+            let rec_full = gpu.record_items(&[
+                Item::Dispatch2(&p_lm_w, bytemuck::bytes_of(&pc_f), nt, 1, false),
+                Item::Dispatch2(&p_red, &push_red, 1, m, true),
+            ])?;
+            let rec_20 = gpu.record_items(&[
+                Item::Dispatch2(&p_prep, bytemuck::bytes_of(&pc_prep), m, 1, false),
+                Item::Dispatch2(&p_lm_w, bytemuck::bytes_of(&pc_20), nt, 1, true),
+                Item::Dispatch2(&p_red, &push_red, 1, m, true),
+            ])?;
+            let rec_1 = gpu.record_items(&[
+                Item::Dispatch2(&p_prep, bytemuck::bytes_of(&pc_prep), m, 1, false),
+                Item::Dispatch2(&p_lm_g, bytemuck::bytes_of(&pc_1), nt, 1, true),
+                Item::Dispatch2(&p_red, &push_red, 1, m, true),
+            ])?;
+
+            // Warmup + measure survival %
+            gpu.submit_recorded(&rec_full)?;
+            gpu.submit_recorded(&rec_20)?;
+            let st20 = read::<u32>(&gpu, &cfg_stats, 4);
+            let surv20 = 100.0 * st20[2] as f64 / st20[3].max(1) as f64;
+            if boost_frac > 0.0 {
+                assert!(
+                    surv20 >= boost_frac * 100.0 - 5.0 && surv20 <= boost_frac * 100.0 + 10.0,
+                    "{regime} M={m}: expected survival near {:.0}%, got {surv20:.1}%",
+                    boost_frac * 100.0
+                );
+            }
+            gpu.submit_recorded(&rec_1)?;
+            let st1 = read::<u32>(&gpu, &cfg_stats, 4);
+            let surv1 = 100.0 * st1[2] as f64 / st1[3].max(1) as f64;
+
+            let (mut t_full, mut t_20, mut t_1) = (Vec::with_capacity(5), Vec::with_capacity(5), Vec::with_capacity(5));
+            for _ in 0..5 {
+                t_full.push(time_once(&rec_full)?);
+                t_20.push(time_once(&rec_20)?);
+                if regime == "realistic" {
+                    t_1.push(time_once(&rec_1)?);
+                }
+            }
+            let (mf, sf) = stats_str(&t_full);
+            let (m20, s20) = stats_str(&t_20);
+            if regime == "realistic" {
+                let (m1, s1) = stats_str(&t_1);
+                eprintln!(
+                    "{regime:9} M={m:2} | full={sf} | 5+3 k=1={s1} (surv={surv1:4.1}%, {:.2}x) | 5+3 k=20={s20} (surv={surv20:4.1}%, {:.2}x)",
+                    mf / m1,
+                    mf / m20,
+                );
+            } else {
+                eprintln!(
+                    "{regime:9} M={m:2} | full={sf} | 5+3 k=20={s20} (surv={surv20:4.1}%, {:.2}x)",
+                    mf / m20,
+                );
             }
         }
     }

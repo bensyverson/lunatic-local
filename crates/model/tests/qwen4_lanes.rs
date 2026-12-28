@@ -1793,3 +1793,104 @@ fn segmented_cold_lane_admit_matches_single_and_handles_identicals_and_cancel() 
     }
     Ok(())
 }
+
+/// End-to-end test on a `vocab = 4096` Q8_0 LM-head toy model (which activates the true `5+3` split
+/// LM head + `cmd_out_ranked_m1`):
+/// 1. Sampled `prefill_fast` tail (`prompt.len() >= 16`, `top_k = 20`) via `lane_admit` matches full
+///    `eval_logits` + `sample` AND does not cache sparse logits on prompt-cache exact-hit repeats.
+/// 2. Sampled segmented cold-lane admit (`lanes_admit_batch`, `top_k = 20`) matches single `lane_admit`
+///    and full `eval_logits` + `sample`, and exact-hit repeats also match full logits.
+/// 3. `eval_logits` / `eval_logits_batch` remain 100% full finite logits after `cmd_out_ranked_m1`.
+#[test]
+fn ranked_prefill_tail_m1_and_seg_admit_match_full_logits() -> Result<()> {
+    let Some(s) = setup()? else { return Ok(()) };
+    let tmp = tempfile::tempdir()?;
+    let trunk_path = tmp.path().join("trunk_4096.gguf");
+    let qsc_path = tmp.path().join("trunk_4096.qsc");
+    write_trunk_vocab(&trunk_path, 4096)?;
+    let target = Gguf::open(&trunk_path)?;
+    sidecar::build(&target, &qsc_path, 16384)?;
+    let sc = Sidecar::open(&qsc_path)?;
+    let cfg = Qwen4Config::from_gguf(&target)?;
+
+    let mut eng = Qwen4Gpu::new_with_lanes(&target, &cfg, &sc, &s.gpu, 512, 8, None, false, None, 4, 3)?;
+    let mut r = Rng(0x4096_5353_CAFE_1234);
+    let p1: Vec<u32> = (0..64).map(|_| 3 + r.below(4093) as u32).collect();
+    let p2: Vec<u32> = (0..72).map(|_| 3 + r.below(4093) as u32).collect();
+    let scfg = SampleCfg { temp: 0.8, top_k: 20, top_p: 0.95, min_p: 0.05 };
+    let seed1 = 0x1111_2222_3333_4444u64;
+    let seed2 = 0x5555_6666_7777_8888u64;
+
+    // Ground truth from full `eval_logits` (`cmd_out_logits_m1`, static most=0).
+    let (lg1_ref, _) = eng.eval_logits(&s.gpu, &p1)?;
+    let (lg2_ref, _) = eng.eval_logits(&s.gpu, &p2)?;
+    assert_eq!(lg1_ref.len(), 4096);
+    assert!(lg1_ref.iter().all(|v| v.is_finite()), "eval_logits must return all finite logits");
+    let want_tok1 = model::sample::sample(&lg1_ref, &scfg, &mut model::sample::Rng::new(seed1));
+    let want_tok2 = model::sample::sample(&lg2_ref, &scfg, &mut model::sample::Rng::new(seed2));
+
+    // 1. Sampled single-lane `prefill_fast` tail (`cmd_out_ranked_m1`).
+    {
+        let mut eng_single = Qwen4Gpu::new_with_lanes(&target, &cfg, &sc, &s.gpu, 512, 8, None, false, None, 4, 3)?;
+        let req1 = LaneRequest { prompt: &p1, max_new: 1, n_draft: 0, sample: Some((&scfg, seed1)), prediction: None, shadow_views: &[] };
+        let a1 = eng_single.lane_admit(&s.gpu, Some(&sc), &req1, &mut |_| Ok(true))?;
+        assert_eq!(a1.first, Some(want_tok1), "sampled prefill_fast ranked tail token-0 mismatch");
+        assert_eq!(a1.outcome, Admission::Done);
+
+        // Repeat exact prompt with DIFFERENT wider `top_k = 0` (must NOT have cached sparse logits!).
+        let scfg_wide = SampleCfg { temp: 0.8, top_k: 0, top_p: 0.95, min_p: 0.05 };
+        let want_wide = model::sample::sample(&lg1_ref, &scfg_wide, &mut model::sample::Rng::new(seed1 ^ 0xFF));
+        let req1_rep = LaneRequest { prompt: &p1, max_new: 1, n_draft: 0, sample: Some((&scfg_wide, seed1 ^ 0xFF)), prediction: None, shadow_views: &[] };
+        let a1_rep = eng_single.lane_admit(&s.gpu, Some(&sc), &req1_rep, &mut |_| Ok(true))?;
+        assert_eq!(a1_rep.cached_tokens, p1.len(), "exact repeat should hit PromptEnd anchor");
+        assert_eq!(a1_rep.first, Some(want_wide), "exact repeat after ranked prefill tail must materialize full logits");
+
+        // `eval_logits` right after `cmd_out_ranked_m1` on the same single-stream prompt must be bit-identical to `lg1_ref`!
+        let (lg1_single_after, _) = eng_single.eval_logits(&s.gpu, &p1)?;
+        assert_eq!(lg1_single_after, lg1_ref, "eval_logits after single ranked prefill tail must match lg1_ref bit-for-bit");
+    }
+
+    // 2. Sampled segmented cold-lane admit (`lanes_admit_batch` -> `cmd_out_ranked_m1`).
+    {
+        let mut eng_seg = Qwen4Gpu::new_with_lanes(&target, &cfg, &sc, &s.gpu, 512, 8, None, false, None, 4, 3)?;
+        let reqs = [
+            LaneRequest { prompt: &p1, max_new: 4, n_draft: 0, sample: Some((&scfg, seed1)), prediction: None, shadow_views: &[] },
+            LaneRequest { prompt: &p2, max_new: 4, n_draft: 0, sample: Some((&scfg, seed2)), prediction: None, shadow_views: &[] },
+        ];
+        let outs = eng_seg.lanes_admit_batch(&s.gpu, Some(&sc), &reqs, &[None, None], &mut |_, _, _, _| true);
+        assert_eq!(eng_seg.lane_totals().seg_admit_passes, 1);
+        assert_eq!(eng_seg.lane_totals().seg_admit_lanes, 2);
+        let a1 = outs[0].as_ref().unwrap();
+        let a2 = outs[1].as_ref().unwrap();
+        assert_eq!(a1.first, Some(want_tok1), "sampled seg_admit lane 0 token-0 mismatch");
+        assert_eq!(a2.first, Some(want_tok2), "sampled seg_admit lane 1 token-0 mismatch");
+        // Drain the two admitted lanes.
+        let mut out = vec![Vec::new(); 3];
+        while eng_seg.running_lanes() > 0 {
+            s.rounds(&mut eng_seg, 20, &mut out)?;
+        }
+
+        // Exact repeat of `p1` with `top_k = 0` must materialize full logits (proving `cap_logits = None`).
+        let scfg_wide = SampleCfg { temp: 0.8, top_k: 0, top_p: 0.95, min_p: 0.05 };
+        let want_wide = model::sample::sample(&lg1_ref, &scfg_wide, &mut model::sample::Rng::new(seed1 ^ 0xAA));
+        let req1_rep = LaneRequest { prompt: &p1, max_new: 1, n_draft: 0, sample: Some((&scfg_wide, seed1 ^ 0xAA)), prediction: None, shadow_views: &[] };
+        let a1_rep = eng_seg.lane_admit(&s.gpu, Some(&sc), &req1_rep, &mut |_| Ok(true))?;
+        assert_eq!(a1_rep.cached_tokens, p1.len());
+        assert_eq!(a1_rep.first, Some(want_wide), "exact repeat after seg_admit ranked tail must materialize full logits");
+
+        // 3. `eval_logits` / `eval_logits_batch` right after segmented ranked tail remain 100% full exact logits!
+        //    - Cached `p1` was prefilled in a 136-tok segmented batch vs 64-tok single prefill (small BF16 tiling delta).
+        //    - Fresh uncached prompt `p3` must match `eng.eval_logits` bit-for-bit (`max_diff == 0.0`)!
+        let (lg1_after, _) = eng_seg.eval_logits(&s.gpu, &p1)?;
+        assert!(lg1_after.iter().all(|v| v.is_finite()));
+        let md = lg1_after.iter().zip(&lg1_ref).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(md < 5e-2, "eval_logits on seg-cached p1 drifted unexpectedly: max_diff={md}");
+        let p3: Vec<u32> = (0..48).map(|_| 3 + r.below(4093) as u32).collect();
+        let (lg3_ref, _) = eng.eval_logits(&s.gpu, &p3)?;
+        let (lg3_after, _) = eng_seg.eval_logits(&s.gpu, &p3)?;
+        assert_eq!(lg3_after, lg3_ref, "eval_logits on fresh prompt after seg_admit ranked tail must be bit-identical");
+        let (bat, _) = eng_seg.eval_logits_batch(&s.gpu, &p1[..32], &[&p1[32..], &p2[32..]])?;
+        assert!(bat[0].iter().all(|v| v.is_finite()) && bat[1].iter().all(|v| v.is_finite()));
+    }
+    Ok(())
+}

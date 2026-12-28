@@ -1,9 +1,10 @@
-//! Lossless bit-plane split ranked `Q8_0` LM head for Apple10 (M5+) Qwen4 decode & verify (`M = 1..=32`).
+//! Lossless true `5+3` bit-plane split ranked `Q8_0` LM head for Apple10 (M5+) Qwen4 decode & verify (`M = 1..=32`).
 //!
 //! Builds a compact tile-major 5-bit leading plane `w0` (`640 B` per 32-row tile per K-block, 128-B aligned;
-//! `303 MiB` for `248,320 x 2048`) and per-row Cauchy-Schwarz residual L2 `norms[ceil(V/32)*32]` (`1 MiB`),
-//! reusing the already zero-copy mmap'd canonical `Q8_0` `(codes, params)` directly for surviving Pass-2 tiles
-//! and full-vocab calls (`most == 0`).
+//! `303 MiB` for `248,320 x 2048`), a compact tile-major 3-bit residual plane `w1` (`384 B` per 32-row tile per
+//! K-block, 128-B aligned; `181.9 MiB` for `248,320 x 2048`), and per-row Cauchy-Schwarz residual L2
+//! `norms[ceil(V/32)*32]` (`1 MiB`). Pass 2 (`most > 0`) adds the 3-bit residual from `w1` in place without
+//! reading `src_codes`, while full-vocab calls (`most == 0`) run a single full 8-bit pass on zero-copy `src_codes`.
 
 use anyhow::{ensure, Result};
 use vk::{Buf, Gpu, Pipe};
@@ -15,6 +16,7 @@ const QWEN4_LM_HEAD_NAX: &[u8] = &[];
 
 pub const LM_HEAD_TILE_COLS: u32 = 32;
 pub const LM_HEAD_W0_BLK_BYTES: u64 = 640;
+pub const LM_HEAD_W1_BLK_BYTES: u64 = 384;
 pub const LM_HEAD_RANKED_MAX_K: u32 = 64;
 /// `sizeof(RankedRow)` in `qwen4_lm_head_nax.metal`: `floor (4) + norm (4) + pad (8) + best[64] (256) = 272 B`.
 pub const LM_HEAD_RANKED_ROW_BYTES: u64 = 272;
@@ -58,6 +60,11 @@ pub fn n_tiles(vocab: u32) -> u32 {
 #[inline]
 pub fn w0_bytes(vocab: u32, k: u32) -> u64 {
     u64::from(n_tiles(vocab)) * u64::from(k / 32) * LM_HEAD_W0_BLK_BYTES
+}
+
+#[inline]
+pub fn w1_bytes(vocab: u32, k: u32) -> u64 {
+    u64::from(n_tiles(vocab)) * u64::from(k / 32) * LM_HEAD_W1_BLK_BYTES
 }
 
 #[inline]
@@ -105,20 +112,21 @@ pub fn split_lm_head_supported(gpu: &Gpu) -> bool {
     cfg!(target_os = "macos") && crate::qwen4::verify_nax_ok(gpu)
 }
 
-/// One-shot GPU repack of canonical `Q8_0` `(src_codes, src_params)` into `(dst_w0, dst_norms)`.
+/// One-shot GPU repack of canonical `Q8_0` `(src_codes, src_params)` into `(dst_w0, dst_w1, dst_norms)`.
 pub fn pipe_repack_split_q8(
     gpu: &Gpu,
     src_codes: &Buf,
     src_params: &Buf,
     dst_w0: &Buf,
+    dst_w1: &Buf,
     dst_norms: &Buf,
 ) -> Result<Pipe> {
     ensure!(cfg!(target_os = "macos"), "pipe_repack_split_q8 is macOS Metal only");
     gpu.new_pipe_sg(
         QWEN4_LM_HEAD_NAX,
         &[
-            src_codes, src_params, dst_w0, dst_norms, dst_norms, dst_norms,
-            dst_norms, dst_norms, dst_norms, dst_norms, dst_norms, dst_norms,
+            src_codes, src_params, dst_w0, dst_norms, dst_w1, dst_norms,
+            dst_norms, dst_norms, dst_norms, dst_norms, dst_norms, dst_norms, dst_norms,
         ],
         16,
         256,
@@ -168,7 +176,7 @@ fn pipe_rank_rows_inner(
         QWEN4_LM_HEAD_NAX,
         &[
             act_q8, act_sa, ranked, sum_a, cfg_stats, cfg_stats,
-            cfg_stats, cfg_stats, cfg_stats, cfg_stats, cfg_stats, survived_tiles,
+            cfg_stats, cfg_stats, cfg_stats, cfg_stats, cfg_stats, survived_tiles, cfg_stats,
         ],
         16,
         256,
@@ -187,6 +195,7 @@ pub fn pipe_lm_head_split_nax(
     write_logits: bool,
     dynamic_cfg: bool,
     w0: &Buf,
+    w1: &Buf,
     src_codes: &Buf,
     src_params: &Buf,
     norms: &Buf,
@@ -206,6 +215,7 @@ pub fn pipe_lm_head_split_nax(
         dynamic_cfg,
         false,
         w0,
+        w1,
         src_codes,
         src_params,
         norms,
@@ -232,6 +242,7 @@ pub fn pipe_lm_head_split_nax_compact(
     write_logits: bool,
     dynamic_cfg: bool,
     w0: &Buf,
+    w1: &Buf,
     src_codes: &Buf,
     src_params: &Buf,
     norms: &Buf,
@@ -252,6 +263,7 @@ pub fn pipe_lm_head_split_nax_compact(
         dynamic_cfg,
         true,
         w0,
+        w1,
         src_codes,
         src_params,
         norms,
@@ -275,6 +287,7 @@ fn pipe_lm_head_split_nax_inner(
     dynamic_cfg: bool,
     compact_tiles: bool,
     w0: &Buf,
+    w1: &Buf,
     src_codes: &Buf,
     src_params: &Buf,
     norms: &Buf,
@@ -297,7 +310,7 @@ fn pipe_lm_head_split_nax_inner(
         QWEN4_LM_HEAD_NAX,
         &[
             w0, src_codes, src_params, norms, act_q8, act_sa, sum_a, ranked, out_logits, out_am, cfg_stats,
-            survived_tiles,
+            survived_tiles, w1,
         ],
         16,
         splits * 32,
@@ -313,20 +326,22 @@ fn pipe_lm_head_split_nax_inner(
     )
 }
 
-/// Allocate `(w0, norms)` on GPU and build the 5-bit leading plane + Cauchy-Schwarz norms in one GPU dispatch.
+/// Allocate `(w0, w1, norms)` on GPU and build the 5-bit leading plane, 3-bit residual plane, and
+/// Cauchy-Schwarz residual norms in one GPU dispatch.
 pub fn repack_split_q8_gpu(
     gpu: &Gpu,
     src_codes: &Buf,
     src_params: &Buf,
     vocab: u32,
     k: u32,
-) -> Result<(Buf, Buf)> {
+) -> Result<(Buf, Buf, Buf)> {
     ensure!(k > 0 && k % 32 == 0, "repack_split_q8_gpu: k={k} must be a positive multiple of 32");
     ensure!(vocab > 0, "repack_split_q8_gpu: vocab must be > 0");
     let w0 = gpu.alloc(w0_bytes(vocab, k))?;
+    let w1 = gpu.alloc(w1_bytes(vocab, k))?;
     let norms = gpu.alloc(norms_bytes(vocab))?;
-    let pipe = pipe_repack_split_q8(gpu, src_codes, src_params, &w0, &norms)?;
+    let pipe = pipe_repack_split_q8(gpu, src_codes, src_params, &w0, &w1, &norms)?;
     let pc = PcLmRepack { n_rows: vocab, n_blocks: k / 32, pad0: 0, pad1: 0 };
     gpu.run_items(&[vk::Item::Dispatch2(&pipe, bytemuck::bytes_of(&pc), n_tiles(vocab), 1, false)], 1)?;
-    Ok((w0, norms))
+    Ok((w0, w1, norms))
 }

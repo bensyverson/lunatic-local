@@ -143,9 +143,9 @@ fn write_gguf(path: &Path, kvs: &[(&str, Kv)], tensors: &[Tensor]) -> Result<()>
 
 /// Two recurrent layers, the second with the PLE, and two of attention, which chooses 16 blocks of 4 tokens and so
 /// reads the whole context up to 64 tokens only.
-fn write_trunk(path: &Path) -> Result<()> {
+pub fn write_trunk_vocab(path: &Path, vocab_size: usize) -> Result<()> {
     let r = &mut Rng(0x5EED_1234_5678_9ABC);
-    let (e, vocab, hc, lr) = (E as u64, VOCAB as u64, 4 * E as u64, 256u64);
+    let (e, vocab, hc, lr) = (E as u64, vocab_size as u64, 4 * E as u64, 256u64);
     let (nk, nv, ds, nh, nkv, hd) = (16u64, 32u64, 128u64, 16u64, 2u64, 256u64);
     let (val, conv) = (nv * ds, 2 * nk * ds + nv * ds);
     let (n_exp, ff, ple_heads, ple_hd) = (256u64, 256u64, 8u64, 32u64);
@@ -321,7 +321,7 @@ pub fn toy() -> &'static Toy {
             // SAFETY: the function takes and returns nothing and stays.
             unsafe { libc::atexit(remove_toy) };
             let trunk = dir.join("trunk.gguf");
-            write_trunk(&trunk)?;
+            write_trunk_vocab(&trunk, VOCAB)?;
             let target = Gguf::open(&trunk)?;
             let qsc = dir.join("trunk.qsc");
             sidecar::build(&target, &qsc, 16384)?;

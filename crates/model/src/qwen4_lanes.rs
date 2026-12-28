@@ -1115,7 +1115,39 @@ impl Qwen4Gpu {
                             (pred[0], pred[0], cap)
                         } else {
                             let sc = req.sample.unwrap().0;
-                            if self.cmd_lm_full_m1.is_some() {
+                            let use_ranked = self.cmd_lm_full_m1.is_some()
+                                && sc.top_k > 0
+                                && sc.top_k <= kernels::qwen4_lm_head::LM_HEAD_RANKED_MAX_K
+                                && self.cmd_out_ranked_m1.is_some()
+                                && self.i_lm_cfg.is_some();
+                            if use_ranked {
+                                gpu.write_buf(
+                                    &self.keep[self.i_lm_cfg.unwrap()],
+                                    bytemuck::cast_slice(&[sc.top_k, 0u32, 0u32, 0u32]),
+                                )?;
+                                let _ = gpu.submit_recorded(self.cmd_out_ranked_m1.as_ref().unwrap())?;
+                                let mut pred = [0u32; 1];
+                                gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut pred))?;
+                                let mut tiles_buf = Vec::new();
+                                let sparse_n = self.read_sorted_lm_tiles(gpu, &mut tiles_buf)?;
+                                let lo = self.logits_row(gpu, 0, &mut logits_buf)?;
+                                let (tok, cap) = if let Some(n) = sparse_n {
+                                    (
+                                        sample_logits_sparse_tiles(
+                                            lo,
+                                            &tiles_buf[..n],
+                                            kernels::qwen4_lm_head::LM_HEAD_TILE_COLS as usize,
+                                            vocab,
+                                            sc,
+                                            rng.as_mut().unwrap(),
+                                        ),
+                                        None,
+                                    )
+                                } else {
+                                    (sample_logits(lo, sc, rng.as_mut().unwrap()), Some(lo.to_vec()))
+                                };
+                                (pred[0], tok, cap)
+                            } else if self.cmd_lm_full_m1.is_some() {
                                 let _ = gpu.submit_recorded(&self.cmd_out_logits_m1)?;
                                 let lo = self.logits_row(gpu, 0, &mut logits_buf)?;
                                 let mut best_i = 0usize;
