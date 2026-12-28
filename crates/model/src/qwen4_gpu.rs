@@ -18,7 +18,8 @@ use crate::qwen4_prefill::{pf_ncap_for, safe_idx_ring_chunk, Qwen4Prefill, PF_CH
 use crate::qwen4_spec::{self, CostTable, DraftPolicy, LookupAcceptance, LookupAgreement, Phase, StepCosts, VerifyBudget};
 use crate::sample::{
     sample as sample_logits, sample_logits_sparse_tiles, sort_survived_tiles, target_distribution,
-    target_distribution_sparse_tiles, verify_draft_tree, Rng, SampleCfg,
+    target_distribution_sparse_tiles, think_state_from_tokens, verify_draft_tree_relaxed, RelaxThinkCfg, Rng,
+    SampleCfg, RELAX_THINK_GREEDY_CFG,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use gguf::Gguf;
@@ -1523,6 +1524,10 @@ pub struct Qwen4Gpu {
     /// Exact multi-child tree rejection sampling for `T > 0` (`true` by default; `LUNATIC_SPEC_REJECT=0` /
     /// `--spec-reject off` disables it for exact seeded-reply identity with plain sampling).
     spec_reject: bool,
+    think_open_id: Option<u32>,
+    think_close_id: Option<u32>,
+    /// Opt-in `<think>`-only entropy-adaptive relaxed verification (`LUNATIC_Q4_RELAX_THINK`, default `None`).
+    relax_think: Option<RelaxThinkCfg>,
     /// Measured at load on Metal when a DFlash-2 drafter is present.
     step_costs: Option<CostTable>,
     verify_budget: VerifyBudget,
@@ -2111,6 +2116,15 @@ impl Qwen4Gpu {
         let n_layer = cfg.n_layer() as usize;
         let n_gdn = cfg.n_gdn_layers() as usize;
         let n_qsa_trunk = cfg.n_qsa_layers() as usize;
+        let think_open_id = g.vocab.tokens.iter().position(|t| t == "<think>").map(|i| i as u32);
+        let think_close_id = g.vocab.tokens.iter().position(|t| t == "</think>").map(|i| i as u32);
+        let relax_think = RelaxThinkCfg::from_env(think_open_id, think_close_id);
+        if let Some(rc) = relax_think {
+            eprintln!(
+                "qwen4: LUNATIC_Q4_RELAX_THINK active (alpha={:.3}, pmax_tau={:.3}, think_open={}, think_close={})",
+                rc.alpha, rc.pmax_tau, rc.think_open, rc.think_close
+            );
+        }
 
         // Discover or open standalone block-8 DFlash 2 drafter (`dflash-Qwen4-35B-A3B-*.gguf`) first!
         // When DFlash 2 is loaded, skip loading 1-token MTP so we save ~1 GiB of UMA!
@@ -4782,6 +4796,9 @@ impl Qwen4Gpu {
             last_prefix_hit: 0,
             dflash2,
             spec_reject: default_spec_reject(),
+            think_open_id,
+            think_close_id,
+            relax_think,
             step_costs: None,
             verify_budget: VerifyBudget::new(),
             lookup_acceptance: LookupAcceptance::new(),
@@ -10477,6 +10494,21 @@ impl Qwen4Gpu {
         self.sync_lane_spec_reject_acceptance();
     }
 
+    /// Discovered `(<think>, </think>)` token IDs from the model vocabulary, if present.
+    pub fn think_token_ids(&self) -> (Option<u32>, Option<u32>) {
+        (self.think_open_id, self.think_close_id)
+    }
+
+    /// Current opt-in `<think>`-only relaxed verification configuration (`None` by default).
+    pub fn relax_think(&self) -> Option<RelaxThinkCfg> {
+        self.relax_think
+    }
+
+    /// Override opt-in `<think>`-only relaxed verification configuration (`None` disables).
+    pub fn set_relax_think(&mut self, cfg: Option<RelaxThinkCfg>) {
+        self.relax_think = cfg;
+    }
+
     /// Unified Apple Silicon / Vulkan speculative generation combining:
     /// 1. Native **DFlash 2** block-8 drafter (`dflash-Qwen4-35B-A3B-*.gguf`, `7` proposals/round via candidate-selector
     ///    bilinear Markov path walk + dynamic UMA 49K LM-head shortlist),
@@ -10606,6 +10638,10 @@ impl Qwen4Gpu {
         );
         let mtp_k_cap = n_draft.min(self.batch_m - 1);
         let mut cur_pos = pos0 + prompt.len() as u32;
+        let mut in_think = think_state_from_tokens(&self.tok_hist, self.think_open_id, self.think_close_id);
+        if let Some(rc) = self.relax_think {
+            in_think = rc.advance(in_think, cur_tok);
+        }
         let mut burst_full_streak: u32 = 0;
         let mut wide_strikes: u8 = 0;
         let verify_all_rows = matches!(
@@ -10735,6 +10771,9 @@ impl Qwen4Gpu {
                 burst.push_committed(&[cur_tok]);
                 cur_pos += 1;
                 cur_tok = next_t;
+                if let Some(rc) = self.relax_think {
+                    in_think = rc.advance(in_think, cur_tok);
+                }
                 gen_tokens += 1;
                 if let (Some(df2), Some(sc)) = (&mut self.dflash2, sc_tgt) {
                     df2.observe_tokens(gpu, sc, &[cur_tok])?;
@@ -11096,6 +11135,9 @@ impl Qwen4Gpu {
                 burst.push_committed(&[cur_tok]);
                 cur_pos += 1;
                 cur_tok = next_t;
+                if let Some(rc) = self.relax_think {
+                    in_think = rc.advance(in_think, cur_tok);
+                }
                 gen_tokens += 1;
                 if let (Some(df2), Some(sc)) = (&mut self.dflash2, sc_tgt) {
                     df2.observe_tokens(gpu, sc, &[cur_tok])?;
@@ -11117,13 +11159,17 @@ impl Qwen4Gpu {
             verify_in.push(cur_tok);
             verify_in.extend_from_slice(&drafts);
 
+            let relax_active = (!used_wide_burst).then_some(self.relax_think).flatten();
+            let need_relax_logits = relax_active.is_some_and(|rc| rc.needs_logits(in_think, &verify_in));
             let (preds, v_s) = if used_wide_burst {
                 self.step_verify_wide_burst(gpu, &verify_in, cur_pos, None)?
             } else {
-                let v_mode = if greedy {
-                    VerifyLogits::Argmax
-                } else {
+                let v_mode = if !greedy {
                     ranked_verify_mode_for_sample(sample.unwrap().0, verify_in.len())
+                } else if need_relax_logits {
+                    ranked_verify_mode_for_sample(&RELAX_THINK_GREEDY_CFG, verify_in.len())
+                } else {
+                    VerifyLogits::Argmax
                 };
                 self.step_verify_impl(gpu, &verify_in, cur_pos, used_df2_tree.then_some(&df_tree), v_mode)?
             };
@@ -11134,8 +11180,9 @@ impl Qwen4Gpu {
             stats.drafted += k;
 
             // 3. Unified verification: exact multi-child tree rejection when `spec_reject && T > 0`,
-            //    or single-draw (`walk_drafts`) for greedy / `spec_reject == false`.
-            let sparse_n = if !greedy && !used_wide_burst {
+            //    or single-draw (`walk_drafts`) for greedy / `spec_reject == false`, with optional
+            //    `<think>`-only relaxed acceptance (`LUNATIC_Q4_RELAX_THINK`, default OFF).
+            let sparse_n = if (!greedy || need_relax_logits) && !used_wide_burst {
                 self.read_sorted_lm_tiles(gpu, &mut tiles_buf)?
             } else {
                 None
@@ -11147,12 +11194,14 @@ impl Qwen4Gpu {
                 .zip(rng.as_mut())
                 .filter(|((sc, _), _)| sc.temp > 0.0)
                 .map(|((sc, _), r)| (sc, r));
-            let (path, bonus_tok) = verify_draft_tree(
+            let (path, bonus_tok) = verify_draft_tree_relaxed(
                 &verify_in,
                 parents,
                 proposals,
                 self.spec_reject,
                 sample_pair,
+                relax_active,
+                in_think,
                 |node| Ok(preds[node]),
                 |node, sc| {
                     let lo = self.logits_row(gpu, node, &mut logits_buf)?;
@@ -11165,6 +11214,12 @@ impl Qwen4Gpu {
             let n_acc = path.len();
             let mut accepted_seq = vec![cur_tok];
             accepted_seq.extend(path.iter().map(|&node| verify_in[node]));
+            if let Some(rc) = self.relax_think {
+                for &dt in &accepted_seq[1..1 + n_acc] {
+                    in_think = rc.advance(in_think, dt);
+                }
+                in_think = rc.advance(in_think, bonus_tok);
+            }
 
             stats.accepted += n_acc;
             stats.log.lap(Phase::Sample);

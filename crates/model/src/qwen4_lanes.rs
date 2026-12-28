@@ -201,6 +201,7 @@ struct Lane {
     prompt_len: usize,
     left: usize,
     drafting: bool,
+    in_think: bool,
     sample: Option<(SampleCfg, Rng)>,
     draft_rng: Option<Rng>,
     burst: ShadowBurstDrafter,
@@ -885,6 +886,10 @@ impl Qwen4Gpu {
         } else {
             policy.set_acceptance(crate::qwen4_spec::Acceptance::LEGACY);
         }
+        let mut in_think = think_state_from_tokens(&toks, self.think_open_id, self.think_close_id);
+        if let Some(rc) = self.relax_think {
+            in_think = rc.advance(in_think, first);
+        }
         let state = Lane {
             bank,
             next: first,
@@ -893,6 +898,7 @@ impl Qwen4Gpu {
             prompt_len: toks.len(),
             left: req.max_new - 1,
             drafting: req.n_draft > 0 || req.prediction.is_some_and(|p| !p.is_empty()) || !req.shadow_views.is_empty(),
+            in_think,
             sample,
             draft_rng,
             burst: ShadowBurstDrafter::new(&toks, req.prediction, req.shadow_views),
@@ -1541,6 +1547,7 @@ impl Qwen4Gpu {
                             prompt_len: meta.len,
                             left: req.max_new - 1,
                             drafting: false,
+                            in_think: false,
                             sample: None,
                             draft_rng: None,
                             burst: ShadowBurstDrafter::new(&[], None, &[]),
@@ -1685,6 +1692,7 @@ impl Qwen4Gpu {
                     prompt_len: toks.len(),
                     left: req.max_new - 1,
                     drafting: false,
+                    in_think: false,
                     sample: None,
                     draft_rng: None,
                     burst: ShadowBurstDrafter::new(&[], None, &[]),
@@ -1715,6 +1723,9 @@ impl Qwen4Gpu {
         }
         let step_costs = self.step_costs;
         let spec_reject = self.spec_reject;
+        let think_open_id = self.think_open_id;
+        let think_close_id = self.think_close_id;
+        let relax_think = self.relax_think;
         let acc_greedy = self.verify_budget.acceptance(false);
         let acc_sampled = self.verify_budget.acceptance(true);
         let l = self.lanes.as_mut().unwrap();
@@ -1736,6 +1747,10 @@ impl Qwen4Gpu {
             } else {
                 policy.set_acceptance(crate::qwen4_spec::Acceptance::LEGACY);
             }
+            let mut in_think = think_state_from_tokens(&d.toks, think_open_id, think_close_id);
+            if let Some(rc) = relax_think {
+                in_think = rc.advance(in_think, d.first);
+            }
             let state = Lane {
                 bank: d.bank,
                 next: d.first,
@@ -1746,6 +1761,7 @@ impl Qwen4Gpu {
                 drafting: d.req.n_draft > 0
                     || d.req.prediction.is_some_and(|p| !p.is_empty())
                     || !d.req.shadow_views.is_empty(),
+                in_think,
                 sample,
                 draft_rng,
                 burst: ShadowBurstDrafter::new(&d.toks, d.req.prediction, d.req.shadow_views),
@@ -1857,17 +1873,20 @@ impl Qwen4Gpu {
         // SAFETY: in bounds and page-aligned, and the GPU is done with it until the next submission, after the last use.
         let logits: &[f32] = unsafe { std::slice::from_raw_parts(logits.ptr as *const f32, PASS_ROWS * vocab) };
         let spec_reject = self.spec_reject;
-        let walk = |part: &Part, sample: &mut Option<(SampleCfg, Rng)>| {
+        let relax_think = self.relax_think;
+        let walk = |part: &Part, sample: &mut Option<(SampleCfg, Rng)>, in_think: bool| {
             let t = part.tree;
             let parents = (!t.is_linear).then_some(&t.parents[..]);
             let proposals = (!t.proposals.is_empty()).then_some((&t.proposals[..], &t.is_deterministic[..]));
             let sample_pair = sample.as_mut().map(|(cfg, rng)| (&*cfg, rng));
-            verify_draft_tree(
+            verify_draft_tree_relaxed(
                 &t.tokens,
                 parents,
                 proposals,
                 spec_reject,
                 sample_pair,
+                relax_think,
+                in_think,
                 |node| Ok(preds[part.first + node]),
                 |node, cfg| {
                     let row = part.first + node;
@@ -1880,15 +1899,28 @@ impl Qwen4Gpu {
             )
         };
         let l = self.lanes.as_mut().unwrap();
-        let mut samplers: Vec<_> = parts.iter().map(|p| l.lanes[p.lane].as_mut().unwrap().sample.take()).collect();
+        let mut samplers: Vec<_> = parts
+            .iter()
+            .map(|p| {
+                let lane = l.lanes[p.lane].as_mut().unwrap();
+                (lane.sample.take(), lane.in_think)
+            })
+            .collect();
         let walked: Vec<Result<(Vec<usize>, u32)>> = std::thread::scope(|scope| {
             let mut jobs = parts.iter().zip(&mut samplers);
             let own = jobs.next();
             // A draw costs a pass over the vocabulary; reading an argmax costs nothing.
             let others: Vec<_> = jobs
-                .map(|(p, s)| if s.is_some() { Err(scope.spawn(move || walk(p, s))) } else { Ok(walk(p, s)) })
+                .map(|(p, (s, th))| {
+                    let th = *th;
+                    if s.is_some() || relax_think.is_some_and(|rc| rc.needs_logits(th, &p.tree.tokens)) {
+                        Err(scope.spawn(move || walk(p, s, th)))
+                    } else {
+                        Ok(walk(p, s, th))
+                    }
+                })
                 .collect();
-            own.map(|(p, s)| walk(p, s))
+            own.map(|(p, (s, th))| walk(p, s, *th))
                 .into_iter()
                 .chain(others.into_iter().map(|w| w.unwrap_or_else(|t| t.join().expect("sampling"))))
                 .collect()
@@ -1908,7 +1940,7 @@ impl Qwen4Gpu {
             ended: bool,
         }
         let mut post_books: Vec<PostLaneBook> = Vec::with_capacity(parts.len());
-        for ((part, sampler), walked) in parts.iter().zip(samplers).zip(walked) {
+        for ((part, (sampler, _)), walked) in parts.iter().zip(samplers).zip(walked) {
             let (path, bonus) = walked?;
             let l = self.lanes.as_mut().unwrap();
             let lane = l.lanes[part.lane].as_mut().unwrap();
@@ -1918,6 +1950,9 @@ impl Qwen4Gpu {
             let mut n = 1;
             for tok in path.iter().map(|&node| part.tree.tokens[node]).chain([bonus]) {
                 lane.next = tok;
+                if let Some(rc) = relax_think {
+                    lane.in_think = rc.advance(lane.in_think, tok);
+                }
                 lane.left -= 1;
                 l.totals.tokens += 1;
                 seen.push(tok);
@@ -2506,13 +2541,16 @@ impl Qwen4Gpu {
                     let cap = kernels::qwen4_lm_head::LM_HEAD_RANKED_MAX_K;
                     let mut max_k = 1u32;
                     for p in parts {
-                        if let Some((ref sc, _)) = l.lanes[p.lane].as_ref().unwrap().sample {
+                        let lane = l.lanes[p.lane].as_ref().unwrap();
+                        if let Some((ref sc, _)) = lane.sample {
                             if sc.temp > 0.0 {
                                 max_k = if sc.top_k == 0 || sc.top_k > cap { 0 } else { max_k.max(sc.top_k) };
                                 if max_k == 0 {
                                     break;
                                 }
                             }
+                        } else if self.relax_think.is_some_and(|rc| rc.needs_logits(lane.in_think, &p.tree.tokens)) {
+                            max_k = max_k.max(RELAX_THINK_GREEDY_CFG.top_k.min(cap));
                         }
                     }
                     max_k

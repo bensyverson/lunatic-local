@@ -602,6 +602,20 @@ pub fn walk_drafts_reject(
     proposals: &[NodeProposal],
     is_deterministic: &[bool],
     rng: &mut Rng,
+    target_dist: impl FnMut(usize) -> anyhow::Result<(Vec<u32>, Vec<f32>)>,
+) -> anyhow::Result<(Vec<usize>, u32)> {
+    walk_drafts_reject_inner(tokens, parents, proposals, is_deterministic, rng, None, false, target_dist)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_drafts_reject_inner(
+    tokens: &[u32],
+    parents: Option<&[u8]>,
+    proposals: &[NodeProposal],
+    is_deterministic: &[bool],
+    rng: &mut Rng,
+    relax: Option<RelaxThinkCfg>,
+    mut in_think: bool,
     mut target_dist: impl FnMut(usize) -> anyhow::Result<(Vec<u32>, Vec<f32>)>,
 ) -> anyhow::Result<(Vec<usize>, u32)> {
     let (mut path, mut node) = (Vec::new(), 0usize);
@@ -744,8 +758,17 @@ pub fn walk_drafts_reject(
             }
         }
 
+        if accepted_child.is_none() && in_think {
+            if let Some(rc) = relax {
+                accepted_child = try_relax_accept(tokens, parents, node, &p_ids, &p_f32, rc);
+            }
+        }
+
         match accepted_child {
             Some(c) => {
+                if let Some(rc) = relax {
+                    in_think = rc.advance(in_think, tokens[c]);
+                }
                 path.push(c);
                 node = c;
             }
@@ -770,26 +793,222 @@ pub fn verify_draft_tree(
     spec_reject: bool,
     sample: Option<(&SampleCfg, &mut Rng)>,
     greedy_pred: impl FnMut(usize) -> anyhow::Result<u32>,
+    target_dist: impl FnMut(usize, &SampleCfg) -> anyhow::Result<(Vec<u32>, Vec<f32>)>,
+) -> anyhow::Result<(Vec<usize>, u32)> {
+    verify_draft_tree_relaxed(tokens, parents, proposals, spec_reject, sample, None, false, greedy_pred, target_dist)
+}
+
+/// Softmax configuration used by greedy `<think>`-only relaxed verification (`top_k = 64` fits `LM_HEAD_RANKED_MAX_K`).
+pub const RELAX_THINK_GREEDY_CFG: SampleCfg = SampleCfg { temp: 1.0, top_k: 64, top_p: 1.0, min_p: 0.0 };
+
+/// Optional `<think>`-only entropy-adaptive relaxed speculative acceptance configuration.
+///
+/// Strictly disabled (`None`) by default. Outside `<think>` (or after `</think>`), verification is
+/// always 100% strict. Inside `<think>` ONLY, when standard verification rejects all children of
+/// node `u`, a draft child `c` is accepted when `p_max < pmax_tau` AND `p_target(c) >= alpha * p_max`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RelaxThinkCfg {
+    pub alpha: f32,
+    pub pmax_tau: f32,
+    pub think_open: u32,
+    pub think_close: u32,
+}
+
+impl RelaxThinkCfg {
+    /// Parse `LUNATIC_Q4_RELAX_THINK=<alpha>` (default off) and `LUNATIC_Q4_RELAX_PMAX=<tau>` (default `0.75`).
+    pub fn from_env(think_open: Option<u32>, think_close: Option<u32>) -> Option<Self> {
+        Self::parse_env(
+            std::env::var("LUNATIC_Q4_RELAX_THINK").ok().as_deref(),
+            std::env::var("LUNATIC_Q4_RELAX_PMAX").ok().as_deref(),
+            think_open,
+            think_close,
+        )
+    }
+
+    pub fn parse_env(
+        raw_alpha: Option<&str>,
+        raw_pmax: Option<&str>,
+        think_open: Option<u32>,
+        think_close: Option<u32>,
+    ) -> Option<Self> {
+        let (open, close) = (think_open?, think_close?);
+        let s = raw_alpha?.trim();
+        if s.is_empty()
+            || s.eq_ignore_ascii_case("0")
+            || s.eq_ignore_ascii_case("off")
+            || s.eq_ignore_ascii_case("false")
+        {
+            return None;
+        }
+        let alpha: f32 = s.parse().ok()?;
+        if !(alpha > 0.0 && alpha <= 1.0 && alpha.is_finite()) {
+            return None;
+        }
+        let pmax_tau: f32 = raw_pmax
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|&v| v > 0.0 && v <= 1.0 && v.is_finite())
+            .unwrap_or(0.75);
+        Some(Self { alpha, pmax_tau, think_open: open, think_close: close })
+    }
+
+    #[inline]
+    pub fn advance(&self, in_think: bool, tok: u32) -> bool {
+        if tok == self.think_open {
+            true
+        } else if tok == self.think_close {
+            false
+        } else {
+            in_think
+        }
+    }
+
+    /// True if a greedy verify pass needs top-K logits for relaxed verification (already in `<think>`,
+    /// or a draft token in `tokens` could open `<think>` mid-tree).
+    #[inline]
+    pub fn needs_logits(&self, in_think: bool, tokens: &[u32]) -> bool {
+        in_think || tokens.contains(&self.think_open)
+    }
+}
+
+/// Determine whether a token sequence is currently inside an unclosed `<think>` span.
+pub fn think_state_from_tokens(tokens: &[u32], think_open: Option<u32>, think_close: Option<u32>) -> bool {
+    let (Some(open), Some(close)) = (think_open, think_close) else {
+        return false;
+    };
+    let mut in_think = false;
+    for &t in tokens {
+        if t == open {
+            in_think = true;
+        } else if t == close {
+            in_think = false;
+        }
+    }
+    in_think
+}
+
+fn has_child(tokens: &[u32], parents: Option<&[u8]>, node: usize) -> bool {
+    (node + 1..tokens.len()).any(|c| parents.map_or(c - 1, |p| usize::from(p[c])) == node)
+}
+
+/// Check if any child of `node` qualifies for `<think>`-only entropy-adaptive relaxed acceptance:
+/// `p_max < relax.pmax_tau` AND `p_target(child) >= relax.alpha * p_max`.
+/// When multiple children qualify, picks the highest-probability child.
+fn try_relax_accept(
+    tokens: &[u32],
+    parents: Option<&[u8]>,
+    node: usize,
+    p_ids: &[u32],
+    p_probs: &[f32],
+    relax: RelaxThinkCfg,
+) -> Option<usize> {
+    let p_max = p_probs
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .fold(0.0f32, f32::max);
+    if p_max <= 0.0 || p_max >= relax.pmax_tau {
+        return None;
+    }
+    let thresh = relax.alpha * p_max;
+    let mut best: Option<(usize, f32)> = None;
+    for c in node + 1..tokens.len() {
+        let par = parents.map_or(c - 1, |p| usize::from(p[c]));
+        if par != node {
+            continue;
+        }
+        let c_tok = tokens[c];
+        let p_c: f32 = p_ids
+            .iter()
+            .zip(p_probs)
+            .filter(|&(&id, _)| id == c_tok)
+            .map(|(_, &v)| v)
+            .sum();
+        if p_c >= thresh && best.is_none_or(|(_, bp)| p_c > bp) {
+            best = Some((c, p_c));
+        }
+    }
+    best.map(|(c, _)| c)
+}
+
+/// Like [`verify_draft_tree`], with optional `<think>`-only entropy-adaptive relaxed acceptance.
+/// When `relax` is `None` (default) or outside `<think>`, behavior is 100% identical to `verify_draft_tree`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_draft_tree_relaxed(
+    tokens: &[u32],
+    parents: Option<&[u8]>,
+    proposals: Option<(&[NodeProposal], &[bool])>,
+    spec_reject: bool,
+    sample: Option<(&SampleCfg, &mut Rng)>,
+    relax: Option<RelaxThinkCfg>,
+    mut in_think: bool,
+    mut greedy_pred: impl FnMut(usize) -> anyhow::Result<u32>,
     mut target_dist: impl FnMut(usize, &SampleCfg) -> anyhow::Result<(Vec<u32>, Vec<f32>)>,
 ) -> anyhow::Result<(Vec<usize>, u32)> {
     match sample {
         Some((cfg, rng)) if cfg.temp > 0.0 => {
             if spec_reject {
                 if let Some((props, is_det)) = proposals {
-                    return walk_drafts_reject(tokens, parents, props, is_det, rng, |node| {
+                    return walk_drafts_reject_inner(tokens, parents, props, is_det, rng, relax, in_think, |node| {
                         target_dist(node, cfg)
                     });
                 }
             }
-            walk_drafts(tokens, parents, |node| {
-                let (ids, probs) = target_dist(node, cfg)?;
-                if ids.is_empty() {
-                    return Ok(0);
+            if let Some(rc) = relax {
+                let (mut path, mut node) = (Vec::new(), 0usize);
+                loop {
+                    let (p_ids, p_f32) = target_dist(node, cfg)?;
+                    if p_ids.is_empty() {
+                        return Ok((path, 0));
+                    }
+                    let token = draw_from_probs(&p_ids, &p_f32, rng);
+                    let mut child = (node + 1..tokens.len())
+                        .find(|&c| tokens[c] == token && parents.map_or(c - 1, |p| usize::from(p[c])) == node);
+                    if child.is_none() && in_think {
+                        child = try_relax_accept(tokens, parents, node, &p_ids, &p_f32, rc);
+                    }
+                    match child {
+                        Some(c) => {
+                            in_think = rc.advance(in_think, tokens[c]);
+                            path.push(c);
+                            node = c;
+                        }
+                        None => return Ok((path, token)),
+                    }
                 }
-                Ok(draw_from_probs(&ids, &probs, rng))
-            })
+            } else {
+                walk_drafts(tokens, parents, |node| {
+                    let (ids, probs) = target_dist(node, cfg)?;
+                    if ids.is_empty() {
+                        return Ok(0);
+                    }
+                    Ok(draw_from_probs(&ids, &probs, rng))
+                })
+            }
         }
-        _ => walk_drafts(tokens, parents, greedy_pred),
+        _ => {
+            if let Some(rc) = relax {
+                let (mut path, mut node) = (Vec::new(), 0usize);
+                loop {
+                    let token = greedy_pred(node)?;
+                    let mut child = (node + 1..tokens.len())
+                        .find(|&c| tokens[c] == token && parents.map_or(c - 1, |p| usize::from(p[c])) == node);
+                    if child.is_none() && in_think && has_child(tokens, parents, node) {
+                        let (p_ids, p_f32) = target_dist(node, &RELAX_THINK_GREEDY_CFG)?;
+                        child = try_relax_accept(tokens, parents, node, &p_ids, &p_f32, rc);
+                    }
+                    match child {
+                        Some(c) => {
+                            in_think = rc.advance(in_think, tokens[c]);
+                            path.push(c);
+                            node = c;
+                        }
+                        None => return Ok((path, token)),
+                    }
+                }
+            } else {
+                walk_drafts(tokens, parents, greedy_pred)
+            }
+        }
     }
 }
 
@@ -1791,5 +2010,139 @@ mod tests {
         assert_eq!(n, 151);
         assert!(big[..n].windows(2).all(|w| w[0] < w[1]));
         assert_eq!(big[n - 1], 20_000);
+    }
+
+    #[test]
+    fn relax_think_parse_env_and_state_tracking() {
+        assert_eq!(RelaxThinkCfg::parse_env(None, None, Some(10), Some(11)), None);
+        assert_eq!(RelaxThinkCfg::parse_env(Some("0"), None, Some(10), Some(11)), None);
+        assert_eq!(RelaxThinkCfg::parse_env(Some("off"), None, Some(10), Some(11)), None);
+        assert_eq!(RelaxThinkCfg::parse_env(Some("1.5"), None, Some(10), Some(11)), None);
+        assert_eq!(RelaxThinkCfg::parse_env(Some("0.25"), None, Some(10), None), None);
+        let cfg = RelaxThinkCfg::parse_env(Some("0.25"), None, Some(10), Some(11)).unwrap();
+        assert!((cfg.alpha - 0.25).abs() < 1e-6);
+        assert!((cfg.pmax_tau - 0.75).abs() < 1e-6);
+        let cfg2 = RelaxThinkCfg::parse_env(Some("0.30"), Some("0.80"), Some(10), Some(11)).unwrap();
+        assert!((cfg2.pmax_tau - 0.80).abs() < 1e-6);
+
+        assert!(!think_state_from_tokens(&[1, 2, 3], Some(10), Some(11)));
+        assert!(think_state_from_tokens(&[1, 10, 2, 3], Some(10), Some(11)));
+        assert!(!think_state_from_tokens(&[1, 10, 2, 11, 3], Some(10), Some(11)));
+        assert!(think_state_from_tokens(&[1, 10, 11, 10, 4], Some(10), Some(11)));
+        assert!(!think_state_from_tokens(&[1, 10, 2], Some(10), None));
+
+        assert!(cfg.needs_logits(true, &[1, 2]));
+        assert!(cfg.needs_logits(false, &[1, 10, 2]));
+        assert!(!cfg.needs_logits(false, &[1, 2, 3]));
+    }
+
+    #[test]
+    fn relax_think_strict_outside_and_above_tau_and_accepts_inside_think() {
+        const THINK_O: u32 = 248_068;
+        const THINK_C: u32 = 248_069;
+        let relax = RelaxThinkCfg { alpha: 0.25, pmax_tau: 0.75, think_open: THINK_O, think_close: THINK_C };
+
+        let low_conf = (vec![0u32, 1, 2, 3], vec![0.50f32, 0.30, 0.20, 0.0]);
+        let high_conf = (vec![0u32, 1], vec![0.85f32, 0.15]);
+
+        // 1. Greedy outside <think>: must reject draft token 1 (strict).
+        let (path, bonus) = verify_draft_tree_relaxed(
+            &[99, 1],
+            None,
+            None,
+            true,
+            None,
+            Some(relax),
+            false,
+            |_| Ok(0),
+            |_, _| Ok(low_conf.clone()),
+        )
+        .unwrap();
+        assert!(path.is_empty() && bonus == 0);
+
+        // 2. Greedy inside <think> with p_max >= pmax_tau: must reject draft token 1 (strict).
+        let (path, bonus) = verify_draft_tree_relaxed(
+            &[99, 1],
+            None,
+            None,
+            true,
+            None,
+            Some(relax),
+            true,
+            |_| Ok(0),
+            |_, _| Ok(high_conf.clone()),
+        )
+        .unwrap();
+        assert!(path.is_empty() && bonus == 0);
+
+        // 3. Greedy inside <think> with p_max < pmax_tau: picks highest-p qualifying child (child 2 -> tok 1, p=0.30).
+        let (path, bonus) = verify_draft_tree_relaxed(
+            &[99, 2, 1],
+            Some(&[0, 0, 0]),
+            None,
+            true,
+            None,
+            Some(relax),
+            true,
+            |_| Ok(0),
+            |_, _| Ok(low_conf.clone()),
+        )
+        .unwrap();
+        assert_eq!(path, vec![2]);
+        assert_eq!(bonus, 0);
+
+        // 4. Mid-tree </think> transition: node 1 is </think>, node 2 is draft tok 1 -> MUST BE STRICT!
+        let (path, bonus) = verify_draft_tree_relaxed(
+            &[99, THINK_C, 1],
+            None,
+            None,
+            true,
+            None,
+            Some(relax),
+            true,
+            |node| Ok(if node == 0 { THINK_C } else { 0 }),
+            |_, _| Ok(low_conf.clone()),
+        )
+        .unwrap();
+        assert_eq!(path, vec![1], "must stop immediately after </think> instead of relaxing node 2");
+        assert_eq!(bonus, 0);
+
+        // 5. Mid-tree <think> transition: node 1 is <think>, node 2 is draft tok 1 -> CAN RELAX!
+        let (path, bonus) = verify_draft_tree_relaxed(
+            &[99, THINK_O, 1],
+            None,
+            None,
+            true,
+            None,
+            Some(relax),
+            false,
+            |node| Ok(if node == 0 { THINK_O } else { 0 }),
+            |_, _| Ok(low_conf.clone()),
+        )
+        .unwrap();
+        assert_eq!(path, vec![1, 2], "after accepting <think> strictly, node 2 inside <think> should relax");
+        assert_eq!(bonus, 0);
+
+        // 6. Sampled spec_reject inside <think>: accepts qualifying draft even when rejection would reject.
+        let cfg = SampleCfg { temp: 1.0, top_k: 40, top_p: 1.0, min_p: 0.0 };
+        let q_prop = NodeProposal { ids: vec![1], probs: vec![1.0] };
+        let props = [q_prop.clone(), q_prop];
+        let is_det = [false, false];
+        let mut rng = Rng::new(12345);
+        for _ in 0..50 {
+            let (path, _) = verify_draft_tree_relaxed(
+                &[99, 1],
+                None,
+                Some((&props, &is_det)),
+                true,
+                Some((&cfg, &mut rng)),
+                Some(relax),
+                true,
+                |_| Ok(0),
+                |_, _| Ok(low_conf.clone()),
+            )
+            .unwrap();
+            assert_eq!(path, vec![1], "sampled spec_reject inside <think> must relax-accept qualifying draft");
+        }
     }
 }
