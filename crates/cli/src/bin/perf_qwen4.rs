@@ -527,6 +527,7 @@ fn main() -> Result<()> {
     let flag_u64 = |name: &str, default: u64| -> u64 {
         flag_str(name).and_then(|v| v.parse().ok()).unwrap_or(default)
     };
+    #[cfg(target_os = "macos")]
     let flag_f32 = |name: &str, default: f32| -> f32 {
         flag_str(name).and_then(|v| v.parse().ok()).unwrap_or(default)
     };

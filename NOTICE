@@ -14,7 +14,8 @@ redistributed with lunatic-local; download them from https://huggingface.co/nakl
 --------------------------------------------------------------------------------
 Splash (https://github.com/incoai/splash)
 
-crates/vk/metal_shaders/qwen4_verify_nax.metal, qwen4_prefill_nax.metal and
+crates/vk/metal_shaders/qwen4_verify_nax.metal, qwen4_prefill_nax.metal,
+qwen4_prefill_int8_nax.metal (SPEC_0 == 6, 7 MoE tile & GGUF unpacking), and
 qwen4_moe_chained_nax.metal contain code adapted from Splash 1.9.1 (commit
 4250b86) and Splash 1.9.2 (commit 9b9c018), licensed under the Apache License,
 Version 2.0 (see LICENSE). It was changed to this project's weight layout,

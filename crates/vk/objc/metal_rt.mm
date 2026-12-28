@@ -199,7 +199,9 @@ struct LmtlDevice {
     uint64_t pending_io_ticket;
 
     // Coordinates gated two-CB submissions (`submit_runs_gated`) with concurrent/re-entrant submitters.
-    // Lock discipline: `gate_mu` is NEVER held while acquiring `g_mtl_gpu_mu` or `dev->mu` (and vice versa).
+    // Lock order: `g_mtl_gpu_mu -> dev->mu -> gate_mu`. `gate_mu` is NEVER held while acquiring
+    // `g_mtl_gpu_mu` or `dev->mu` (only the error path in `lmtl_submit_runs_gated_start` acquires
+    // `gate_mu` while holding `g_mtl_gpu_mu`/`dev->mu`), keeping the lock graph strictly acyclic.
     std::mutex gate_mu;
     std::condition_variable gate_cv;
     bool gate_active = false;

@@ -17,6 +17,8 @@
 // - SPEC_0 == 5: Quantize BF16 `[N, K]` -> per-row `(out_i8 [N, K], out_sc [N])` (single-pass for K=512).
 // - SPEC_0 == 6: Register-fed INT8xINT8->INT32 NAX MoE Gate+Up+SwiGLU -> BF16 (`IQ4_XS`/`Q4_K`/`Q5_K`/`Q6_K`, `short4` dequant).
 // - SPEC_0 == 7: Register-fed INT8xINT8->INT32 NAX MoE Down * rw -> F16 (`IQ4_XS`/`Q4_K`/`Q5_K`/`Q6_K`, `short4` dequant).
+//   Note: SPEC_0 == 6 and 7 reuse the Splash 1.9.1 (Apache-2.0) NAX matmul lane mapping / MoE tile structure
+//   and ggml (MIT) GGUF decoding conventions from `qwen4_prefill_nax.metal`; see NOTICE.
 // - SPEC_1: `TN` (64 or 128); `TM` is fixed at 64.
 // - SPEC_2: `OUT_MODE` (for SPEC_0==2: 0=F32, 1=F16, 2=HC_LO_SILU; for SPEC_0==3: 0=F32+F16, 1=F16 only).
 // - SPEC_3: `KGRP` (0 = per-row full K, or group size e.g. 256 / 512 / 2048 dividing K).

@@ -882,6 +882,8 @@ impl Qwen4Gpu {
         let mut policy = DraftPolicy::new(costs.unwrap_or_else(|| StepCosts::untimed(true)), costs.is_some());
         if sample.is_none() || !self.spec_reject {
             policy.set_acceptance(self.verify_budget.acceptance(sample.is_some()));
+        } else {
+            policy.set_acceptance(crate::qwen4_spec::Acceptance::LEGACY);
         }
         let state = Lane {
             bank,
@@ -1731,6 +1733,8 @@ impl Qwen4Gpu {
             let mut policy = DraftPolicy::new(costs.unwrap_or_else(|| StepCosts::untimed(true)), costs.is_some());
             if sample.is_none() || !spec_reject {
                 policy.set_acceptance(if sample.is_some() { acc_sampled } else { acc_greedy });
+            } else {
+                policy.set_acceptance(crate::qwen4_spec::Acceptance::LEGACY);
             }
             let state = Lane {
                 bank: d.bank,
