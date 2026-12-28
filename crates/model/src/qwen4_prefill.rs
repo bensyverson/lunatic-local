@@ -1759,6 +1759,7 @@ impl Qwen4Prefill {
             false,
             3,
             (n_segs as u32, max_seg_len as u32, max_seg_pcount as u32, max_seg_grp as u32),
+            None,
         )
     }
 
@@ -1784,6 +1785,7 @@ impl Qwen4Prefill {
             false,
             3,
             (n_segs as u32, max_seg_len as u32, max_seg_pcount as u32, max_seg_grp as u32),
+            None,
         )
     }
 
@@ -1922,6 +1924,7 @@ impl Qwen4Prefill {
             false,
             5,
             (n_segs as u32, max_seg_len as u32, max_seg_pcount as u32, max_seg_grp as u32),
+            None,
         )
     }
 
@@ -1935,7 +1938,7 @@ impl Qwen4Prefill {
         with_mtp: bool,
         mode: u8,
     ) -> Result<f64> {
-        self.run_chunk_inner(gpu, keep_opt, None, pos0, n, with_mtp, mode, (0, 0, 0, 0))
+        self.run_chunk_inner(gpu, keep_opt, None, pos0, n, with_mtp, mode, (0, 0, 0, 0), None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1949,7 +1952,24 @@ impl Qwen4Prefill {
         with_mtp: bool,
         mode: u8,
     ) -> Result<f64> {
-        self.run_chunk_inner(gpu, keep_opt, streamer, pos0, n, with_mtp, mode, (0, 0, 0, 0))
+        self.run_chunk_inner(gpu, keep_opt, streamer, pos0, n, with_mtp, mode, (0, 0, 0, 0), None)
+    }
+
+    /// Like [`Self::run_chunk_mode_stream`], chaining an optional `tail_cmd` (e.g., final HC + LM head)
+    /// into the same Metal command buffer on macOS so short/medium prefills avoid a second CB round-trip.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_chunk_mode_stream_with_tail(
+        &mut self,
+        gpu: &Gpu,
+        keep_opt: Option<&[Buf]>,
+        streamer: Option<&mut ModelMoeStreamer>,
+        pos0: usize,
+        n: usize,
+        with_mtp: bool,
+        mode: u8,
+        tail_cmd: Option<&RecordedCmd>,
+    ) -> Result<f64> {
+        self.run_chunk_inner(gpu, keep_opt, streamer, pos0, n, with_mtp, mode, (0, 0, 0, 0), tail_cmd)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1963,6 +1983,7 @@ impl Qwen4Prefill {
         with_mtp: bool,
         mode: u8,
         seg_key: (u32, u32, u32, u32),
+        tail_cmd: Option<&RecordedCmd>,
     ) -> Result<f64> {
         let is_seg = seg_key.0 > 0;
         let do_mtp = !is_seg && with_mtp && self.mtp_steps.is_some();
@@ -2322,6 +2343,9 @@ impl Qwen4Prefill {
                 total_secs += gpu.wait_cmd(unsafe { gpu.run_items_async(&tail_items)? })?;
             }
             streamer.drain_stage_inflight()?;
+            if let Some(tail) = tail_cmd {
+                total_secs += gpu.submit_recorded(tail)?;
+            }
             return Ok(total_secs);
         }
 
@@ -2717,7 +2741,19 @@ impl Qwen4Prefill {
             self.cached_sparse_key = sparse_key;
             self.cached_seg_key = seg_key;
         }
-        gpu.submit_recorded(self.cached_cmd.as_ref().unwrap())
+        let pf_cmd = self.cached_cmd.as_ref().unwrap();
+        #[cfg(target_os = "macos")]
+        if let Some(tail) = tail_cmd {
+            return gpu.submit_runs(&[
+                vk::Run { cmd: pf_cmd, first: 0, count: pf_cmd.n_steps(), barrier: false },
+                vk::Run { cmd: tail, first: 0, count: tail.n_steps(), barrier: true },
+            ]);
+        }
+        let mut secs = gpu.submit_recorded(pf_cmd)?;
+        if let Some(tail) = tail_cmd {
+            secs += gpu.submit_recorded(tail)?;
+        }
+        Ok(secs)
     }
 
     /// Profile per-category isolated GPU timings on `n` tokens starting at `pos0`.

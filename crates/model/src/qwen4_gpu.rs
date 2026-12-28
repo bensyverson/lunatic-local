@@ -1478,6 +1478,14 @@ pub fn find_external_mtp_gguf(model_path: &Path, n_layer: usize) -> Option<std::
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrefillTailHead {
+    None,
+    Argmax,
+    Ranked(u32),
+    FullLogits,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VerifyLogits {
     /// Greedy argmax only (no full `i_logits` readback).
     Argmax,
@@ -8279,23 +8287,26 @@ impl Qwen4Gpu {
         // Runs between chunks; `false` cancels the prefill. It may use the pass's scratch, but not the live state.
         between: Option<&mut dyn FnMut(&mut Self) -> Result<bool>>,
     ) -> Result<(u32, f64)> {
-        self.prefill_fast_ex_inner(gpu, prompt, with_mtp, run_out_head, save_mid_anchors, between, None, None)
+        let tail = if run_out_head { PrefillTailHead::Argmax } else { PrefillTailHead::None };
+        let (pred, secs, _) = self.prefill_fast_ex_inner(gpu, prompt, with_mtp, tail, save_mid_anchors, between, None, None)?;
+        Ok((pred, secs))
     }
 
     /// Deferred final-chunk DFlash-2 tap commit: `(pos, skipped, slice_len)`.
+    /// Returns `(pred_tok, total_gpu_secs, tail_ran_in_chunk)`.
     #[allow(clippy::too_many_arguments)]
     fn prefill_fast_ex_inner(
         &mut self,
         gpu: &Gpu,
         prompt: &[u32],
         with_mtp: bool,
-        run_out_head: bool,
+        tail_head: PrefillTailHead,
         save_mid_anchors: bool,
         // Runs between chunks; `false` cancels the prefill. It may use the pass's scratch, but not the live state.
         mut between: Option<&mut dyn FnMut(&mut Self) -> Result<bool>>,
         mut defer_final_df2: Option<&mut Option<(usize, usize, usize)>>,
         next_ple_tokens: Option<&[u32]>,
-    ) -> Result<(u32, f64)> {
+    ) -> Result<(u32, f64, bool)> {
         if prompt.is_empty() {
             bail!("empty prompt");
         }
@@ -8398,6 +8409,7 @@ impl Qwen4Gpu {
             }
         }
 
+        let mut tail_ran = false;
         while off < prompt.len() {
             if self.is_cancelled() {
                 if let Some(ref mut ple) = self.ple_table {
@@ -8445,7 +8457,7 @@ impl Qwen4Gpu {
                     if with_mtp && self.has_mtp {
                         self.mtp_kv_len = pos as u32;
                     }
-                    return Ok((pred, total_gpu_secs));
+                    return Ok((pred, total_gpu_secs, false));
                 }
                 continue;
             }
@@ -8454,6 +8466,23 @@ impl Qwen4Gpu {
             let slice = &prompt[off..off + chunk_n];
             let is_middle_chunk = off + chunk_n < prompt.len();
             let want_mtp_emb = with_mtp && self.has_mtp;
+
+            // Start async PLE NVMe `pread` for Chunk 0 BEFORE `embed_token` so 32-thread `pread` on shard 2
+            // overlaps with token-embedding page faults / dequant on shard 1 (unless a prefetch is already running).
+            if self.ple_table.is_some() && precomputed_ple_rows.is_none() {
+                let expected_len = chunk_n * self.cfg.ple_n_heads as usize;
+                let mut tmp_hist: Vec<u32> = self.tok_hist[pos.saturating_sub(2)..pos].to_vec();
+                let mut r = Vec::with_capacity(expected_len);
+                for &tok in slice {
+                    r.extend_from_slice(&self.cfg.ple_row_indices(tok, &tmp_hist));
+                    tmp_hist.push(tok);
+                }
+                let ple = self.ple_table.as_mut().unwrap();
+                if !ple.has_prefetch_in_flight() {
+                    ple.start_prefetch(&r);
+                }
+                precomputed_ple_rows = Some(r);
+            }
 
             let t_emb = std::time::Instant::now();
             // Zero-copy direct UMA token embedding + replicated `res_hc [chunk_n, hc, e]` write
@@ -8610,7 +8639,23 @@ impl Qwen4Gpu {
 
             let t_ch_gpu = std::time::Instant::now();
             let pf_mode;
+            let chain_tail = !is_middle_chunk && !matches!(tail_head, PrefillTailHead::None);
+            if chain_tail {
+                if let (PrefillTailHead::Ranked(k), Some(i_cfg)) = (tail_head, self.i_lm_cfg) {
+                    gpu.write_buf(&self.keep[i_cfg], bytemuck::cast_slice(&[k, 0u32, 0u32, 0u32]))?;
+                }
+            }
             {
+                let tail_cmd = if chain_tail {
+                    match tail_head {
+                        PrefillTailHead::None => None,
+                        PrefillTailHead::Argmax => Some(&self.cmd_out_head),
+                        PrefillTailHead::Ranked(_) => self.cmd_out_ranked_m1.as_ref(),
+                        PrefillTailHead::FullLogits => Some(&self.cmd_out_logits_m1),
+                    }
+                } else {
+                    None
+                };
                 let pf = self.prefill.as_mut().unwrap();
                 let frame = [pos as u32, self.live_slot as u32, self.n_state_slots as u32, chunk_n as u32, 0, 0, 0, 0];
                 gpu.write_buf(pf.buf(pf.i_pf_frame), bytemuck::cast_slice(&frame))?;
@@ -8623,7 +8668,19 @@ impl Qwen4Gpu {
                 } else {
                     0
                 };
-                total_gpu_secs += pf.run_chunk_mode_stream(gpu, Some(&self.keep), self.moe_streamer.as_mut(), pos, chunk_n, want_mtp_emb, pf_mode)?;
+                total_gpu_secs += pf.run_chunk_mode_stream_with_tail(
+                    gpu,
+                    Some(&self.keep),
+                    self.moe_streamer.as_mut(),
+                    pos,
+                    chunk_n,
+                    want_mtp_emb,
+                    pf_mode,
+                    tail_cmd,
+                )?;
+                if tail_cmd.is_some() {
+                    tail_ran = true;
+                }
             }
             let ch_gpu = t_ch_gpu.elapsed().as_secs_f64();
             s_gpu += ch_gpu;
@@ -8714,14 +8771,18 @@ impl Qwen4Gpu {
         if with_mtp && self.has_mtp {
             self.mtp_kv_len = pos as u32;
         }
-        if !run_out_head {
-            return Ok((0, total_gpu_secs));
+        match tail_head {
+            PrefillTailHead::None => Ok((0, total_gpu_secs, false)),
+            PrefillTailHead::Argmax => {
+                if !tail_ran {
+                    total_gpu_secs += gpu.submit_recorded(&self.cmd_out_head)?;
+                }
+                let mut pred = [0u32; 1];
+                gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut pred))?;
+                Ok((pred[0], total_gpu_secs, true))
+            }
+            PrefillTailHead::Ranked(_) | PrefillTailHead::FullLogits => Ok((0, total_gpu_secs, tail_ran)),
         }
-        // Compute logits + argmax ONLY for the final prompt token (already copied to i_res_hc[0]!)
-        total_gpu_secs += gpu.submit_recorded(&self.cmd_out_head)?;
-        let mut pred = [0u32; 1];
-        gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut pred))?;
-        Ok((pred[0], total_gpu_secs))
     }
 
     pub fn profile_prefill(&mut self, gpu: &Gpu, n: usize) -> Result<()> {
@@ -10016,11 +10077,24 @@ impl Qwen4Gpu {
                 out_tok
             } else if self.prefill.is_some() && prompt.len() >= 16 {
                 let single_pass_full_logits = !greedy && self.cmd_lm_full_m1.is_some();
-                let (pred, _) = self.prefill_fast_ex_inner(
+                let use_ranked = single_pass_full_logits
+                    && sample.is_some_and(|sc| sc.top_k > 0 && sc.top_k <= kernels::qwen4_lm_head::LM_HEAD_RANKED_MAX_K)
+                    && self.cmd_out_ranked_m1.is_some()
+                    && self.i_lm_cfg.is_some();
+                let tail_head = if greedy {
+                    PrefillTailHead::Argmax
+                } else if use_ranked {
+                    PrefillTailHead::Ranked(sample.unwrap().top_k)
+                } else if single_pass_full_logits {
+                    PrefillTailHead::FullLogits
+                } else {
+                    PrefillTailHead::Argmax
+                };
+                let (pred, _, tail_ran) = self.prefill_fast_ex_inner(
                     gpu,
                     prompt,
                     use_mtp,
-                    !single_pass_full_logits,
+                    tail_head,
                     true,
                     between,
                     defer_post_token.then_some(&mut deferred_df2),
@@ -10031,17 +10105,14 @@ impl Qwen4Gpu {
                     pred
                 } else {
                     let sc = sample.unwrap();
-                    let use_ranked = single_pass_full_logits
-                        && sc.top_k > 0
-                        && sc.top_k <= kernels::qwen4_lm_head::LM_HEAD_RANKED_MAX_K
-                        && self.cmd_out_ranked_m1.is_some()
-                        && self.i_lm_cfg.is_some();
                     if use_ranked {
-                        gpu.write_buf(
-                            &self.keep[self.i_lm_cfg.unwrap()],
-                            bytemuck::cast_slice(&[sc.top_k, 0u32, 0u32, 0u32]),
-                        )?;
-                        let _ = gpu.submit_recorded(self.cmd_out_ranked_m1.as_ref().unwrap())?;
+                        if !tail_ran {
+                            gpu.write_buf(
+                                &self.keep[self.i_lm_cfg.unwrap()],
+                                bytemuck::cast_slice(&[sc.top_k, 0u32, 0u32, 0u32]),
+                            )?;
+                            let _ = gpu.submit_recorded(self.cmd_out_ranked_m1.as_ref().unwrap())?;
+                        }
                         let mut am = [0u32; 1];
                         gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut am))?;
                         raw_pred = am[0];
@@ -10062,7 +10133,7 @@ impl Qwen4Gpu {
                             sample_logits(lo, sc, rng.as_mut().unwrap())
                         }
                     } else {
-                        if single_pass_full_logits {
+                        if single_pass_full_logits && !tail_ran {
                             let _ = gpu.submit_recorded(&self.cmd_out_logits_m1)?;
                         }
                         let lo = self.logits_row(gpu, 0, &mut logits_buf)?;
