@@ -1673,8 +1673,13 @@ kernel void main0(
                 const float ss = simd_sum(y * y);
                 if (lane == 0u) { sm[sg] = ss; }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                const float inv = rsqrt((sm[0] + sm[1]) + (sm[2] + sm[3]) + pc.eps);
+                // Keep `tot` materialized before `+ pc.eps` (matching `Q4_OP_GDN_QK_NORM_GB`'s
+                // `if (hd > 128u)` join) so fast-math cannot fold `pc.eps` into `sm[0..3]` and
+                // drift 1-2 ULP on `inv`.
+                const float tot = (sm[0] + sm[1]) + (sm[2] + sm[3]);
+                const float inv = rsqrt(tot + pc.eps);
                 qkv_silu[m * pc.conv_dim + c] = y * inv;
+                if ((pc.flags & 0x80000000u) != 0u && m == 0u && tid == 0u) { qkv_silu[0] = tot; }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             } else {
                 qkv_silu[m * pc.conv_dim + c] = y;
@@ -1694,8 +1699,13 @@ kernel void main0(
             const float ss = simd_sum(y * y);
             if (lane == 0u) { sm[sg] = ss; }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            const float inv = rsqrt((sm[0] + sm[1]) + (sm[2] + sm[3]) + pc.eps);
+            // Keep `tot` materialized before `+ pc.eps` (matching `Q4_OP_GDN_QK_NORM_GB`'s
+            // `if (hd > 128u)` join) so fast-math cannot fold `pc.eps` into `sm[0..3]` and
+            // drift 1-2 ULP on `inv`.
+            const float tot = (sm[0] + sm[1]) + (sm[2] + sm[3]);
+            const float inv = rsqrt(tot + pc.eps);
             qkv_silu[m * pc.conv_dim + c] = y * inv;
+            if ((pc.flags & 0x80000000u) != 0u && m == 0u && tid == 0u) { qkv_silu[0] = tot; }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         } else {
             qkv_silu[m * pc.conv_dim + c] = y;
