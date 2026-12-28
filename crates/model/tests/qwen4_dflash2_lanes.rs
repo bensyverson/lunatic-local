@@ -774,6 +774,27 @@ fn async_commit_and_draft_matches_sync_bit_for_bit() -> Result<()> {
     for lane in 0..3 {
         assert_eq!(rings(&gpu, &d_sync, Some(lane))?, rings(&gpu, &d_async, Some(lane))?);
     }
+
+    // Verify `finish_lanes_draft` respects a tightened `max_drafts` (including 0) passed at finish time.
+    let p3 = d_async.submit_lanes_commit_and_draft_async(&gpu, &[], &[], &a)?;
+    let d_clamped = [LaneDraft {
+        lane: 0,
+        anchor_tok: 7,
+        anchor_emb: &emb,
+        ctx_pos: pos,
+        max_drafts: 2,
+        policy: &pol,
+        verify_all: true,
+        burst_alt: None,
+        stoch: None,
+    }];
+    let mut tr_clamped = vec![Df2DraftTree::default(); 1];
+    d_async.finish_lanes_draft(&gpu, p3, &d_clamped, &mut tr_clamped)?;
+    assert!(
+        tr_clamped[0].tokens.len() <= 3,
+        "finish_lanes_draft must respect max_drafts=2, got {} nodes",
+        tr_clamped[0].tokens.len()
+    );
     Ok(())
 }
 

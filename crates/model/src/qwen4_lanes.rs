@@ -1580,6 +1580,7 @@ impl Qwen4Gpu {
         let _ple_ka = self.ple_table.as_ref().map(|p| p.enter_active());
         let round = self.lanes_round_inner(gpu, sc, sink);
         if round.is_err() {
+            let _ = self.drain_pending_lanes_draft(gpu);
             self.drop_lanes();
         }
         round
@@ -1982,15 +1983,16 @@ impl Qwen4Gpu {
             }
             secs
         } else {
+            let mut drained_secs = 0.0;
             if let Some(pa) = pending_async.take() {
                 if let Some(df2) = &self.dflash2 {
-                    let _ = df2.drain_pending_lanes_draft(gpu, pa.pend)?;
+                    drained_secs += df2.drain_pending_lanes_draft(gpu, pa.pend)?;
                 }
             }
             self.write_commits(gpu, &all)?;
             let l = self.lanes.as_ref().unwrap();
             let (before, commits) = l.commit_runs(&all);
-            if let Some(df2) = &mut self.dflash2 {
+            drained_secs + if let Some(df2) = &mut self.dflash2 {
                 let drafts: Vec<LaneDraft> = picked
                     .iter()
                     .map(|&j| {
@@ -2072,6 +2074,7 @@ impl Qwen4Gpu {
         let running = l.running();
         let flushed = self.flush_some(gpu, &running);
         if flushed.is_err() {
+            let _ = self.drain_pending_lanes_draft(gpu);
             self.drop_lanes();
         }
         flushed
@@ -2100,6 +2103,7 @@ impl Qwen4Gpu {
         }
         let closed = self.close_lane(gpu, i);
         if closed.is_err() {
+            let _ = self.drain_pending_lanes_draft(gpu);
             self.drop_lanes();
         }
         closed

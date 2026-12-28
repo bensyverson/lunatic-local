@@ -196,7 +196,7 @@ impl Lanes {
         let sel_h = f32s(rows * cfg.selector_rank)?;
 
         let ctx_rows_pad = tap_rows.max(if tap_rows > 16 { 32 } else if tap_rows > 8 { 16 } else { 8 });
-        let rows_pad = df2_nax::height_for(gpu, rows as u32) as usize;
+        let rows_pad = (df2_nax::height_for(gpu, rows as u32) as usize).max(rows);
         let (ctx, ctx_f16) = (f32s(ctx_rows_pad * h)?, f16s(ctx_rows_pad * h)?);
         // K, then V, of each layer, so that all layers commit at once.
         let ctx_kv = (0..2 * cfg.n_layer).map(|_| f32s(tap_rows * kv_dim)).collect::<Result<Vec<_>>>()?;
@@ -248,7 +248,7 @@ impl Lanes {
         let dense = |when: When, w: &Df2W, x: &Buf, y: &Buf, n: usize| -> Result<Dispatch> {
             let height = df2_nax::height_for(gpu, n as u32);
             let x_fits = x.size >= u64::from(height) * u64::from(w.k) * 2;
-            if use_ksplit && x_fits && df2_nax::supported(gpu, w.canon, w.rows, w.k) {
+            if use_ksplit && n <= 32 && x_fits && df2_nax::supported(gpu, w.canon, w.rows, w.k) {
                 let splits = 8u32;
                 let pipe = df2_nax::pipe_mm(gpu, w.canon, height, splits, false, k(w.ci), k(w.pi), x, y, dummy)?;
                 let pc = df2_nax::PcDf2Nax::new(w.rows, n as u32, w.k, 0, 0);
@@ -488,6 +488,7 @@ impl Lanes {
             draft.push(("ffn_conv_proj", block(&[(&lw.w_ffn_conv_proj, &norm, &dynk)])?));
             draft.push(("conv_in", conv_in(lw.i_ffn_conv_base)?));
             if use_ksplit
+                && rows <= 32
                 && lw.w_gate.canon == lw.w_up.canon
                 && df2_nax::supported(gpu, lw.w_gate.canon, lw.w_gate.rows, lw.w_gate.k)
             {
@@ -536,6 +537,8 @@ impl Lanes {
         let fused_lm_topk = use_ksplit
             && !use_nax_q8_lm
             && w.topk_parts > 0
+            && top_k == 16
+            && n_lanes * (bs - 1) <= 32
             && df2_nax::supported(gpu, w.lm.canon, w.lm.rows, w.lm.k);
         if fused_lm_topk {
             let mut sel_and_pack = block(&[(&w.sel_h, &norm, &sel_h)])?;
@@ -768,7 +771,10 @@ impl Qwen4DFlash2Gpu {
         for (s, &(idx, max_k)) in pending.slot_to_job.iter().enumerate() {
             ensure!(idx < drafts.len(), "PendingLanesDraft job index {idx} out of bounds for {} drafts", drafts.len());
             let tree = active_trees[idx].take().context("duplicate job index in PendingLanesDraft")?;
-            jobs.push((s, &drafts[idx], max_k, tree));
+            let eff_k = max_k.min(drafts[idx].max_drafts);
+            if eff_k > 0 {
+                jobs.push((s, &drafts[idx], eff_k, tree));
+            }
         }
 
         // Choosing the drafts takes the CPU about 0.06 ms a lane. Threads save overlap on 3 lanes.

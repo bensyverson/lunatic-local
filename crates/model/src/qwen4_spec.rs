@@ -809,8 +809,12 @@ pub fn share_rows_calibrated(
             best_rows.copy_from_slice(&cur_rows);
         }
 
-        for (k_idx, &(p, lane)) in cands.iter().enumerate() {
-            expected += p;
+        for (k_idx, &(_, lane)) in cands.iter().enumerate() {
+            // Credit the actual next prefix row that `truncate(cur_rows[lane] + 1)` will keep, so
+            // non-monotonic `reach[lane]` never overstates expected tokens for a shorter prefix.
+            let next_p = reach[lane].get(cur_rows[lane] - 1).copied().unwrap_or(0.0);
+            let next_p = if next_p.is_finite() { next_p.clamp(0.0, 1.0) } else { 0.0 };
+            expected += next_p;
             cur_rows[lane] += 1;
             // Compute actual required pass width for `cur_rows` (a lane with <=4 rows only needs a 4-row slot).
             let eff_w: usize = cur_rows.iter().map(|&r| if r > 4 { 8 } else { 4 }).sum();
@@ -1185,5 +1189,30 @@ mod tests {
         // A huge 500 ms stall must be clamped and not blow up the cost table.
         c.observe_round(16, 3, 14, 3.0, 500.0);
         assert!(c.pass_base_ms[3] < before * 1.15, "stall must be damped: {before} -> {}", c.pass_base_ms[3]);
+    }
+
+    #[test]
+    fn share_rows_calibrated_respects_prefix_order_on_non_monotonic_reach() {
+        let costs = LanePassCosts::m5_pro_default();
+        // Row 4 (0.90) sits behind rows 2-3 (0.01, 0.01). Because `truncate(n)` keeps a prefix,
+        // `n = 3` only yields 1 + 0.90 + 0.01 = 1.91 expected tokens (0.0844 tok/ms), NOT 2.80!
+        // The true prefix optimum is `n = 5` (1 + 0.90 + 0.01 + 0.01 + 0.90 = 2.82 / 25.68 ms = 0.1098 tok/ms).
+        let non_mono = [0.90, 0.01, 0.01, 0.90];
+        let rows = share_rows_calibrated(&[&non_mono], &costs, 32, false);
+        assert_eq!(rows, vec![5], "must evaluate true prefix sum and pick n=5, got {rows:?}");
+    }
+
+    #[test]
+    fn verify_budget_fit_is_finite_under_extreme_inputs() {
+        let extreme = [
+            BudgetLabel { position: 0, feature: 1.0e30, accepted: true, cap: 1.0 },
+            BudgetLabel { position: 1, feature: -1.0e30, accepted: false, cap: 1.0 },
+            BudgetLabel { position: 2, feature: 0.0, accepted: true, cap: 0.0 },
+            BudgetLabel { position: 3, feature: 10.0, accepted: false, cap: 0.0 },
+            BudgetLabel { position: 6, feature: -10.0, accepted: true, cap: 0.5 },
+        ];
+        let fitted = VerifyBudget::fit(&extreme, Acceptance::PRIOR);
+        assert!(fitted.slope.is_finite(), "slope must be finite: {fitted:?}");
+        assert!(fitted.intercepts.iter().all(|x| x.is_finite()), "intercepts must be finite: {fitted:?}");
     }
 }

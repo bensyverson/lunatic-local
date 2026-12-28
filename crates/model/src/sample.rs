@@ -1757,4 +1757,40 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn sparse_tiles_edge_cases_match_dense() {
+        let tile_cols = 32usize;
+        let cfg_t = SampleCfg { temp: 0.7, top_k: 8, top_p: 0.9, min_p: 0.05 };
+        let cfg_g = SampleCfg::greedy();
+
+        // 1. Sentinel / OOB-only tiles, empty tiles, and all-nonfinite rows.
+        let stale = vec![999.0f32; 64];
+        let all_neginf = vec![f32::NEG_INFINITY; 64];
+        for tiles in [&[][..], &[u32::MAX], &[2, u32::MAX]] {
+            assert_eq!(target_distribution_sparse_tiles(&stale, tiles, tile_cols, 64, &cfg_t), (vec![], vec![]));
+            let mut r1 = Rng::new(9);
+            let mut r2 = r1.clone();
+            assert_eq!(sample_logits_sparse_tiles(&stale, tiles, tile_cols, 64, &cfg_t, &mut r1), sample(&all_neginf, &cfg_t, &mut r2));
+            assert_eq!(r1.0, r2.0);
+            assert_eq!(sample_logits_sparse_tiles(&stale, tiles, tile_cols, 64, &cfg_g, &mut r1), sample(&all_neginf, &cfg_g, &mut r2));
+        }
+
+        // 2. Tail tile past vocab (vocab = 33, tile 1 has only 1 valid element at index 32; indices 33..64 poisoned).
+        let mut stale_tail = vec![999.0f32; 64];
+        stale_tail[32] = 4.25;
+        let mut dense_tail = vec![f32::NEG_INFINITY; 33];
+        dense_tail[32] = 4.25;
+        assert_eq!(
+            target_distribution_sparse_tiles(&stale_tail, &[1, u32::MAX], tile_cols, 33, &cfg_t),
+            target_distribution(&dense_tail, &cfg_t)
+        );
+
+        // 3. `sort_survived_tiles` with >256 elements containing tile >= 16384 (bitset fallback) and duplicates.
+        let mut big: Vec<u32> = (0..300u32).rev().map(|i| if i == 0 { 20_000 } else { i % 150 }).collect();
+        let n = sort_survived_tiles(&mut big);
+        assert_eq!(n, 151);
+        assert!(big[..n].windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(big[n - 1], 20_000);
+    }
 }
