@@ -196,6 +196,18 @@ unsafe extern "C" {
         err_out: *mut c_char,
         err_cap: usize,
     ) -> i32;
+    fn lmtl_submit_runs_gated_start(
+        dev: *mut LmtlDevice,
+        pre_runs: *const LmtlRun,
+        n_pre: usize,
+        post_runs: *const LmtlRun,
+        n_post: usize,
+        out_gate_val: *mut u64,
+        out_ticket: *mut u64,
+        err_out: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+    fn lmtl_signal_gate(dev: *mut LmtlDevice, gate_val: u64);
     fn lmtl_submit_recorded_pair_async(
         dev: *mut LmtlDevice,
         rec_a: *mut LmtlRecorded,
@@ -1403,6 +1415,89 @@ impl Gpu {
         let mut tk = 0u64;
         self.submit_runs_impl(runs, Some(&mut tk))?;
         Ok(crate::GpuCmdTicket(tk))
+    }
+
+    /// Submit `pre` immediately on the GPU queue, queue a shared-event wait followed by `post` back-to-back
+    /// without draining the GPU between them, run `between` on the CPU while `pre` executes, signal the gate
+    /// event (always, even if `between` fails or panics), and wait for `post` to complete.
+    ///
+    /// Eliminates the Metal 4 inter-submission GPU drain bubble when overlapping CPU I/O (such as `PleTable`
+    /// NVMe `pread` gathers) with Layer-0 GPU execution.
+    pub fn submit_runs_gated<F, E>(&self, pre: &[Run], post: &[Run], between: F) -> Result<f64>
+    where
+        F: FnOnce() -> std::result::Result<(), E>,
+        E: Into<anyhow::Error>,
+    {
+        let has_pre = pre.iter().any(|r| r.count > 0);
+        let has_post = post.iter().any(|r| r.count > 0);
+        if !has_pre {
+            between().map_err(Into::into)?;
+            return self.submit_runs(post);
+        }
+        if !has_post {
+            let secs = self.submit_runs(pre)?;
+            between().map_err(Into::into)?;
+            return Ok(secs);
+        }
+        self.ensure_imports_resident("Metal")?;
+        let raw_pre: Vec<LmtlRun> = pre
+            .iter()
+            .map(|r| LmtlRun { rec: r.cmd.raw, first: r.first, count: r.count, barrier: r.barrier as u32 })
+            .collect();
+        let raw_post: Vec<LmtlRun> = post
+            .iter()
+            .map(|r| LmtlRun { rec: r.cmd.raw, first: r.first, count: r.count, barrier: r.barrier as u32 })
+            .collect();
+        let mut gate_val = 0u64;
+        let mut tk = 0u64;
+        let mut err = [0 as c_char; 1024];
+        let rc = unsafe {
+            lmtl_submit_runs_gated_start(
+                self.dev.raw,
+                raw_pre.as_ptr(),
+                raw_pre.len(),
+                raw_post.as_ptr(),
+                raw_post.len(),
+                &mut gate_val,
+                &mut tk,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            bail!("Metal submit_runs_gated_start failed: {}", err_from_buf(&err));
+        }
+        struct GateGuard<'a> {
+            gpu: &'a Gpu,
+            gate_val: u64,
+            ticket: u64,
+            signaled: bool,
+            drained: bool,
+        }
+        impl GateGuard<'_> {
+            fn signal(&mut self) {
+                if !self.signaled {
+                    unsafe { lmtl_signal_gate(self.gpu.dev.raw, self.gate_val) };
+                    self.signaled = true;
+                }
+            }
+        }
+        impl Drop for GateGuard<'_> {
+            fn drop(&mut self) {
+                self.signal();
+                if !self.drained {
+                    let _ = self.gpu.wait_cmd(crate::GpuCmdTicket(self.ticket));
+                    self.drained = true;
+                }
+            }
+        }
+        let mut guard = GateGuard { gpu: self, gate_val, ticket: tk, signaled: false, drained: false };
+        let between_res = between();
+        guard.signal();
+        let wait_res = self.wait_cmd(crate::GpuCmdTicket(tk));
+        guard.drained = true;
+        between_res.map_err(Into::into)?;
+        wait_res
     }
 
     pub fn wait_cmd(&self, ticket: crate::GpuCmdTicket) -> Result<f64> {

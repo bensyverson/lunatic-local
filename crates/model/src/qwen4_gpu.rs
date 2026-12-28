@@ -7738,13 +7738,12 @@ impl Qwen4Gpu {
 
         self.stage_res_and_frame(gpu, &padded, pos0, rmode, is_tree.then(|| tree_opt.unwrap()))?;
 
-        // Splitting the Metal 4 command buffer at layer 0 to overlap `PleTable` pread introduces a 1.5–4 ms
-        // inter-submission drain bubble while NVMe `pread` with the 32-thread pool averages ~0.4–0.6 ms/step;
-        // keep single-CB submission by default and allow opting into split-CB via `LUNATIC_ASYNC_PLE=1`.
+        // On macOS, `submit_runs_gated` chains Layer 0 -> `waitForEvent` -> Layers 1..39 back-to-back on the
+        // Metal queue with zero GPU drain bubble while CPU `PleTable` NVMe `pread`s complete in parallel.
+        // Only split when cold PLE `pread` prefetch is actually in flight; opt out via `LUNATIC_NO_ASYNC_PLE=1`.
         let allow_async_ple = cfg!(target_os = "macos")
             && self.ple_table.is_some()
             && self.moe_streamer.is_none()
-            && std::env::var("LUNATIC_ASYNC_PLE").ok().as_deref() == Some("1")
             && std::env::var("LUNATIC_NO_ASYNC_PLE").ok().as_deref() != Some("1");
         let has_split = allow_async_ple && self.l0_split_cmds(b_m, is_short, logits_key).is_some();
 
@@ -7769,12 +7768,45 @@ impl Qwen4Gpu {
             // Overlap Layer-0 GPU execution (`hc_attn + GDN + 40 routed experts`, which never touches `i_ple_emb`)
             // concurrently with CPU 32-thread `PleTable` NVMe `pread` gather + `i_ple_emb` upload when cold I/O is in flight!
             let all_rows = all_ple_rows.as_ref().unwrap();
-            #[allow(unused_unsafe)]
-            let tk_l0 = unsafe { gpu.submit_recorded_async(&self.l0_split_cmds(b_m, is_short, logits_key).unwrap().0) }?;
-            self.gather_and_upload_ple(gpu, all_rows, b_m, n)?;
-            let s_l0 = gpu.wait_cmd(tk_l0)?;
-            let s_rest = gpu.submit_recorded(&self.l0_split_cmds(b_m, is_short, logits_key).unwrap().1)?;
-            s_l0 + s_rest
+            #[cfg(target_os = "macos")]
+            {
+                let pe_dim = self.cfg.ple_emb_dim() as usize;
+                let i_ple_emb = self.i_ple_emb;
+                let keep = &self.keep;
+                let ple_table = &mut self.ple_table;
+                let scratch_ple_in = &mut self.scratch_ple_in;
+                let ple_io_secs = &mut self.ple_io_secs;
+                let split_pair = if let Some(k) = logits_key {
+                    self.cmd_verify_logits[&k].split.as_ref()
+                } else {
+                    let s = self.cmd_verify_l0_split_short.get(b_m).filter(|_| is_short).and_then(Option::as_ref);
+                    s.or_else(|| self.cmd_verify_l0_split.get(b_m).and_then(Option::as_ref))
+                }
+                .unwrap();
+                let (l0_cmd, rest_cmd) = (&split_pair.0, &split_pair.1);
+                gpu.submit_runs_gated(&[vk::Run::whole(l0_cmd)], &[vk::Run::whole(rest_cmd)], || -> Result<()> {
+                    if let Some(ple) = ple_table.as_mut() {
+                        let t_ple = std::time::Instant::now();
+                        scratch_ple_in.resize(b_m * pe_dim, 0.0);
+                        ple.gather_into(all_rows, &mut scratch_ple_in[..n * pe_dim])?;
+                        for pad_i in n..b_m {
+                            scratch_ple_in.copy_within((n - 1) * pe_dim..n * pe_dim, pad_i * pe_dim);
+                        }
+                        *ple_io_secs += t_ple.elapsed().as_secs_f64();
+                        gpu.write_buf(&keep[i_ple_emb], bytemuck::cast_slice(scratch_ple_in))?;
+                    }
+                    Ok(())
+                })?
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                #[allow(unused_unsafe)]
+                let tk_l0 = unsafe { gpu.submit_recorded_async(&self.l0_split_cmds(b_m, is_short, logits_key).unwrap().0) }?;
+                self.gather_and_upload_ple(gpu, all_rows, b_m, n)?;
+                let s_l0 = gpu.wait_cmd(tk_l0)?;
+                let s_rest = gpu.submit_recorded(&self.l0_split_cmds(b_m, is_short, logits_key).unwrap().1)?;
+                s_l0 + s_rest
+            }
         } else {
             if let Some(ref all_rows) = all_ple_rows {
                 self.gather_and_upload_ple(gpu, all_rows, b_m, n)?;

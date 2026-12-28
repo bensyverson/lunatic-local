@@ -2450,60 +2450,45 @@ impl Qwen4Gpu {
         }
 
         let pass_idx = pass_width / 4 - 1;
-        let allow_ple_overlap = self.ple_table.is_some();
+        let allow_ple_overlap = self.ple_table.as_ref().is_some_and(|p| p.has_prefetch_in_flight())
+            && std::env::var("LUNATIC_NO_ASYNC_PLE").ok().as_deref() != Some("1");
         let (pre_segs, post_segs) = {
             let pass = &self.lanes.as_ref().unwrap().passes[pass_idx];
             pass_segments(&pass.cuts, pass.cmd.n_steps(), if allow_ple_overlap { pass.pre_ple } else { None })
         };
-        let tk_pre = if !pre_segs.is_empty() {
+        let dim = self.cfg.ple_emb_dim() as usize;
+        let i_ple_emb = self.i_ple_emb;
+        let keep = &self.keep;
+        let ple_table = &mut self.ple_table;
+        let scratch_ple_in = &mut self.scratch_ple_in;
+        let ple_io_secs = &mut self.ple_io_secs;
+        let secs = {
             let l = self.lanes.as_ref().unwrap();
             let pass = &l.passes[pass_idx];
             let recs: Vec<&Recording> = parts.iter().zip(&kinds).map(|(p, key)| &l.recordings[p.lane][key]).collect();
             let runs_pre = build_runs_from_segs(pass, &recs, &pre_segs);
-            Some(gpu.submit_runs_async(&runs_pre)?)
-        } else {
-            None
-        };
-
-        if self.ple_table.is_some() {
-            let ple_res: Result<()> = (|| {
-                let t_ple = Instant::now();
-                let dim = self.cfg.ple_emb_dim() as usize;
-                let n: usize = parts.iter().map(|p| p.tree.tokens.len()).sum();
-                self.scratch_ple_in.resize(n * dim, 0.0);
-                self.ple_table.as_mut().unwrap().gather_into(&ple_rows, &mut self.scratch_ple_in)?;
-                let mut at = 0;
-                for p in parts {
-                    let len = p.tree.tokens.len() * dim;
-                    gpu.write_buf_at(&self.keep[self.i_ple_emb], (p.first * dim * 4) as u64, bytemuck::cast_slice(&self.scratch_ple_in[at..at + len]))?;
-                    at += len;
-                }
-                self.ple_io_secs += t_ple.elapsed().as_secs_f64();
-                Ok(())
-            })();
-            if let Err(e) = ple_res {
-                if let Some(tk) = tk_pre {
-                    let _ = gpu.wait_cmd(tk);
-                }
-                return Err(e);
-            }
-        }
-
-        let (secs_pre, secs_post) = {
-            let l = self.lanes.as_ref().unwrap();
-            let pass = &l.passes[pass_idx];
-            let recs: Vec<&Recording> = parts.iter().zip(&kinds).map(|(p, key)| &l.recordings[p.lane][key]).collect();
             let runs_post = build_runs_from_segs(pass, &recs, &post_segs);
-            // Wait for `tk_pre` before `submit_runs(&runs_post)`: on Metal, `lmtl_submit_runs` implicitly drains
-            // any in-flight command buffer and discards its elapsed time before encoding `runs_post`, which would
-            // make a trailing `wait_cmd(tk)` always return `0.0`.
-            let secs_pre = match tk_pre {
-                Some(tk) => gpu.wait_cmd(tk)?,
-                None => 0.0,
-            };
-            (secs_pre, gpu.submit_runs(&runs_post)?)
+            gpu.submit_runs_gated(&runs_pre, &runs_post, || -> Result<()> {
+                if let Some(ple) = ple_table.as_mut() {
+                    let t_ple = Instant::now();
+                    let n: usize = parts.iter().map(|p| p.tree.tokens.len()).sum();
+                    scratch_ple_in.resize(n * dim, 0.0);
+                    ple.gather_into(&ple_rows, scratch_ple_in)?;
+                    let mut at = 0;
+                    for p in parts {
+                        let len = p.tree.tokens.len() * dim;
+                        gpu.write_buf_at(
+                            &keep[i_ple_emb],
+                            (p.first * dim * 4) as u64,
+                            bytemuck::cast_slice(&scratch_ple_in[at..at + len]),
+                        )?;
+                        at += len;
+                    }
+                    *ple_io_secs += t_ple.elapsed().as_secs_f64();
+                }
+                Ok(())
+            })?
         };
-        let secs = secs_pre + secs_post;
         let totals = &mut self.lanes.as_mut().unwrap().totals;
         totals.pass_gpu_secs += secs;
         totals.pass_secs += t0.elapsed().as_secs_f64();
