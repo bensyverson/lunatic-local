@@ -317,7 +317,9 @@ pub(super) fn qsa_state_steps(
     }
 
     // Split-K (SK=8) GQA-8 XMX Decode Attention (8x less KV reads + 32x fewer barriers!) + Reduce/Gate/Quant!
-    if (gpu.coopmat.supported && gpu.coopmat.f16_m == 8) || (s.hd == 256 && use_qsa_wave32(gpu)) {
+    // Under `QWEN4_EXACT_VERIFY=1` (`s.exact`), fall back to `QSA_OP_ATTN_GATE_Q` which skips non-ancestor tree slots
+    // in sequential order and matches M=1 reduction order bit-for-bit.
+    if !s.exact && ((gpu.coopmat.supported && gpu.coopmat.f16_m == 8) || (s.hd == 256 && use_qsa_wave32(gpu))) {
         let p_dec0 = if s.nax(gpu, m) && s.nh == 8 * s.nkv && s.hd == 256 {
             kernels::qwen4::pipe_q4_qsa_dec_nax_m(gpu, m, s.kv_fmt, b.q_buf, b.kv, b.idx_sel, b.part_o, b.part_ml, b.frame)?
         } else {

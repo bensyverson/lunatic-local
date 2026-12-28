@@ -62,6 +62,22 @@ expansion math (including NaN scale 0x7Fu handling) for the Qwen4 QSA KV cache.
 Source file:
   runtime/metal/kernels/common/kv_nvfp4.h
 
+crates/vk/metal_shaders/qwen4_df2_nax.metal adapts Splash 1.9.2 (commit
+9b9c018, Apache-2.0) NAX matmul lane layout, K-split GGUF matrix tiles, and
+split-K draft ring attention to this project's DFlash-2 weight layout, fused
+Gate+Up+SwiGLU, and fused shortlist LM-head Top-16. Source files, under
+runtime/metal/kernels:
+  common/matmul_lanes.h
+  common/gguf_matrix_tile.h
+  decode/linear_gguf_matrix.metal
+  decode/draft.metal
+
+crates/model/src/qwen4_spec.rs adapts Splash 1.9.2 (commit 9b9c018, Apache-2.0)
+online MAP logistic acceptance calibration (`VerifyBudget`) and calibrated
+expected-token budgeting. Source files:
+  runtime/model/VerifyBudget.hpp
+  runtime/model/VerifyBudget.cpp
+
 --------------------------------------------------------------------------------
 llama.cpp / ggml (https://github.com/ggml-org/llama.cpp)
 
