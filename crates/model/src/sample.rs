@@ -832,6 +832,9 @@ impl RelaxThinkCfg {
         think_close: Option<u32>,
     ) -> Option<Self> {
         let (open, close) = (think_open?, think_close?);
+        if open == close {
+            return None;
+        }
         let s = raw_alpha?.trim();
         if s.is_empty()
             || s.eq_ignore_ascii_case("0")
@@ -841,18 +844,31 @@ impl RelaxThinkCfg {
             return None;
         }
         let alpha: f32 = s.parse().ok()?;
-        if !(alpha > 0.0 && alpha <= 1.0 && alpha.is_finite()) {
-            return None;
-        }
         let pmax_tau: f32 = raw_pmax
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|&v| v > 0.0 && v <= 1.0 && v.is_finite())
             .unwrap_or(0.75);
-        Some(Self { alpha, pmax_tau, think_open: open, think_close: close })
+        let cfg = Self { alpha, pmax_tau, think_open: open, think_close: close };
+        cfg.is_valid().then_some(cfg)
+    }
+
+    /// True when thresholds are finite in `(0, 1]` and `<think>` / `</think>` IDs are distinct.
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.alpha > 0.0
+            && self.alpha <= 1.0
+            && self.alpha.is_finite()
+            && self.pmax_tau > 0.0
+            && self.pmax_tau <= 1.0
+            && self.pmax_tau.is_finite()
+            && self.think_open != self.think_close
     }
 
     #[inline]
     pub fn advance(&self, in_think: bool, tok: u32) -> bool {
+        if !self.is_valid() {
+            return false;
+        }
         if tok == self.think_open {
             true
         } else if tok == self.think_close {
@@ -862,11 +878,24 @@ impl RelaxThinkCfg {
         }
     }
 
-    /// True if a greedy verify pass needs top-K logits for relaxed verification (already in `<think>`,
-    /// or a draft token in `tokens` could open `<think>` mid-tree).
+    /// Determine whether `history` followed by `next` ends inside an unclosed `<think>` span.
+    #[inline]
+    pub fn state_after(&self, history: &[u32], next: u32) -> bool {
+        if !self.is_valid() {
+            return false;
+        }
+        let s = think_state_from_tokens(history, Some(self.think_open), Some(self.think_close));
+        self.advance(s, next)
+    }
+
+    /// True if a greedy verify pass needs top-K logits for relaxed verification: there is at least one
+    /// draft child (`tokens.len() > 1`) and either we are already in `<think>`, or an interior draft node
+    /// (`tokens[1..tokens.len() - 1]`) could open `<think>` mid-tree before a child is verified.
     #[inline]
     pub fn needs_logits(&self, in_think: bool, tokens: &[u32]) -> bool {
-        in_think || tokens.contains(&self.think_open)
+        self.is_valid()
+            && tokens.len() > 1
+            && (in_think || tokens[1..tokens.len() - 1].contains(&self.think_open))
     }
 }
 
@@ -875,6 +904,9 @@ pub fn think_state_from_tokens(tokens: &[u32], think_open: Option<u32>, think_cl
     let (Some(open), Some(close)) = (think_open, think_close) else {
         return false;
     };
+    if open == close {
+        return false;
+    }
     let mut in_think = false;
     for &t in tokens {
         if t == open {
@@ -892,6 +924,7 @@ fn has_child(tokens: &[u32], parents: Option<&[u8]>, node: usize) -> bool {
 
 /// Check if any child of `node` qualifies for `<think>`-only entropy-adaptive relaxed acceptance:
 /// `p_max < relax.pmax_tau` AND `p_target(child) >= relax.alpha * p_max`.
+/// Never relax-accepts `</think>` (`relax.think_close`), zero-probability tokens, or invalid configs.
 /// When multiple children qualify, picks the highest-probability child.
 fn try_relax_accept(
     tokens: &[u32],
@@ -901,29 +934,45 @@ fn try_relax_accept(
     p_probs: &[f32],
     relax: RelaxThinkCfg,
 ) -> Option<usize> {
-    let p_max = p_probs
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .fold(0.0f32, f32::max);
-    if p_max <= 0.0 || p_max >= relax.pmax_tau {
+    if !relax.is_valid() {
         return None;
     }
-    let thresh = relax.alpha * p_max;
-    let mut best: Option<(usize, f32)> = None;
+    let mut p_sum = 0.0f64;
+    let mut p_max = 0.0f64;
+    for &v in p_probs {
+        if v.is_finite() && v > 0.0 {
+            let vf = f64::from(v);
+            p_sum += vf;
+            if vf > p_max {
+                p_max = vf;
+            }
+        }
+    }
+    if !(p_sum > 0.0 && p_max > 0.0) {
+        return None;
+    }
+    let p_max_norm = p_max / p_sum;
+    if !(p_max_norm < f64::from(relax.pmax_tau)) {
+        return None;
+    }
+    let thresh = f64::from(relax.alpha) * p_max;
+    let mut best: Option<(usize, f64)> = None;
     for c in node + 1..tokens.len() {
         let par = parents.map_or(c - 1, |p| usize::from(p[c]));
         if par != node {
             continue;
         }
         let c_tok = tokens[c];
-        let p_c: f32 = p_ids
+        if c_tok == relax.think_close {
+            continue;
+        }
+        let p_c: f64 = p_ids
             .iter()
             .zip(p_probs)
-            .filter(|&(&id, _)| id == c_tok)
-            .map(|(_, &v)| v)
+            .filter(|&(&id, &v)| id == c_tok && v.is_finite() && v > 0.0)
+            .map(|(_, &v)| f64::from(v))
             .sum();
-        if p_c >= thresh && best.is_none_or(|(_, bp)| p_c > bp) {
+        if p_c > 0.0 && p_c >= thresh && best.is_none_or(|(_, bp)| p_c > bp) {
             best = Some((c, p_c));
         }
     }
@@ -2144,5 +2193,169 @@ mod tests {
             .unwrap();
             assert_eq!(path, vec![1], "sampled spec_reject inside <think> must relax-accept qualifying draft");
         }
+    }
+
+    #[test]
+    fn relax_think_never_relaxes_think_close() {
+        const THINK_O: u32 = 248_068;
+        const THINK_C: u32 = 248_069;
+        let relax = RelaxThinkCfg { alpha: 0.25, pmax_tau: 0.75, think_open: THINK_O, think_close: THINK_C };
+
+        // Inside <think>, draft child `</think>` with p=0.20 (while argmax tok 0 has p=0.50)
+        // must NOT be prematurely relax-accepted; only strict target selection may close `<think>`.
+        let dist_with_close = (vec![0u32, THINK_C, 2], vec![0.50f32, 0.20, 0.30]);
+        let (path, bonus) = verify_draft_tree_relaxed(
+            &[99, THINK_C],
+            None,
+            None,
+            true,
+            None,
+            Some(relax),
+            true,
+            |_| Ok(0),
+            |_, _| Ok(dist_with_close.clone()),
+        )
+        .unwrap();
+        assert!(path.is_empty() && bonus == 0, "must never relax-accept </think>, got path={path:?} bonus={bonus}");
+    }
+
+    #[test]
+    fn relax_think_rejects_invalid_cfg_and_out_of_vocab() {
+        const THINK_O: u32 = 248_068;
+        const THINK_C: u32 = 248_069;
+        let low_conf = (vec![0u32, 1, 2], vec![0.50f32, 0.30, 0.20]);
+        let high_conf = (vec![0u32, 1], vec![0.99f32, 0.01]);
+
+        let bad_alpha_zero = RelaxThinkCfg { alpha: 0.0, pmax_tau: 0.75, think_open: THINK_O, think_close: THINK_C };
+        let (path, bonus) = verify_draft_tree_relaxed(
+            &[99, 999_999],
+            None,
+            None,
+            true,
+            None,
+            Some(bad_alpha_zero),
+            true,
+            |_| Ok(0),
+            |_, _| Ok(low_conf.clone()),
+        )
+        .unwrap();
+        assert!(path.is_empty() && bonus == 0, "alpha=0 must not accept out-of-vocab token, got path={path:?}");
+
+        let bad_nan_tau = RelaxThinkCfg { alpha: 0.25, pmax_tau: f32::NAN, think_open: THINK_O, think_close: THINK_C };
+        let (path, bonus) = verify_draft_tree_relaxed(
+            &[99, 1],
+            None,
+            None,
+            true,
+            None,
+            Some(bad_nan_tau),
+            true,
+            |_| Ok(0),
+            |_, _| Ok(high_conf.clone()),
+        )
+        .unwrap();
+        assert!(path.is_empty() && bonus == 0, "NaN pmax_tau must not bypass p_max gate, got path={path:?}");
+
+        assert_eq!(RelaxThinkCfg::parse_env(Some("0.25"), None, Some(10), Some(10)), None);
+        assert!(!think_state_from_tokens(&[1, 10, 2], Some(10), Some(10)));
+    }
+
+    #[test]
+    fn relax_think_normalizes_target_probs() {
+        const THINK_O: u32 = 248_068;
+        const THINK_C: u32 = 248_069;
+        let relax = RelaxThinkCfg { alpha: 0.25, pmax_tau: 0.75, think_open: THINK_O, think_close: THINK_C };
+
+        // Unnormalized target_dist with true p_max = 0.25 / 0.32 = 0.78125 >= 0.75 (while 0.07 >= 0.25 * 0.25)
+        // must NOT relax because the true normalized p_max exceeds pmax_tau.
+        let unnorm_high = (vec![0u32, 1], vec![0.25f32, 0.07]);
+        let (path, bonus) = verify_draft_tree_relaxed(
+            &[99, 1],
+            None,
+            None,
+            true,
+            None,
+            Some(relax),
+            true,
+            |_| Ok(0),
+            |_, _| Ok(unnorm_high.clone()),
+        )
+        .unwrap();
+        assert!(path.is_empty() && bonus == 0, "unnormalized high-confidence dist (true p_max=0.781) must stay strict, got path={path:?}");
+    }
+
+    #[test]
+    fn relax_think_needs_logits_skips_anchor_only_and_leaf_think_open() {
+        const THINK_O: u32 = 248_068;
+        const THINK_C: u32 = 248_069;
+        let relax = RelaxThinkCfg { alpha: 0.25, pmax_tau: 0.75, think_open: THINK_O, think_close: THINK_C };
+
+        assert!(!relax.needs_logits(true, &[99]), "anchor-only tree has no drafts to relax");
+        assert!(!relax.needs_logits(false, &[99, THINK_O]), "leaf <think> has no child to relax");
+        assert!(!relax.needs_logits(false, &[THINK_O, 1]), "root token does not flip in_think");
+        assert!(relax.needs_logits(false, &[99, THINK_O, 1]));
+        assert!(relax.needs_logits(true, &[99, 1]));
+    }
+
+    #[test]
+    fn relax_think_preserves_rng_and_strict_parity_outside_think_and_above_tau() {
+        const THINK_O: u32 = 248_068;
+        const THINK_C: u32 = 248_069;
+        let relax = RelaxThinkCfg { alpha: 0.25, pmax_tau: 0.75, think_open: THINK_O, think_close: THINK_C };
+        let cfg = SampleCfg { temp: 1.0, top_k: 40, top_p: 1.0, min_p: 0.0 };
+        let low_conf = (vec![0u32, 1, 2, 3], vec![0.50f32, 0.30, 0.15, 0.05]);
+        let high_conf = (vec![0u32, 1, 2], vec![0.80f32, 0.15, 0.05]);
+        let q_prop = NodeProposal { ids: vec![1, 2], probs: vec![0.6, 0.4] };
+        let props = [q_prop.clone(), q_prop.clone(), q_prop];
+        let is_det = [false, false, false];
+        let tokens = [99u32, 1, 2];
+        let parents = [0u8, 0, 0];
+
+        // Outside <think> (in_think=false) AND inside <think> with p_max >= pmax_tau:
+        // both spec_reject and naive sampled paths must be bit-for-bit identical (path, bonus, AND rng) to relax=None.
+        for (in_think, dist) in [(false, &low_conf), (true, &high_conf)] {
+            for spec_reject in [false, true] {
+                for seed in 1u64..=32 {
+                    let mut rng_a = Rng::new(seed);
+                    let mut rng_b = Rng::new(seed);
+                    let a = verify_draft_tree(
+                        &tokens,
+                        Some(&parents),
+                        Some((&props, &is_det)),
+                        spec_reject,
+                        Some((&cfg, &mut rng_a)),
+                        |_| Ok(0),
+                        |_, _| Ok(dist.clone()),
+                    )
+                    .unwrap();
+                    let b = verify_draft_tree_relaxed(
+                        &tokens,
+                        Some(&parents),
+                        Some((&props, &is_det)),
+                        spec_reject,
+                        Some((&cfg, &mut rng_b)),
+                        Some(relax),
+                        in_think,
+                        |_| Ok(0),
+                        |_, _| Ok(dist.clone()),
+                    )
+                    .unwrap();
+                    assert_eq!(a, b, "parity mismatch (in_think={in_think}, spec_reject={spec_reject}, seed={seed})");
+                    assert_eq!(rng_a.next_u64(), rng_b.next_u64(), "RNG diverged (in_think={in_think}, spec_reject={spec_reject}, seed={seed})");
+                }
+            }
+        }
+
+        // state_after & parse_env edge cases (NaN, inf, negative, >1.0, pmax fallback).
+        assert_eq!(RelaxThinkCfg::parse_env(Some("NaN"), None, Some(10), Some(11)), None);
+        assert_eq!(RelaxThinkCfg::parse_env(Some("inf"), None, Some(10), Some(11)), None);
+        assert_eq!(RelaxThinkCfg::parse_env(Some("-0.25"), None, Some(10), Some(11)), None);
+        assert_eq!(RelaxThinkCfg::parse_env(Some("0.0"), None, Some(10), Some(11)), None);
+        let fb = RelaxThinkCfg::parse_env(Some("0.25"), Some("NaN"), Some(10), Some(11)).unwrap();
+        assert!((fb.pmax_tau - 0.75).abs() < 1e-6);
+        assert!(relax.state_after(&[1, THINK_O], 2));
+        assert!(!relax.state_after(&[1, THINK_O], THINK_C));
+        assert!(relax.state_after(&[1, 2], THINK_O));
+        assert!(!relax.state_after(&[1, THINK_O, THINK_C], 2));
     }
 }

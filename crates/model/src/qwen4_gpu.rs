@@ -18,8 +18,8 @@ use crate::qwen4_prefill::{pf_ncap_for, safe_idx_ring_chunk, Qwen4Prefill, PF_CH
 use crate::qwen4_spec::{self, CostTable, DraftPolicy, LookupAcceptance, LookupAgreement, Phase, StepCosts, VerifyBudget};
 use crate::sample::{
     sample as sample_logits, sample_logits_sparse_tiles, sort_survived_tiles, target_distribution,
-    target_distribution_sparse_tiles, think_state_from_tokens, verify_draft_tree_relaxed, RelaxThinkCfg, Rng,
-    SampleCfg, RELAX_THINK_GREEDY_CFG,
+    target_distribution_sparse_tiles, verify_draft_tree_relaxed, RelaxThinkCfg, Rng, SampleCfg,
+    RELAX_THINK_GREEDY_CFG,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use gguf::Gguf;
@@ -10504,9 +10504,11 @@ impl Qwen4Gpu {
         self.relax_think
     }
 
-    /// Override opt-in `<think>`-only relaxed verification configuration (`None` disables).
+    /// Override opt-in `<think>`-only relaxed verification configuration (`None` or invalid disables).
     pub fn set_relax_think(&mut self, cfg: Option<RelaxThinkCfg>) {
-        self.relax_think = cfg;
+        self.relax_think = cfg.filter(RelaxThinkCfg::is_valid);
+        #[cfg(target_os = "macos")]
+        self.sync_lane_relax_think();
     }
 
     /// Unified Apple Silicon / Vulkan speculative generation combining:
@@ -10550,7 +10552,7 @@ impl Qwen4Gpu {
             return self.generate_stream(gpu, prompt, max_new, sample, sink);
         }
         // Pure greedy MTP with no `prediction` or `shadow_views` uses the leanest dedicated `fused_k1` loop directly.
-        if use_mtp && greedy && !has_pred_or_shadow {
+        if use_mtp && greedy && !has_pred_or_shadow && self.relax_think.is_none() {
             return self.generate_stream_mtp(gpu, prompt, max_new, n_draft, sink);
         }
 
@@ -10638,10 +10640,7 @@ impl Qwen4Gpu {
         );
         let mtp_k_cap = n_draft.min(self.batch_m - 1);
         let mut cur_pos = pos0 + prompt.len() as u32;
-        let mut in_think = think_state_from_tokens(&self.tok_hist, self.think_open_id, self.think_close_id);
-        if let Some(rc) = self.relax_think {
-            in_think = rc.advance(in_think, cur_tok);
-        }
+        let mut in_think = self.relax_think.is_some_and(|rc| rc.state_after(&self.tok_hist, cur_tok));
         let mut burst_full_streak: u32 = 0;
         let mut wide_strikes: u8 = 0;
         let verify_all_rows = matches!(

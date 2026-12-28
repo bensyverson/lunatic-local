@@ -886,10 +886,7 @@ impl Qwen4Gpu {
         } else {
             policy.set_acceptance(crate::qwen4_spec::Acceptance::LEGACY);
         }
-        let mut in_think = think_state_from_tokens(&toks, self.think_open_id, self.think_close_id);
-        if let Some(rc) = self.relax_think {
-            in_think = rc.advance(in_think, first);
-        }
+        let in_think = self.relax_think.is_some_and(|rc| rc.state_after(&toks, first));
         let state = Lane {
             bank,
             next: first,
@@ -1723,8 +1720,6 @@ impl Qwen4Gpu {
         }
         let step_costs = self.step_costs;
         let spec_reject = self.spec_reject;
-        let think_open_id = self.think_open_id;
-        let think_close_id = self.think_close_id;
         let relax_think = self.relax_think;
         let acc_greedy = self.verify_budget.acceptance(false);
         let acc_sampled = self.verify_budget.acceptance(true);
@@ -1747,10 +1742,7 @@ impl Qwen4Gpu {
             } else {
                 policy.set_acceptance(crate::qwen4_spec::Acceptance::LEGACY);
             }
-            let mut in_think = think_state_from_tokens(&d.toks, think_open_id, think_close_id);
-            if let Some(rc) = relax_think {
-                in_think = rc.advance(in_think, d.first);
-            }
+            let in_think = relax_think.is_some_and(|rc| rc.state_after(&d.toks, d.first));
             let state = Lane {
                 bank: d.bank,
                 next: d.first,
@@ -1829,11 +1821,16 @@ impl Qwen4Gpu {
         };
         let (mut trees, bursts, drafted) = self.draft_for_lanes(gpu, &running)?;
         let verify_all = std::env::var("LUNATIC_VERIFY_ROWS").is_ok_and(|v| v == "all");
-        let any_sampled = {
+        let cost_idx = {
             let l = self.lanes.as_ref().unwrap();
-            running.iter().any(|&i| l.lanes[i].as_ref().unwrap().sample.is_some())
+            lanes_pass_cost_idx(
+                self.relax_think,
+                running.iter().zip(&trees).map(|(&i, t)| {
+                    let lane = l.lanes[i].as_ref().unwrap();
+                    (lane.sample.is_some(), lane.in_think, t.tokens.as_slice())
+                }),
+            )
         };
-        let cost_idx = usize::from(any_sampled);
         let reach: Vec<&[f32]> = trees.iter().map(|t| &t.cum_probs[1..]).collect();
         let rows = share_rows_calibrated(&reach, &self.lanes.as_ref().unwrap().pass_costs[cost_idx], PASS_ROWS, verify_all);
         trees.iter_mut().zip(&rows).for_each(|(t, &n)| t.truncate(n));
@@ -1854,12 +1851,22 @@ impl Qwen4Gpu {
             .collect();
         let pass_width = first;
         let active_rows: usize = parts.iter().map(|p| p.tree.tokens.len()).sum();
+        let obs_cost_idx = {
+            let l = self.lanes.as_ref().unwrap();
+            lanes_pass_cost_idx(
+                self.relax_think,
+                parts.iter().map(|p| {
+                    let lane = l.lanes[p.lane].as_ref().unwrap();
+                    (lane.sample.is_some(), lane.in_think, p.tree.tokens.as_slice())
+                }),
+            )
+        };
         self.pass_for_lanes(gpu, &parts, false)?;
         if self.cfg.vocab_size >= 4096 && std::env::var_os("LUNATIC_SPEC_COSTS").is_none() {
             let l = self.lanes.as_mut().unwrap();
             let draft_ms = ((l.totals.draft_secs - draft_before) * 1e3) as f32;
             let pass_ms = ((l.totals.pass_secs - pass_before) * 1e3) as f32;
-            l.pass_costs[cost_idx].observe_round(pass_width, running.len(), active_rows, draft_ms, pass_ms);
+            l.pass_costs[obs_cost_idx].observe_round(pass_width, running.len(), active_rows, draft_ms, pass_ms);
         }
 
         // Follow the target through each lane's drafts.
@@ -2678,6 +2685,15 @@ impl Qwen4Gpu {
         }
     }
 
+    /// Recompute already-running lanes' `in_think` state after [`Self::set_relax_think`] changes.
+    pub(super) fn sync_lane_relax_think(&mut self) {
+        let Some(l) = self.lanes.as_mut() else { return };
+        let relax_think = self.relax_think;
+        for lane in l.lanes.iter_mut().flatten() {
+            lane.in_think = relax_think.is_some_and(|rc| rc.state_after(&lane.toks, lane.next));
+        }
+    }
+
     /// Profile a realistic multi-lane `W=16` `pass_for_lanes` on GPU after `warmup_rounds` real rounds:
     /// - Full GPU pass time for `[6,5,5]` and `[8,4,4]` (`most=40` sampled vs `most=1` greedy),
     /// - Exact 40-layer per-layer `mm_moe_gu` / `mm_moe_dn` timing + unique active-expert tile counts,
@@ -3219,6 +3235,19 @@ fn write_pending_path_frame(path: Option<u64>, frame: &mut [u32; 24]) {
     frame[15] = (pack >> 32) as u32;
 }
 
+/// Cost bucket index (`0 = greedy argmax`, `1 = ranked/full logits`) for a multi-lane verify pass.
+/// Matches `pass_for_lanes` so greedy `<think>`-relaxed passes that request top-64 logits plan and
+/// observe against the logits cost bucket without polluting the greedy argmax-only bucket.
+fn lanes_pass_cost_idx<'a>(
+    relax_think: Option<RelaxThinkCfg>,
+    lanes: impl IntoIterator<Item = (bool, bool, &'a [u32])>,
+) -> usize {
+    let any_logits = lanes.into_iter().any(|(sampled, in_think, tokens)| {
+        sampled || relax_think.is_some_and(|rc| rc.needs_logits(in_think, tokens))
+    });
+    usize::from(any_logits)
+}
+
 fn sync_sampled_lane_policy(
     policy: &mut DraftPolicy,
     is_sampled: bool,
@@ -3479,5 +3508,29 @@ mod tests {
         assert_eq!(layer_idx, 12);
         assert_eq!(tiles, 50);
         assert!((mean - 50.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lanes_pass_cost_idx_routes_greedy_relax_logits_to_logits_bucket() {
+        use super::lanes_pass_cost_idx;
+        use crate::sample::RelaxThinkCfg;
+
+        const THINK_O: u32 = 248_068;
+        const THINK_C: u32 = 248_069;
+        let relax = RelaxThinkCfg { alpha: 0.25, pmax_tau: 0.75, think_open: THINK_O, think_close: THINK_C };
+
+        // Default (relax_think = None): strictly matches sampled vs greedy.
+        assert_eq!(lanes_pass_cost_idx(None, [(false, true, &[1u32, 2][..])]), 0);
+        assert_eq!(lanes_pass_cost_idx(None, [(true, false, &[1u32, 2][..])]), 1);
+
+        // Greedy inside <think> with drafts requests top-64 ranked logits -> bucket 1 (not greedy argmax bucket 0).
+        assert_eq!(lanes_pass_cost_idx(Some(relax), [(false, true, &[1u32, 2][..])]), 1);
+        // Greedy outside <think> with no interior <think> -> stays on argmax bucket 0.
+        assert_eq!(lanes_pass_cost_idx(Some(relax), [(false, false, &[1u32, 2, 3][..])]), 0);
+        // Greedy inside <think> with anchor-only tree (no drafts) -> stays on argmax bucket 0.
+        assert_eq!(lanes_pass_cost_idx(Some(relax), [(false, true, &[1u32][..])]), 0);
+        // Greedy mid-tree <think> with child -> bucket 1; if truncated so <think> is leaf -> bucket 0.
+        assert_eq!(lanes_pass_cost_idx(Some(relax), [(false, false, &[1u32, THINK_O, 2][..])]), 1);
+        assert_eq!(lanes_pass_cost_idx(Some(relax), [(false, false, &[1u32, THINK_O][..])]), 0);
     }
 }
