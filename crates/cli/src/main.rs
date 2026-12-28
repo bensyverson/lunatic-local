@@ -660,10 +660,13 @@ fn main() -> Result<()> {
             let slots = flag("--slots", 1) as u32;
             let tp = flag("--tp", 1).max(1) as u32;
             let hidden = g.meta.get_u32(&format!("{arch}.embedding_length")).unwrap_or(0);
-            let (limit_gib, is_cuda) = {
+            let (limit_gib, is_cuda, apple_family) = {
+                #[allow(unused_mut)]
                 let mut detected: Option<f64> = None;
                 #[allow(unused_mut)]
                 let mut cuda_ok = false;
+                #[allow(unused_mut)]
+                let mut apple_family: Option<u32> = None;
                 #[cfg(feature = "cuda")]
                 {
                     if let Ok(dev) = cuda::runtime::Device::get(0) {
@@ -680,12 +683,18 @@ fn main() -> Result<()> {
                 }
                 #[cfg(feature = "vulkan")]
                 if detected.is_none() {
-                    detected = vk::Gpu::new()
-                        .ok()
-                        .map(|gpu| gpu.device_local_heap_bytes() as f64 / (1u64 << 30) as f64)
-                        .filter(|&v| v > 1.0);
+                    if let Ok(gpu) = vk::Gpu::new() {
+                        let gib = gpu.device_local_heap_bytes() as f64 / (1u64 << 30) as f64;
+                        if gib > 1.0 {
+                            detected = Some(gib);
+                        }
+                        let fam = gpu.apple_family();
+                        if fam > 0 {
+                            apple_family = Some(fam);
+                        }
+                    }
                 }
-                (detected.unwrap_or(lunatic_local::budget::LIMIT_GIB), cuda_ok)
+                (detected.unwrap_or(lunatic_local::budget::LIMIT_GIB), cuda_ok, apple_family)
             };
             println!(
                 "{}: {} blocks ({} full-attention, {} linear), hidden {}, arch {}",
@@ -703,7 +712,15 @@ fn main() -> Result<()> {
                 hidden,
                 arch,
             );
-            let b = lunatic_local::budget::report_gguf_tp_backend(&g, ctx, slots, tp, limit_gib, is_cuda)?;
+            let b = lunatic_local::budget::report_gguf_tp_backend_with_family(
+                &g,
+                ctx,
+                slots,
+                tp,
+                limit_gib,
+                is_cuda,
+                apple_family,
+            )?;
             println!(
                 "\n  ctx {} x {} slot(s) @ TP={} (per-card footprint)\n  weights {:6.2} GiB\n  kv      {:6.2} GiB\n  state   {:6.2} GiB\n  fixed   {:6.2} GiB\n  ------------------\n  total   {:6.2} GiB / card   (GPU heap {:.2} GiB / card)",
                 ctx, slots, tp, b.weights_gib, b.kv_gib, b.state_gib, b.fixed_gib, b.total_gib, b.limit_gib

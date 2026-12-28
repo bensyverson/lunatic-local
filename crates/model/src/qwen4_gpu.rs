@@ -10473,6 +10473,8 @@ impl Qwen4Gpu {
     /// Setting `false` uses single-draw verification (`walk_drafts`) for exact seeded-reply identity with plain sampling.
     pub fn set_spec_reject(&mut self, enabled: bool) {
         self.spec_reject = enabled;
+        #[cfg(target_os = "macos")]
+        self.sync_lane_spec_reject_acceptance();
     }
 
     /// Unified Apple Silicon / Vulkan speculative generation combining:

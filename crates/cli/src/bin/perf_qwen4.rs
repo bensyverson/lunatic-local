@@ -527,6 +527,9 @@ fn main() -> Result<()> {
     let flag_u64 = |name: &str, default: u64| -> u64 {
         flag_str(name).and_then(|v| v.parse().ok()).unwrap_or(default)
     };
+    let flag_f32 = |name: &str, default: f32| -> f32 {
+        flag_str(name).and_then(|v| v.parse().ok()).unwrap_or(default)
+    };
     let has = |name: &str| args.iter().any(|a| a == name);
 
     let model_path = PathBuf::from(flag_str("--model").unwrap_or_else(|| {
@@ -699,9 +702,9 @@ fn main() -> Result<()> {
                 let prompts = (0..lanes.min(q4.max_lanes()))
                     .map(|i| tok.encode(&format!("<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n", TASKS[i % TASKS.len()])))
                     .collect::<Result<Vec<_>, _>>()?;
-                return q4.profile_lanes_pass(&gpu, Some(&sc), &prompts, 12, flag_u64("--temp", 1) as f32);
+                return q4.profile_lanes_pass(&gpu, Some(&sc), &prompts, 12, flag_f32("--temp", 1.0));
             }
-            return time_lanes(&mut q4, &gpu, &sc, &tok, lanes, n_gen, flag_u64("--runs", 3) as usize, flag_u64("--temp", 0) as f32);
+            return time_lanes(&mut q4, &gpu, &sc, &tok, lanes, n_gen, flag_u64("--runs", 3) as usize, flag_f32("--temp", 0.0));
         }
 
         if long_test > 0 {

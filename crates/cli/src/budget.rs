@@ -7,6 +7,15 @@ use anyhow::Result;
 use gguf::Gguf;
 
 #[cfg(target_os = "macos")]
+fn macos_qwen4_exact_verify(env_exact: Option<&str>, apple_family: Option<u32>) -> bool {
+    match env_exact {
+        Some("1" | "true") => true,
+        Some("0" | "false") => false,
+        _ => apple_family == Some(8),
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn macos_qwen4_kv_head_bytes(
     ctx: u32,
     head_dim: u32,
@@ -224,6 +233,21 @@ pub fn report_gguf_tp(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib: f64) -
 
 /// Backend-aware per-card GPU memory budget (`is_cuda = false` on Metal & Vulkan where Qwen4 PLE is zero-copy `mmap`).
 pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib: f64, is_cuda: bool) -> Result<Budget> {
+    report_gguf_tp_backend_with_family(g, ctx, slots, tp, limit_gib, is_cuda, None)
+}
+
+/// Backend- and Apple-GPU-family-aware per-card GPU memory budget (`apple_family = Some(8)` enables Apple8 `exact_verify`
+/// default unless overridden by `QWEN4_EXACT_VERIFY=0|false`).
+#[allow(unused_variables)]
+pub fn report_gguf_tp_backend_with_family(
+    g: &Gguf,
+    ctx: u32,
+    slots: u32,
+    tp: u32,
+    limit_gib: f64,
+    is_cuda: bool,
+    apple_family: Option<u32>,
+) -> Result<Budget> {
     let tp_f = tp.max(1) as f64;
     const GIB: f64 = 1_073_741_824.0;
     let embed_in_vram = limit_gib >= 40.0 && std::env::var("INK_HOST_EMBED").ok().as_deref() != Some("1");
@@ -455,10 +479,10 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
         let kv_mul = if !is_cuda && !cfg!(target_os = "macos") && slots > 1 { slots + 1 } else { slots } as f64;
         let kv_gib = (trunk_kv + mtp_kv) * kv_mul / GIB;
         #[cfg(target_os = "macos")]
-        let kv_gib = if !is_cuda && slots > 1 {
-            let exact_verify = matches!(
+        let kv_gib = if !is_cuda {
+            let exact_verify = macos_qwen4_exact_verify(
                 std::env::var("QWEN4_EXACT_VERIFY").ok().as_deref(),
-                Some("1" | "true")
+                apple_family,
             );
             let head_bytes = macos_qwen4_kv_head_bytes(
                 ctx,
@@ -470,7 +494,8 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
             let mtp_eh = format!("blk.{}.nextn.eh_proj.weight", cfg.n_layer());
             let has_inline_mtp = cfg.nextn_layers > 0 && g.tensors.iter().any(|t| t.name == mtp_eh);
             let n_qsa_budget = cfg.n_qsa_layers() + u32::from(has_inline_mtp);
-            metal_history_bytes(ctx, slots, n_qsa_budget, cfg.head_count_kv, head_bytes, cfg.idx_head_dim) as f64 / GIB
+            let extra_banks = if slots > 1 { slots } else { 0 };
+            metal_history_bytes(ctx, extra_banks, n_qsa_budget, cfg.head_count_kv, head_bytes, cfg.idx_head_dim) as f64 / GIB
         } else {
             kv_gib
         };
@@ -1165,9 +1190,13 @@ fn write_synth_qwen4_gguf(path: &std::path::Path, head_dim: u32) {
     );
 }
 
+#[cfg(all(test, target_os = "macos"))]
+static QWEN4_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(target_os = "macos")]
 #[test]
 fn qwen4_macos_kv_head_bytes_matches_qwen4_kv_fmt_rules() {
+    let _guard = QWEN4_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Explicit QWEN4_KV_FMT takes precedence over legacy QWEN4_KV_Q8 and QWEN4_EXACT_VERIFY.
     assert_eq!(macos_qwen4_kv_head_bytes(4096, 256, false, Some(" F16 "), Some("1")), 512);
     assert_eq!(macos_qwen4_kv_head_bytes(4096, 256, false, Some("q8_0"), Some("0")), 272);
@@ -1212,5 +1241,72 @@ fn qwen4_macos_kv_head_bytes_matches_qwen4_kv_fmt_rules() {
         (b_exact.kv_gib - expected_q8).abs() < 1e-9,
         "QWEN4_EXACT_VERIFY=1 past 8K ctx must budget Q8 ({expected_q8:.6} GiB), got {:.6} GiB",
         b_exact.kv_gib
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn qwen4_macos_exact_verify_apple8_and_env_override() {
+    // Default on Apple8 (M2) is exact_verify=true; Apple9+ / unknown is false.
+    assert!(macos_qwen4_exact_verify(None, Some(8)));
+    assert!(!macos_qwen4_exact_verify(None, Some(9)));
+    assert!(!macos_qwen4_exact_verify(None, Some(10)));
+    assert!(!macos_qwen4_exact_verify(None, None));
+    // Explicit 0/false overrides Apple8 off; explicit 1/true overrides Apple9+ on.
+    assert!(!macos_qwen4_exact_verify(Some("0"), Some(8)));
+    assert!(!macos_qwen4_exact_verify(Some("false"), Some(8)));
+    assert!(macos_qwen4_exact_verify(Some("1"), Some(10)));
+    assert!(macos_qwen4_exact_verify(Some("true"), Some(10)));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn qwen4_macos_slots_1_uses_nvfp4_and_single_live_cache() {
+    let _guard = QWEN4_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("synth-qwen4-s1.gguf");
+    write_synth_qwen4_gguf(&path, 256);
+    let g = Gguf::open(&path).unwrap();
+    const GIB: f64 = 1_073_741_824.0;
+    let saved = [
+        ("QWEN4_KV_FMT", std::env::var_os("QWEN4_KV_FMT")),
+        ("QWEN4_KV_Q8", std::env::var_os("QWEN4_KV_Q8")),
+        ("QWEN4_EXACT_VERIFY", std::env::var_os("QWEN4_EXACT_VERIFY")),
+    ];
+    unsafe {
+        std::env::remove_var("QWEN4_KV_FMT");
+        std::env::remove_var("QWEN4_KV_Q8");
+        std::env::remove_var("QWEN4_EXACT_VERIFY");
+    }
+    let b1 = report_gguf_tp_backend_with_family(&g, 16384, 1, 1, 48.0, false, Some(10)).unwrap();
+    let b1_apple8 = report_gguf_tp_backend_with_family(&g, 16384, 1, 1, 48.0, false, Some(8)).unwrap();
+    unsafe { std::env::set_var("QWEN4_EXACT_VERIFY", "0"); }
+    let b1_apple8_override = report_gguf_tp_backend_with_family(&g, 16384, 1, 1, 48.0, false, Some(8)).unwrap();
+    unsafe {
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+    // slots == 1 on macOS Metal allocates 1 live cache + 4096-row index ring (0 extra history banks),
+    // and auto-selects NVFP4 (36 * 4 bytes/head) at ctx > 8192 && head_dim == 256 && !exact_verify.
+    let expected_nvfp4 = metal_history_bytes(16384, 0, 1, 2, 36 * 4, 64) as f64 / GIB;
+    let expected_q8 = metal_history_bytes(16384, 0, 1, 2, 68 * 4, 64) as f64 / GIB;
+    assert!(
+        (b1.kv_gib - expected_nvfp4).abs() < 1e-9,
+        "slots=1 macOS past 8K ctx must budget NVFP4 live cache ({expected_nvfp4:.6} GiB), got {:.6} GiB",
+        b1.kv_gib
+    );
+    assert!(
+        (b1_apple8.kv_gib - expected_q8).abs() < 1e-9,
+        "Apple8 slots=1 past 8K ctx defaults exact_verify=true -> Q8 ({expected_q8:.6} GiB), got {:.6} GiB",
+        b1_apple8.kv_gib
+    );
+    assert!(
+        (b1_apple8_override.kv_gib - expected_nvfp4).abs() < 1e-9,
+        "QWEN4_EXACT_VERIFY=0 must override Apple8 to NVFP4 ({expected_nvfp4:.6} GiB), got {:.6} GiB",
+        b1_apple8_override.kv_gib
     );
 }
