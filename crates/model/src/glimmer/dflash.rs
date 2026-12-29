@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 pub(super) const TAPS: [usize; 5] = [2, 14, 26, 38, 50];
 const H: u32 = 6656;
 const V: u32 = 202048;
-const MASK: u32 = 201818;
-const RANK: usize = 256;
+pub(super) const MASK: u32 = 201818;
+pub(super) const RANK: usize = 256;
 const TOP_K: usize = 16;
 const MAX_STEPS: usize = 15;
 pub(super) const MAX_TREE_NODES: usize = 32;
@@ -254,7 +254,10 @@ fn build_calibrated_tree(
 struct DraftShortlist {
     buf_idx: usize,
     row_bytes: u64,
-    static_len: usize,
+    is_q4ku: bool,
+    copy_pipe: Option<Pipe>,
+    narrow_cap: usize,
+    dyn_base: usize,
     dyn_cap: usize,
     dyn_cursor: usize,
     s2t: Vec<u32>,
@@ -262,22 +265,47 @@ struct DraftShortlist {
     init_dyn_ids: Vec<u32>,
     dirty_slots: Vec<bool>,
     needs_reset: bool,
+    // Resident BF16 Markov selector cache for shortlist slots `0..sel_cache_cap` (32 MiB anonymous RAM),
+    // immune to macOS file-cache eviction of the 207 MiB mmap under 36K UMA pressure.
+    sel_cache_cap: usize,
+    sel_prev: Vec<u16>,
+    sel_next: Vec<u16>,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct TopPair {
+    pub(super) val: f32,
+    pub(super) id: u32,
+}
+
+pub(super) const TOP64: usize = 64;
 
 pub(super) struct Draft {
     encode: Vec<Step>,
     layers: Vec<Vec<Step>>,
     output: Vec<Step>,
-    propose_head: Step,
+    propose_head: Vec<Step>,
+    propose_head_narrow: Vec<Step>,
+    propose_head_batch: Vec<Step>,
+    propose_head_batch_narrow: Vec<Step>,
     verify: Vec<Step>,
+    verify_sampled: Vec<Step>,
+    verify_sampled_decode: Vec<Step>,
     gate: usize,
     shortlist_step: Step,
+    shortlist_step_narrow: Option<Step>,
+    shortlist_step_batch: Option<Step>,
+    shortlist_step_batch_narrow: Option<Step>,
     shortlist_vocab: Option<DraftShortlist>,
     pairs_per_row: usize,
+    pairs_per_row_narrow: usize,
     pairs: usize,
     winners: usize,
+    top64: usize,
     kv_specs: Vec<(usize, usize)>,
     propose_cmds: Option<[RecordedCmd; 2]>,
+    propose_cmds_narrow: Option<[RecordedCmd; 2]>,
     mapping: Arc<memmap2::Mmap>,
     prev: usize,
     next: usize,
@@ -287,8 +315,15 @@ pub(super) struct Draft {
     proposed: usize,
 }
 
+fn push_draft_steps<'a>(steps: &'a [Step], n: u32, out: &mut Vec<Item<'a>>) {
+    for s in steps {
+        s.push_items(n, None, AttnMode::Causal, false, out);
+    }
+}
+
 fn execute(gpu: &Gpu, steps: &[Step], n: u32) -> Result<()> {
-    let items: Vec<_> = steps.iter().map(|s| s.item(n)).collect();
+    let mut items = Vec::with_capacity(steps.len() + 8);
+    push_draft_steps(steps, n, &mut items);
     gpu.run_items(&items, 1)?;
     Ok(())
 }
@@ -310,6 +345,9 @@ fn build_markov_shortlist(
     tgt_g: &Gguf,
     head_offset: usize,
     head_ty: u32,
+    head_buf: usize,
+    head_is_q4ku: bool,
+    q4ku_stage: Option<&Buf>,
     dft_map: &[u8],
     prev_off: usize,
     next_off: usize,
@@ -318,16 +356,6 @@ fn build_markov_shortlist(
     let fmt = gguf::GgufType::from_u32(head_ty).context("unknown Glimmer head type")?;
     let row_bytes = (H as usize / fmt.block_elems() as usize) * fmt.block_bytes() as usize;
     let total_bytes = (short_cap * row_bytes) as u64;
-
-    let short_buf = match gpu.alloc(total_bytes) {
-        Ok(b) => b,
-        Err(_) => return Ok(None),
-    };
-    if gpu.has_metal4() && gpu.nonresident_import_bytes() > 0 {
-        drop(short_buf);
-        let _ = gpu.nonresident_import_bytes();
-        return Ok(None);
-    }
 
     let v = V as usize;
     let sel_row_b = RANK * 2;
@@ -368,11 +396,55 @@ fn build_markov_shortlist(
     });
 
     let dyn_cap = 512usize.min(short_cap / 16);
-    let static_len = short_cap - dyn_cap;
-    let init_dyn_ids = s2t[static_len..].to_vec();
+    // Optional narrow prefix tier (`LUNATIC_DFLASH_NARROW=32768`, capped at 65,024 <= 0xFFFF so
+    // `params[5]` never collides with `Q4KU_OP == 3`'s upper-16-bit `k_act` encoding). Off by default
+    // because full 98K shortlist yields +12-17% higher emit/round across code & long-context workloads.
+    let req_narrow: usize = std::env::var("LUNATIC_DFLASH_NARROW")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let narrow_cap = if head_is_q4ku && req_narrow >= 8192 && req_narrow < short_cap {
+        (req_narrow.min(65_024) & !511usize).max(8192)
+    } else {
+        0
+    };
+    let dyn_base = if narrow_cap > dyn_cap {
+        narrow_cap - dyn_cap
+    } else {
+        short_cap - dyn_cap
+    };
+    // Place the `dyn_cap` lowest-ranked initial rows at `dyn_base..dyn_base+dyn_cap` so dynamic
+    // prompt/recent tokens sit inside the narrow tier when enabled while `0..dyn_base` holds top static ranks.
+    if dyn_base + dyn_cap < short_cap {
+        let mut reordered = Vec::with_capacity(short_cap);
+        reordered.extend_from_slice(&s2t[..dyn_base]);
+        reordered.extend_from_slice(&s2t[short_cap - dyn_cap..]);
+        reordered.extend_from_slice(&s2t[dyn_base..short_cap - dyn_cap]);
+        s2t = reordered;
+    }
+    let init_dyn_ids = s2t[dyn_base..dyn_base + dyn_cap].to_vec();
     let mut t2s = vec![u32::MAX; v];
     for (slot, &tid) in s2t.iter().enumerate() {
         t2s[tid as usize] = slot as u32;
+    }
+
+    // Keep all shortlist Markov selector rows resident in anonymous RAM (64-96 MiB) so
+    // macOS clean file-cache eviction during 36K+ prefill never causes page faults in `tree_select`.
+    let sel_cache_cap = short_cap;
+    let mut sel_prev = vec![0u16; sel_cache_cap * RANK];
+    let mut sel_next = vec![0u16; sel_cache_cap * RANK];
+    for slot in 0..sel_cache_cap {
+        let tid = s2t[slot] as usize;
+        let po = prev_off + tid * sel_row_b;
+        let no = next_off + tid * sel_row_b;
+        let dp = &mut sel_prev[slot * RANK..(slot + 1) * RANK];
+        let dn = &mut sel_next[slot * RANK..(slot + 1) * RANK];
+        for (o, b) in dp.iter_mut().zip(dft_map[po..po + sel_row_b].chunks_exact(2)) {
+            *o = u16::from_le_bytes([b[0], b[1]]);
+        }
+        for (o, b) in dn.iter_mut().zip(dft_map[no..no + sel_row_b].chunks_exact(2)) {
+            *o = u16::from_le_bytes([b[0], b[1]]);
+        }
     }
 
     let (tgt_map, _) = tgt_g.primary_mapping();
@@ -394,14 +466,39 @@ fn build_markov_shortlist(
             });
         }
     });
-    gpu.write_buf(&short_buf, &packed)?;
+    let (short_buf, is_q4ku) = if head_is_q4ku {
+        match q4ku::try_repack_slice(gpu, &packed, H, short_cap as u32, q4ku_stage) {
+            Ok(Some(b)) => (b, true),
+            _ => return Ok(None),
+        }
+    } else {
+        let b = match gpu.alloc(total_bytes) {
+            Ok(b) => b,
+            Err(_) => return Ok(None),
+        };
+        gpu.write_buf(&b, &packed)?;
+        (b, false)
+    };
+    if gpu.has_metal4() && gpu.nonresident_import_bytes() > 0 {
+        drop(short_buf);
+        let _ = gpu.nonresident_import_bytes();
+        return Ok(None);
+    }
+    let copy_pipe = if is_q4ku {
+        Some(q4ku::bind_copy_row(gpu, &buffers[head_buf], &short_buf)?)
+    } else {
+        None
+    };
     buffers.push(short_buf);
     let buf_idx = buffers.len() - 1;
 
     Ok(Some(DraftShortlist {
         buf_idx,
         row_bytes: row_bytes as u64,
-        static_len,
+        is_q4ku,
+        copy_pipe,
+        narrow_cap,
+        dyn_base,
         dyn_cap,
         dyn_cursor: 0,
         s2t,
@@ -409,6 +506,9 @@ fn build_markov_shortlist(
         init_dyn_ids,
         dirty_slots: vec![false; dyn_cap],
         needs_reset: false,
+        sel_cache_cap,
+        sel_prev,
+        sel_next,
     }))
 }
 
@@ -425,8 +525,8 @@ impl VerifyMode {
         if kv_q8 { Self::SampledDecode } else { Self::Sampled }
     }
 
-    pub(super) fn uses_verify_head(self) -> bool {
-        matches!(self, Self::Greedy | Self::Sampled)
+    pub(super) fn uses_verify_head(self, head_is_q4ku: bool) -> bool {
+        matches!(self, Self::Greedy | Self::Sampled) || (self == Self::SampledDecode && head_is_q4ku)
     }
 
     pub(super) fn push_target_items<'a>(
@@ -434,11 +534,11 @@ impl VerifyMode {
         step: &'a Step,
         n: u32,
         projection: Projection,
-        tree_safe: bool,
+        attn_mode: AttnMode,
         items: &mut Vec<Item<'a>>,
     ) {
         if self != Self::SampledDecode {
-            step.push_items(n, Some(projection), tree_safe, false, items);
+            step.push_items(n, Some(projection), attn_mode, false, items);
             return;
         }
         // A tiled reduction can change a Q8 rounding decision, then alter
@@ -471,6 +571,8 @@ impl Draft {
         norm: usize,
         head: usize,
         head_params: [u32; 8],
+        head_is_q4ku: bool,
+        slots: usize,
     ) -> Result<Self> {
         let g = p.g;
         let m = &g.meta;
@@ -504,17 +606,25 @@ impl Draft {
         let (prev, _) = check_tensor(g, "selector_predecessor.weight", &[256, V as u64])?;
         let (next, _) = check_tensor(g, "selector_successor.weight", &[256, V as u64])?;
         let ring = ctx.min(WINDOW + chunk);
+        let draft_cap: u32 = if slots > 1 { 48 } else { 16 };
         let x = 1;
-        let mixed = p.alloc(H * 16)?;
-        let dynbuf = p.alloc(1664 * 16)?;
+        let mixed = p.alloc(H * draft_cap)?;
+        let dynbuf = p.alloc(1664 * draft_cap)?;
         let proj = p.alloc(H * chunk)?;
-        let q = p.alloc(4096 * 16)?;
+        let q = p.alloc(4096 * draft_cap)?;
         let k = p.alloc(1024 * chunk)?;
         let v = p.alloc(1024 * chunk)?;
-        let att = p.alloc(4096 * 16)?;
-        let a = p.alloc(19968 * 16)?;
-        let b = p.alloc(19968 * 16)?;
-        let gate = p.alloc(256 * 16)?;
+        let att = p.alloc(4096 * draft_cap)?;
+        let mut a: Option<usize> = None;
+        let mut b: Option<usize> = None;
+        let gate = p.alloc(256 * draft_cap)?;
+        let draft_kv_split = if attn_nax::attn_nax_enabled(p.gpu) {
+            let dp_out = p.alloc(attn_nax::DRAFT_SPLITS * draft_cap * 4096)?;
+            let dp_stats = p.alloc(attn_nax::DRAFT_SPLITS * draft_cap * 32 * 2)?;
+            Some((dp_out, dp_stats))
+        } else {
+            None
+        };
         let rope_inv = p.inv_freq(500000.)?;
         p.linear("fc.weight", taps, proj, H * 5, H, true)?;
         p.norm("enc.output_norm.weight", proj, norm, H, EPS, false)?;
@@ -523,7 +633,7 @@ impl Draft {
         let mut kv_specs = Vec::with_capacity(5);
         for i in 0..5 {
             let name = |s: &str| format!("blk.{i}.{s}.weight");
-            let cache = p.alloc(ring * 1024)?;
+            let cache = p.alloc(ring * 1024 * slots as u32)?;
             kv_specs.push((cache, 1024 * 4));
             let (qw, _) = p.weight(&name("attn_q_norm"), &[128])?;
             let (kw, _) = p.weight(&name("attn_k_norm"), &[128])?;
@@ -540,14 +650,18 @@ impl Draft {
             let mut inject = params;
             inject[0] = 0;
             // The same K/V matrices project both committed features and noise.
-            let (wk, t) = p.weight(&name("attn_k"), &[H as u64, 1024])?;
-            let (wv, _) = p.weight(&name("attn_v"), &[H as u64, 1024])?;
-            let kv = |p: &mut Plan<'_>, input, params| -> Result<()> {
-                p.add(0, &[wk, input, k], [H, 1024, 0, t, 0, 0, 0, 0], true)?;
-                p.add(0, &[wv, input, v], [H, 1024, 0, t, 0, 0, 0, 0], false)?;
+            let (wk, tk) = p.weight(&name("attn_k"), &[H as u64, 1024])?;
+            let (wv, tv) = p.weight(&name("attn_v"), &[H as u64, 1024])?;
+            let kv = |p: &mut Plan<'_>, input, params, already_quantized: bool| -> Result<()> {
+                let any_q4 = p.is_q4ku(wk) || p.is_q4ku(wv);
+                if any_q4 && !already_quantized {
+                    p.add_quant_act(input, H, 0, 0, true)?;
+                }
+                p.linear_from_id(wk, tk, input, k, H, 1024, false, !already_quantized)?;
+                p.linear_from_id(wv, tv, input, v, H, 1024, false, false)?;
                 p.add(9, &[q, k, v, qw, kw, cache, rope_inv], params, true)
             };
-            kv(p, norm, inject)?;
+            kv(p, norm, inject, false)?;
             encode.append(&mut p.steps);
             for side in ["attn", "ffn"] {
                 p.norm(&name(&format!("{side}_norm")), x, norm, H, EPS, false)?;
@@ -568,15 +682,70 @@ impl Draft {
                     true,
                 )?;
                 if side == "attn" {
-                    p.linear(&name("attn_q"), mixed, q, H, 4096, true)?;
-                    kv(p, mixed, params)?;
-                    p.add(3, &[q, cache, q, att], params, true)?;
+                    let (wq, tq) = p.weight(&name("attn_q"), &[H as u64, 4096])?;
+                    let any_qkv = p.is_q4ku(wq) || p.is_q4ku(wk) || p.is_q4ku(wv);
+                    if any_qkv {
+                        p.add_quant_act(mixed, H, 0, 0, true)?;
+                    }
+                    p.linear_from_id(wq, tq, mixed, q, H, 4096, false, true)?;
+                    kv(p, mixed, params, any_qkv)?;
+                    p.add_draft_attn(q, cache, att, draft_kv_split, params, true)?;
                     p.linear(&name("attn_output"), att, proj, 4096, H, true)?;
                 } else {
-                    p.linear(&name("ffn_gate"), mixed, a, H, 19968, true)?;
-                    p.linear(&name("ffn_up"), mixed, b, H, 19968, false)?;
-                    p.add(4, &[a, b], [19968, 0, 0, 0, 0, 0, 0, 0], true)?;
-                    p.linear(&name("ffn_down"), a, proj, 19968, H, true)?;
+                    let (wg, tg) = p.weight(&name("ffn_gate"), &[H as u64, 19968])?;
+                    let (wu, tu) = p.weight(&name("ffn_up"), &[H as u64, 19968])?;
+                    let (wd, td) = p.weight(&name("ffn_down"), &[19968, H as u64])?;
+                    if p.is_q4ku(wg)
+                        && p.is_q4ku(wu)
+                        && p.is_q4ku(wd)
+                        && p.ffn_q8_codes.is_some()
+                        && p.ffn_q8_scales.is_some()
+                    {
+                        p.add_quant_act(mixed, H, 0, 0, true)?;
+                        p.add_fused_ffn_gate_up_quant(wg, wu, H, 19968, true)?;
+                        let ffn_codes = p.ffn_q8_codes.unwrap();
+                        let ffn_scales = p.ffn_q8_scales.unwrap();
+                        p.add_q4ku_matmul_from(
+                            wd,
+                            ffn_codes,
+                            ffn_scales,
+                            proj,
+                            proj,
+                            19968,
+                            H,
+                            0,
+                            0,
+                            q4ku::Epilogue::None,
+                            true,
+                        )?;
+                    } else {
+                        let a_buf = match a {
+                            Some(id) => id,
+                            None => {
+                                let id = p.alloc(19968 * draft_cap)?;
+                                a = Some(id);
+                                id
+                            }
+                        };
+                        if p.is_q4ku(wg) && p.is_q4ku(wu) {
+                            p.add_quant_act(mixed, H, 0, 0, true)?;
+                            p.add_q4ku_matmul(wg, a_buf, a_buf, H, 19968, 0, 0, q4ku::Epilogue::None, true)?;
+                            p.add_q4ku_matmul(wu, a_buf, a_buf, H, 19968, 0, 0, q4ku::Epilogue::SwiGluInPlace, true)?;
+                        } else {
+                            let b_buf = match b {
+                                Some(id) => id,
+                                None => {
+                                    let id = p.alloc(19968 * draft_cap)?;
+                                    b = Some(id);
+                                    id
+                                }
+                            };
+                            p.linear_from_id(wg, tg, mixed, a_buf, H, 19968, true, true)?;
+                            p.linear_from_id(wu, tu, mixed, b_buf, H, 19968, !p.is_q4ku(wg), false)?;
+                            p.add(4, &[a_buf, b_buf], [19968, 0, 0, 0, 0, 0, 0, 0], true)?;
+                        }
+                        p.linear_from_id(wd, td, a_buf, proj, 19968, H, true, true)?;
+                    }
                 }
                 p.add(8, &[proj, dynbuf, base, x], [H, 1, 0, 0, 0, 0, 0, 0], true)?;
             }
@@ -607,6 +776,9 @@ impl Draft {
                 tgt_g,
                 head_offset,
                 head_params[3],
+                head,
+                head_is_q4ku,
+                p.q4ku_stage.as_ref(),
                 &g.primary_mapping().0,
                 prev,
                 next,
@@ -616,26 +788,113 @@ impl Draft {
             None
         };
 
-        let (prop_head_buf, prop_vocab) = match &shortlist_vocab {
-            Some(sl) => (sl.buf_idx, sl.s2t.len() as u32),
-            None => (head, V),
+        let (prop_head_buf, prop_vocab, prop_is_q4ku, narrow_vocab) = match &shortlist_vocab {
+            Some(sl) => (sl.buf_idx, sl.s2t.len() as u32, sl.is_q4ku, sl.narrow_cap as u32),
+            None => (head, V, head_is_q4ku, 0),
         };
         let pairs_per_row = prop_vocab.div_ceil(512) as usize * 16;
+        let pairs_per_row_narrow = if narrow_vocab > 0 {
+            narrow_vocab.div_ceil(512) as usize * 16
+        } else {
+            pairs_per_row
+        };
 
         // Multi-row tiled projection with ring=1 skips anchor row 0 and scores mask rows 1..n.
-        p.add(
-            0,
-            &[prop_head_buf, norm, logits],
-            [H, prop_vocab, 1, head_params[3], 0, 0, 0, 0],
-            true,
-        )?;
-        let propose_head = p.steps.pop().unwrap();
-        p.add(
-            0,
-            &[head, norm, logits],
-            [H, V, 0, head_params[3], 0, 0, 0, 0],
-            true,
-        )?;
+        if prop_is_q4ku {
+            p.add_quant_act(norm, H, 1, 0, true)?;
+            p.add_q4ku_matmul(
+                prop_head_buf,
+                logits,
+                logits,
+                H,
+                prop_vocab,
+                1,
+                0,
+                q4ku::Epilogue::None,
+                true,
+            )?;
+        } else {
+            p.add(
+                0,
+                &[prop_head_buf, norm, logits],
+                [H, prop_vocab, 1, head_params[3], 0, 0, 0, 0],
+                true,
+            )?;
+        }
+        let propose_head = std::mem::take(&mut p.steps);
+        let propose_head_narrow = if prop_is_q4ku && narrow_vocab > 0 {
+            p.add_quant_act(norm, H, 1, 0, true)?;
+            p.add_q4ku_matmul_narrow(
+                prop_head_buf,
+                logits,
+                logits,
+                H,
+                prop_vocab,
+                narrow_vocab,
+                1,
+                0,
+                q4ku::Epilogue::None,
+                true,
+            )?;
+            std::mem::take(&mut p.steps)
+        } else {
+            Vec::new()
+        };
+        let propose_head_batch = if slots > 1 {
+            if prop_is_q4ku {
+                p.add_quant_act(norm, H, 0, 0, true)?;
+                p.add_q4ku_matmul(
+                    prop_head_buf,
+                    logits,
+                    logits,
+                    H,
+                    prop_vocab,
+                    0,
+                    0,
+                    q4ku::Epilogue::None,
+                    true,
+                )?;
+            } else {
+                p.add(
+                    0,
+                    &[prop_head_buf, norm, logits],
+                    [H, prop_vocab, 0, head_params[3], 0, 0, 0, 0],
+                    true,
+                )?;
+            }
+            std::mem::take(&mut p.steps)
+        } else {
+            Vec::new()
+        };
+        let propose_head_batch_narrow = if slots > 1 && prop_is_q4ku && narrow_vocab > 0 {
+            p.add_quant_act(norm, H, 0, 0, true)?;
+            p.add_q4ku_matmul_narrow(
+                prop_head_buf,
+                logits,
+                logits,
+                H,
+                prop_vocab,
+                narrow_vocab,
+                0,
+                0,
+                q4ku::Epilogue::None,
+                true,
+            )?;
+            std::mem::take(&mut p.steps)
+        } else {
+            Vec::new()
+        };
+        if head_is_q4ku {
+            p.add_quant_act(norm, H, 0, 0, true)?;
+            p.add_q4ku_matmul(head, logits, logits, H, V, 0, 0, q4ku::Epilogue::None, true)?;
+        } else {
+            p.add(
+                0,
+                &[head, norm, logits],
+                [H, V, 0, head_params[3], 0, 0, 0, 0],
+                true,
+            )?;
+        }
         let winners = p.alloc(CHUNK)?;
         p.add(
             11,
@@ -644,24 +903,101 @@ impl Draft {
             true,
         )?;
         let verify = std::mem::take(&mut p.steps);
-        // At most 15 mask rows, each with 16 (score, id) pairs per partition.
-        let pairs = p.alloc(15 * pairs_per_row as u32 * 2)?;
+        let top64_shards = V.div_ceil(4096);
+        ensure!(top64_shards <= 64, "OP 23 supports at most 64 shards (vocab <= 262144)");
+        let top64_partials = p.alloc(CHUNK * top64_shards * TOP64 as u32 * 2)?;
+        let top64 = p.alloc(CHUNK * TOP64 as u32 * 2)?;
+        let one_bits = 1.0f32.to_bits();
+        let zero_bits = 0.0f32.to_bits();
+        let verify_sampled = if head_is_q4ku {
+            let scale = f32::from_bits(head_params[6]);
+            let cap = f32::from_bits(head_params[7]);
+            p.add_quant_act(norm, H, 0, 0, true)?;
+            p.add_q4ku_matmul(
+                head,
+                logits,
+                logits,
+                H,
+                V,
+                0,
+                0,
+                q4ku::Epilogue::HeadSoftcap { scale, cap },
+                true,
+            )?;
+            p.add(22, &[logits, top64_partials], [V, 0, 0, 0, 0, 0, one_bits, zero_bits], true)?;
+            p.add(23, &[top64_partials, top64], [top64_shards, 0, 0, 0, 0, 0, 0, 0], true)?;
+            std::mem::take(&mut p.steps)
+        } else {
+            p.add(
+                0,
+                &[head, norm, logits],
+                [H, V, 0, head_params[3], 0, 0, 0, 0],
+                true,
+            )?;
+            p.add(
+                22,
+                &[logits, top64_partials],
+                [V, 0, 0, 0, 0, 0, head_params[6], head_params[7]],
+                true,
+            )?;
+            p.add(23, &[top64_partials, top64], [top64_shards, 0, 0, 0, 0, 0, 0, 0], true)?;
+            std::mem::take(&mut p.steps)
+        };
+        let verify_sampled_decode = if head_is_q4ku {
+            Vec::new()
+        } else {
+            p.add(22, &[logits, top64_partials], [V, 0, 0, 0, 0, 0, one_bits, zero_bits], true)?;
+            p.add(23, &[top64_partials, top64], [top64_shards, 0, 0, 0, 0, 0, 0, 0], true)?;
+            std::mem::take(&mut p.steps)
+        };
+        // At most 15 mask rows (c=1) or draft_cap rows (multi-slot batched), each with 16 (score, id) pairs per partition.
+        let pairs_rows = if slots > 1 { draft_cap } else { 15 };
+        let pairs = p.alloc(pairs_rows * pairs_per_row as u32 * 2)?;
         p.add(13, &[logits, pairs], [prop_vocab, 0, 1, 0, 0, 0, 0, 0], true)?;
         let shortlist_step = p.steps.pop().unwrap();
+        let shortlist_step_narrow = if narrow_vocab > 0 {
+            p.add(13, &[logits, pairs], [narrow_vocab, 0, 1, 0, 0, 0, 0, 0], true)?;
+            Some(p.steps.pop().unwrap())
+        } else {
+            None
+        };
+        let shortlist_step_batch = if slots > 1 {
+            p.add(13, &[logits, pairs], [prop_vocab, 0, 1, 1, 0, 0, 0, 0], true)?;
+            Some(p.steps.pop().unwrap())
+        } else {
+            None
+        };
+        let shortlist_step_batch_narrow = if slots > 1 && narrow_vocab > 0 {
+            p.add(13, &[logits, pairs], [narrow_vocab, 0, 1, 1, 0, 0, 0, 0], true)?;
+            Some(p.steps.pop().unwrap())
+        } else {
+            None
+        };
         Ok(Self {
             encode,
             layers,
             output,
             propose_head,
+            propose_head_narrow,
+            propose_head_batch,
+            propose_head_batch_narrow,
             verify,
+            verify_sampled,
+            verify_sampled_decode,
             gate,
             shortlist_step,
+            shortlist_step_narrow,
+            shortlist_step_batch,
+            shortlist_step_batch_narrow,
             shortlist_vocab,
             pairs_per_row,
+            pairs_per_row_narrow,
             pairs,
             winners,
+            top64,
             kv_specs,
             propose_cmds: None,
+            propose_cmds_narrow: None,
             mapping: g.primary_mapping().0,
             prev,
             next,
@@ -670,6 +1006,84 @@ impl Draft {
             accepted: 0,
             proposed: 0,
         })
+    }
+
+    pub(super) fn encode_slice(&self) -> &[Step] {
+        &self.encode
+    }
+    pub(super) fn layers_slice(&self) -> &[Vec<Step>] {
+        &self.layers
+    }
+    pub(super) fn output_slice(&self) -> &[Step] {
+        &self.output
+    }
+    pub(super) fn use_narrow_for(&self, anchors: &[u32]) -> bool {
+        if self.propose_head_narrow.is_empty() {
+            return false;
+        }
+        let Some(ref sl) = self.shortlist_vocab else {
+            return false;
+        };
+        if sl.narrow_cap == 0 {
+            return false;
+        }
+        anchors.iter().all(|&tok| {
+            let t = tok as usize;
+            t < sl.t2s.len() && (sl.t2s[t] as usize) < sl.narrow_cap
+        })
+    }
+    pub(super) fn propose_head_batch_slice(&self, narrow: bool) -> &[Step] {
+        if narrow && !self.propose_head_batch_narrow.is_empty() {
+            &self.propose_head_batch_narrow
+        } else {
+            &self.propose_head_batch
+        }
+    }
+    pub(super) fn shortlist_step_batch_ref(&self, narrow: bool) -> &Step {
+        if narrow {
+            if let Some(ref s) = self.shortlist_step_batch_narrow {
+                return s;
+            }
+        }
+        self.shortlist_step_batch.as_ref().expect("multi-slot shortlist_step_batch")
+    }
+    pub(super) fn pairs_per_row_for(&self, narrow: bool) -> usize {
+        if narrow && !self.propose_head_narrow.is_empty() {
+            self.pairs_per_row_narrow
+        } else {
+            self.pairs_per_row
+        }
+    }
+    pub(super) fn verify_head_slice(&self, mode: VerifyMode) -> &[Step] {
+        match mode {
+            VerifyMode::None => &[],
+            VerifyMode::Sampled => &self.verify_sampled,
+            VerifyMode::SampledDecode => {
+                if self.verify_sampled_decode.is_empty() {
+                    &self.verify_sampled
+                } else {
+                    &self.verify_sampled_decode
+                }
+            }
+            VerifyMode::Greedy => &self.verify,
+        }
+    }
+    pub(super) fn gate_buf(&self) -> usize {
+        self.gate
+    }
+    pub(super) fn pairs_buf(&self) -> usize {
+        self.pairs
+    }
+    pub(super) fn winners_buf(&self) -> usize {
+        self.winners
+    }
+    pub(super) fn top64_buf(&self) -> usize {
+        self.top64
+    }
+    pub(super) fn add_batch_stats(&mut self, rounds: usize, accepted: usize, proposed: usize) {
+        self.rounds += rounds;
+        self.accepted += accepted;
+        self.proposed += proposed;
     }
 
     pub(super) fn kv_specs(&self) -> &[(usize, usize)] {
@@ -682,7 +1096,7 @@ impl Draft {
         }
     }
 
-    fn flush_shortlist_reset(&mut self, gpu: &Gpu, buffers: &[Buf], head_buf: usize) -> Result<()> {
+    pub(super) fn flush_shortlist_reset(&mut self, gpu: &Gpu, buffers: &[Buf], head_buf: usize) -> Result<()> {
         let Some(ref mut sl) = self.shortlist_vocab else {
             return Ok(());
         };
@@ -692,28 +1106,61 @@ impl Draft {
         sl.needs_reset = false;
         sl.dyn_cursor = 0;
         let mut copies = Vec::new();
+        let mut q4ku_params: Vec<[u32; 8]> = Vec::new();
+        let sel_row_b = RANK * 2;
         for rel in 0..sl.dyn_cap {
             if !sl.dirty_slots[rel] {
                 continue;
             }
             sl.dirty_slots[rel] = false;
-            let slot = sl.static_len + rel;
+            let slot = sl.dyn_base + rel;
             let cur_tok = sl.s2t[slot];
             let init_tok = sl.init_dyn_ids[rel];
             if cur_tok != init_tok {
-                sl.t2s[cur_tok as usize] = u32::MAX;
+                if sl.t2s[cur_tok as usize] == slot as u32 {
+                    sl.t2s[cur_tok as usize] = u32::MAX;
+                }
                 sl.s2t[slot] = init_tok;
                 sl.t2s[init_tok as usize] = slot as u32;
-                copies.push(Item::Copy(
-                    &buffers[head_buf],
-                    (init_tok as u64) * sl.row_bytes,
-                    &buffers[sl.buf_idx],
-                    (slot as u64) * sl.row_bytes,
-                    sl.row_bytes,
-                ));
+                if slot < sl.sel_cache_cap {
+                    let po = self.prev + init_tok as usize * sel_row_b;
+                    let no = self.next + init_tok as usize * sel_row_b;
+                    let dp = &mut sl.sel_prev[slot * RANK..(slot + 1) * RANK];
+                    let dn = &mut sl.sel_next[slot * RANK..(slot + 1) * RANK];
+                    for (o, b) in dp.iter_mut().zip(self.mapping[po..po + sel_row_b].chunks_exact(2)) {
+                        *o = u16::from_le_bytes([b[0], b[1]]);
+                    }
+                    for (o, b) in dn.iter_mut().zip(self.mapping[no..no + sel_row_b].chunks_exact(2)) {
+                        *o = u16::from_le_bytes([b[0], b[1]]);
+                    }
+                }
+                if sl.is_q4ku {
+                    q4ku_params.push(q4ku::copy_row_params(
+                        H,
+                        sl.s2t.len() as u32,
+                        V,
+                        init_tok,
+                        slot as u32,
+                    ));
+                } else {
+                    copies.push(Item::Copy(
+                        &buffers[head_buf],
+                        (init_tok as u64) * sl.row_bytes,
+                        &buffers[sl.buf_idx],
+                        (slot as u64) * sl.row_bytes,
+                        sl.row_bytes,
+                    ));
+                }
             }
         }
-        if !copies.is_empty() {
+        if !q4ku_params.is_empty() {
+            let pipe = sl.copy_pipe.as_ref().unwrap();
+            let items: Vec<_> = q4ku_params
+                .iter()
+                .map(|p| q4ku::copy_row_item(pipe, p, H, false))
+                .collect();
+            gpu.run_items(&items, 1)?;
+        } else if !copies.is_empty() {
             gpu.run_items(&copies, 1)?;
         }
         Ok(())
@@ -733,13 +1180,16 @@ impl Draft {
         if sl.dyn_cap == 0 {
             return Ok(());
         }
-        let mut copies = Vec::new();
+        // Coalesce overwrites to the same dynamic slot so `OP 4` (`barrier = false`) has zero WAW races.
+        let mut updated_slots = vec![false; sl.dyn_cap];
+        let mut any_updated = false;
+        let sel_row_b = RANK * 2;
         for &tok in tokens {
             let t = tok as usize;
             if t < sl.t2s.len() && sl.t2s[t] == u32::MAX {
                 let rel = sl.dyn_cursor;
                 sl.dyn_cursor = (sl.dyn_cursor + 1) % sl.dyn_cap;
-                let slot = sl.static_len + rel;
+                let slot = sl.dyn_base + rel;
                 let old = sl.s2t[slot] as usize;
                 if old < sl.t2s.len() {
                     sl.t2s[old] = u32::MAX;
@@ -747,16 +1197,57 @@ impl Draft {
                 sl.s2t[slot] = tok;
                 sl.t2s[t] = slot as u32;
                 sl.dirty_slots[rel] = true;
-                copies.push(Item::Copy(
-                    &buffers[head_buf],
-                    (tok as u64) * sl.row_bytes,
-                    &buffers[sl.buf_idx],
-                    (slot as u64) * sl.row_bytes,
-                    sl.row_bytes,
-                ));
+                updated_slots[rel] = true;
+                any_updated = true;
+                if slot < sl.sel_cache_cap {
+                    let po = self.prev + t * sel_row_b;
+                    let no = self.next + t * sel_row_b;
+                    let dp = &mut sl.sel_prev[slot * RANK..(slot + 1) * RANK];
+                    let dn = &mut sl.sel_next[slot * RANK..(slot + 1) * RANK];
+                    for (o, b) in dp.iter_mut().zip(self.mapping[po..po + sel_row_b].chunks_exact(2)) {
+                        *o = u16::from_le_bytes([b[0], b[1]]);
+                    }
+                    for (o, b) in dn.iter_mut().zip(self.mapping[no..no + sel_row_b].chunks_exact(2)) {
+                        *o = u16::from_le_bytes([b[0], b[1]]);
+                    }
+                }
             }
         }
-        if !copies.is_empty() {
+        if !any_updated {
+            return Ok(());
+        }
+        if sl.is_q4ku {
+            let q4ku_params: Vec<[u32; 8]> = updated_slots
+                .iter()
+                .enumerate()
+                .filter(|(_, u)| **u)
+                .map(|(rel, _)| {
+                    let slot = sl.dyn_base + rel;
+                    q4ku::copy_row_params(H, sl.s2t.len() as u32, V, sl.s2t[slot], slot as u32)
+                })
+                .collect();
+            let pipe = sl.copy_pipe.as_ref().unwrap();
+            let items: Vec<_> = q4ku_params
+                .iter()
+                .map(|p| q4ku::copy_row_item(pipe, p, H, false))
+                .collect();
+            gpu.run_items(&items, 1)?;
+        } else {
+            let copies: Vec<_> = updated_slots
+                .iter()
+                .enumerate()
+                .filter(|(_, u)| **u)
+                .map(|(rel, _)| {
+                    let slot = sl.dyn_base + rel;
+                    Item::Copy(
+                        &buffers[head_buf],
+                        (sl.s2t[slot] as u64) * sl.row_bytes,
+                        &buffers[sl.buf_idx],
+                        (slot as u64) * sl.row_bytes,
+                        sl.row_bytes,
+                    )
+                })
+                .collect();
             gpu.run_items(&copies, 1)?;
         }
         Ok(())
@@ -767,43 +1258,78 @@ impl Draft {
     }
 
     pub(super) fn record_propose(&mut self, gpu: &Gpu) -> Result<()> {
-        let rec = |n: u32| -> Result<RecordedCmd> {
-            let items: Vec<_> = self
-                .layers
-                .iter()
-                .flatten()
-                .chain(&self.output)
-                .chain(std::iter::once(&self.propose_head))
-                .chain(std::iter::once(&self.shortlist_step))
-                .map(|s| s.item(n))
-                .collect();
+        let rec = |n: u32, narrow: bool| -> Result<RecordedCmd> {
+            let mut items = Vec::with_capacity(128);
+            for layer in &self.layers {
+                push_draft_steps(layer, n, &mut items);
+            }
+            push_draft_steps(&self.output, n, &mut items);
+            if narrow {
+                push_draft_steps(&self.propose_head_narrow, n, &mut items);
+                items.push(self.shortlist_step_narrow.as_ref().unwrap().item(n));
+            } else {
+                push_draft_steps(&self.propose_head, n, &mut items);
+                items.push(self.shortlist_step.item(n));
+            }
             gpu.record_items(&items)
         };
-        self.propose_cmds = Some([rec(8)?, rec(16)?]);
+        self.propose_cmds = Some([rec(8, false)?, rec(16, false)?]);
+        if !self.propose_head_narrow.is_empty() && self.shortlist_step_narrow.is_some() {
+            self.propose_cmds_narrow = Some([rec(8, true)?, rec(16, true)?]);
+        }
         Ok(())
     }
 
     pub(super) fn tail(&self, mode: VerifyMode) -> impl Iterator<Item = &Step> {
-        // Greedy needs both [verify_head, op 11 argmax]; Sampled reads raw logits directly and skips op 11.
-        let count = match mode {
-            VerifyMode::None | VerifyMode::SampledDecode => 0,
-            VerifyMode::Sampled => 1,
-            VerifyMode::Greedy => self.verify.len(),
+        let head_slice: &[Step] = match mode {
+            VerifyMode::None => &[],
+            VerifyMode::Sampled => &self.verify_sampled,
+            VerifyMode::SampledDecode => {
+                if self.verify_sampled_decode.is_empty() {
+                    &self.verify_sampled
+                } else {
+                    &self.verify_sampled_decode
+                }
+            }
+            VerifyMode::Greedy => &self.verify,
         };
-        self.verify[..count].iter().chain(&self.encode)
+        head_slice.iter().chain(&self.encode)
     }
 
     pub(super) fn inject_streaming(&self, gpu: &Gpu, n: u32, mode: VerifyMode) -> Result<()> {
         match mode {
-            VerifyMode::None | VerifyMode::SampledDecode => {}
-            VerifyMode::Sampled => execute(gpu, &self.verify[..1], n)?,
+            VerifyMode::None => {}
+            VerifyMode::Sampled => execute(gpu, &self.verify_sampled, n)?,
+            VerifyMode::SampledDecode => {
+                let s = if self.verify_sampled_decode.is_empty() {
+                    &self.verify_sampled
+                } else {
+                    &self.verify_sampled_decode
+                };
+                execute(gpu, s, n)?;
+            }
             VerifyMode::Greedy => execute(gpu, &self.verify, n)?,
         }
         execute(gpu, &self.encode, n)
     }
 
     #[inline]
-    fn decode_sel_row(&self, base: usize, id: u32, dst: &mut [f32; RANK]) {
+    fn decode_sel_row(&self, is_next: bool, id: u32, dst: &mut [f32; RANK]) {
+        if let Some(ref sl) = self.shortlist_vocab {
+            let t = id as usize;
+            if t < sl.t2s.len() {
+                let slot = sl.t2s[t] as usize;
+                if slot < sl.sel_cache_cap {
+                    let src = if is_next { &sl.sel_next } else { &sl.sel_prev };
+                    let row = &src[slot * RANK..(slot + 1) * RANK];
+                    for (o, &h) in dst.iter_mut().zip(row) {
+                        *o = f32::from_bits((h as u32) << 16);
+                    }
+                    return;
+                }
+            }
+        }
+        let base = if is_next { self.next } else { self.prev };
         let off = base + id as usize * RANK * 2;
         let src = &self.mapping[off..off + RANK * 2];
         for (o, b) in dst.iter_mut().zip(src.chunks_exact(2)) {
@@ -825,6 +1351,7 @@ impl Draft {
         &self,
         anchor: u32,
         n: usize,
+        ppr: usize,
         gates: &[f32],
         pairs: &[[f32; 2]],
         mut out_probs: Option<&mut Vec<f32>>,
@@ -841,7 +1368,7 @@ impl Draft {
 
         let mut cand_ids = [[0u32; TOP_K]; MAX_STEPS];
         let mut cand_vals = [[f32::NEG_INFINITY; TOP_K]; MAX_STEPS];
-        for (step, row) in pairs.chunks_exact(self.pairs_per_row).take(eff_steps).enumerate() {
+        for (step, row) in pairs.chunks_exact(ppr).take(eff_steps).enumerate() {
             let top = top16(row);
             for (k, &idx) in top.iter().enumerate() {
                 let [val, raw_tok] = row[idx];
@@ -857,39 +1384,32 @@ impl Draft {
         let mut q_mat = [[0.0f32; RANK]; TOP_K];
 
         // Step 0: transition from committed `anchor` -> `cand[0, k]`
-        self.decode_sel_row(self.prev, anchor, &mut pred_vec);
+        self.decode_sel_row(false, anchor, &mut pred_vec);
         let g0 = &gates[RANK..2 * RANK];
         for r in 0..RANK {
             q_mat[0][r] = pred_vec[r] * g0[r];
         }
         for k in 0..TOP_K {
-            self.decode_sel_row(self.next, cand_ids[0][k], &mut succ_vec);
-            let mut dot = 0.0f32;
-            for r in 0..RANK {
-                dot = q_mat[0][r].mul_add(succ_vec[r], dot);
-            }
-            dp[0][k] = cand_vals[0][k] + dot;
+            self.decode_sel_row(true, cand_ids[0][k], &mut succ_vec);
+            dp[0][k] = cand_vals[0][k] + dot256(&q_mat[0], &succ_vec);
         }
 
         // Steps 1..eff_steps: exact `16 x 16` Viterbi DP!
         for step in 1..eff_steps {
             let g_row = &gates[(1 + step) * RANK..(2 + step) * RANK];
             for p in 0..TOP_K {
-                self.decode_sel_row(self.prev, cand_ids[step - 1][p], &mut pred_vec);
+                self.decode_sel_row(false, cand_ids[step - 1][p], &mut pred_vec);
                 for r in 0..RANK {
                     q_mat[p][r] = pred_vec[r] * g_row[r];
                 }
             }
             for k in 0..TOP_K {
-                self.decode_sel_row(self.next, cand_ids[step][k], &mut succ_vec);
+                self.decode_sel_row(true, cand_ids[step][k], &mut succ_vec);
                 let unary = cand_vals[step][k];
                 let mut best_tot = f32::NEG_INFINITY;
                 let mut best_p = 0u8;
                 for p in 0..TOP_K {
-                    let mut dot = 0.0f32;
-                    for r in 0..RANK {
-                        dot = q_mat[p][r].mul_add(succ_vec[r], dot);
-                    }
+                    let dot = dot256(&q_mat[p], &succ_vec);
                     let tot = dp[step - 1][p] + unary + dot;
                     if tot > best_tot {
                         best_tot = tot;
@@ -921,7 +1441,7 @@ impl Draft {
             out_block.push(win_tok);
 
             if let Some(ref mut op) = out_probs {
-                self.decode_sel_row(self.prev, prev_tok, &mut pred_vec);
+                self.decode_sel_row(false, prev_tok, &mut pred_vec);
                 let g_row = &gates[(1 + step) * RANK..(2 + step) * RANK];
                 for r in 0..RANK {
                     q_mat[0][r] = pred_vec[r] * g_row[r];
@@ -929,12 +1449,8 @@ impl Draft {
                 let mut step_scores = [0.0f32; TOP_K];
                 let mut s_best = f32::NEG_INFINITY;
                 for k in 0..TOP_K {
-                    self.decode_sel_row(self.next, cand_ids[step][k], &mut succ_vec);
-                    let mut dot = 0.0f32;
-                    for r in 0..RANK {
-                        dot = q_mat[0][r].mul_add(succ_vec[r], dot);
-                    }
-                    let sc = cand_vals[step][k] + dot;
+                    self.decode_sel_row(true, cand_ids[step][k], &mut succ_vec);
+                    let sc = cand_vals[step][k] + dot256(&q_mat[0], &succ_vec);
                     step_scores[k] = sc;
                     if sc > s_best {
                         s_best = sc;
@@ -958,11 +1474,13 @@ impl Draft {
         out_block
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn tree_select(
         &self,
         anchor: u32,
         draft_n: usize,
         tree_size: usize,
+        ppr: usize,
         gates: &[f32],
         pairs: &[[f32; 2]],
         cfg: &TreeConfig,
@@ -970,7 +1488,7 @@ impl Draft {
         let eff_steps = draft_n.saturating_sub(1).min(MAX_STEPS);
         let mut cand_ids = [[u32::MAX; TOP_K]; MAX_STEPS];
         let mut unary_vals = [[f32::NEG_INFINITY; TOP_K]; MAX_STEPS];
-        for (step, row) in pairs.chunks_exact(self.pairs_per_row).take(eff_steps).enumerate() {
+        for (step, row) in pairs.chunks_exact(ppr).take(eff_steps).enumerate() {
             let top = top16_checked(row);
             for (k, slot) in top.iter().enumerate() {
                 let Some(idx) = *slot else {
@@ -988,7 +1506,7 @@ impl Draft {
         let mut q_mat = [[0.0f32; RANK]; TOP_K];
 
         if eff_steps > 0 {
-            self.decode_sel_row(self.prev, anchor.min(V - 1), &mut pred_vec);
+            self.decode_sel_row(false, anchor.min(V - 1), &mut pred_vec);
             let g0 = &gates[RANK..2 * RANK];
             for r in 0..RANK {
                 q_mat[0][r] = pred_vec[r] * g0[r];
@@ -998,12 +1516,8 @@ impl Draft {
                 if cid >= V {
                     continue;
                 }
-                self.decode_sel_row(self.next, cid, &mut succ_vec);
-                let mut dot = 0.0f32;
-                for r in 0..RANK {
-                    dot = q_mat[0][r].mul_add(succ_vec[r], dot);
-                }
-                trans_edges[0][0][k] = dot;
+                self.decode_sel_row(true, cid, &mut succ_vec);
+                trans_edges[0][0][k] = dot256(&q_mat[0], &succ_vec);
             }
         }
 
@@ -1015,7 +1529,7 @@ impl Draft {
                     q_mat[p].fill(0.0);
                     continue;
                 }
-                self.decode_sel_row(self.prev, pid, &mut pred_vec);
+                self.decode_sel_row(false, pid, &mut pred_vec);
                 for r in 0..RANK {
                     q_mat[p][r] = pred_vec[r] * g_row[r];
                 }
@@ -1025,16 +1539,12 @@ impl Draft {
                 if cid >= V {
                     continue;
                 }
-                self.decode_sel_row(self.next, cid, &mut succ_vec);
+                self.decode_sel_row(true, cid, &mut succ_vec);
                 for p in 0..TOP_K {
                     if cand_ids[step - 1][p] >= V {
                         continue;
                     }
-                    let mut dot = 0.0f32;
-                    for r in 0..RANK {
-                        dot = q_mat[p][r].mul_add(succ_vec[r], dot);
-                    }
-                    trans_edges[step][p][k] = dot;
+                    trans_edges[step][p][k] = dot256(&q_mat[p], &succ_vec);
                 }
             }
         }
@@ -1049,6 +1559,23 @@ impl Draft {
             cfg,
         )
     }
+}
+
+#[inline]
+fn dot256(a: &[f32; RANK], b: &[f32; RANK]) -> f32 {
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let mut i = 0;
+    while i < RANK {
+        s0 = a[i].mul_add(b[i], s0);
+        s1 = a[i + 1].mul_add(b[i + 1], s1);
+        s2 = a[i + 2].mul_add(b[i + 2], s2);
+        s3 = a[i + 3].mul_add(b[i + 3], s3);
+        i += 4;
+    }
+    (s0 + s1) + (s2 + s3)
 }
 
 // Merge the sorted partition winners, keeping earlier IDs on ties.
@@ -1124,7 +1651,11 @@ fn shortlist_matches_stable_sort() -> Result<()> {
     let out = gpu.alloc((pairs.len() * 8) as u64)?;
     let step = Step {
         pipe: pipeline(&gpu, 13, 0, &[&logits, &out, &frame])?,
+        batch_pipe: None,
         tiled: None,
+        q4ku: None,
+        bf16_nax: None,
+        fused_ffn_prefill: None,
         attn_fast: None,
         params: [V, 0, 0, 0, 0, 0, 0, 0],
         op: 13,
@@ -1357,6 +1888,72 @@ pub(super) fn verify_tree_greedy(
     }
 }
 
+fn verify_prefix_sampled_top64(
+    block: &[u32],
+    top64: &[TopPair],
+    cfg: &SampleCfg,
+    rng: &mut Rng,
+    sink: &mut dyn FnMut(u32) -> bool,
+) -> Result<(usize, usize, u32, bool)> {
+    anyhow::ensure!(
+        !block.is_empty() && top64.len() >= block.len() * TOP64,
+        "empty or undersized top64 verification block"
+    );
+    let mut row_pairs = [(0.0f32, 0u32); TOP64];
+    for i in 0..block.len() {
+        for (dst, src) in row_pairs.iter_mut().zip(&top64[i * TOP64..(i + 1) * TOP64]) {
+            *dst = (src.val, src.id);
+        }
+        let token = sample::sample_from_top_k(&row_pairs, cfg, rng);
+        let matched = block.get(i + 1) == Some(&token);
+        let stop = !sink(token);
+        if !matched || stop {
+            return Ok((i + 1, i + usize::from(matched), token, stop));
+        }
+    }
+    unreachable!()
+}
+
+pub(super) fn verify_tree_sampled_top64(
+    tree: &DraftTree,
+    top64: &[TopPair],
+    cfg: &SampleCfg,
+    rng: &mut Rng,
+    sink: &mut dyn FnMut(u32) -> bool,
+) -> Result<(Vec<usize>, usize, usize, u32, bool)> {
+    anyhow::ensure!(
+        !tree.tokens.is_empty() && top64.len() >= tree.tokens.len() * TOP64,
+        "empty or undersized top64 verification tree"
+    );
+    let mut cur = 0usize;
+    let mut path = Vec::with_capacity(tree.tokens.len());
+    path.push(0);
+    let mut accepted = 0usize;
+    let mut row_pairs = [(0.0f32, 0u32); TOP64];
+    loop {
+        for (dst, src) in row_pairs.iter_mut().zip(&top64[cur * TOP64..(cur + 1) * TOP64]) {
+            *dst = (src.val, src.id);
+        }
+        let token = sample::sample_from_top_k(&row_pairs, cfg, rng);
+        let next_child = (1..tree.tokens.len())
+            .find(|&c| tree.parents[c] == cur as i32 && tree.tokens[c] == token);
+        let stop = !sink(token);
+        if let Some(child) = next_child {
+            accepted += 1;
+            if stop {
+                let emitted = path.len();
+                return Ok((path, emitted, accepted, token, true));
+            }
+            path.push(child);
+            cur = child;
+        } else {
+            let emitted = path.len();
+            return Ok((path, emitted, accepted, token, stop));
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) fn verify_tree_sampled(
     tree: &DraftTree,
     logits_buf: &mut [f32],
@@ -1768,13 +2365,39 @@ struct DraftPacer {
     plain: Option<Duration>,
     samples: usize,
     previous: Option<(Duration, usize)>,
+    window: std::collections::VecDeque<(Duration, usize)>,
     pause: usize,
     misses: u32,
+    fast_verify: bool,
+    seeded: bool,
 }
 
 impl DraftPacer {
+    const FAST_WINDOW: usize = 8;
+
+    fn for_engine(fast_verify: bool, seeded_plain: Option<Duration>) -> Self {
+        let mut p = Self {
+            fast_verify,
+            ..Self::default()
+        };
+        if fast_verify {
+            if let Some(plain) = seeded_plain {
+                p.plain = Some(plain);
+                p.samples = 3;
+                p.seeded = true;
+            }
+        }
+        p
+    }
+
+    fn default_width(&self) -> usize {
+        if self.fast_verify { 15 } else { 7 }
+    }
+
     fn ready(&self, left: usize) -> bool {
-        self.samples >= 3 && self.pause == 0 && (left >= 16 || self.previous.is_some())
+        self.samples >= 3
+            && self.pause == 0
+            && (left >= 16 || self.previous.is_some() || !self.window.is_empty())
     }
 
     /// Repeated output verifies cheaply, so it may skip the pacing wait — but
@@ -1793,13 +2416,39 @@ impl DraftPacer {
     }
 
     fn observe_round(&mut self, elapsed: Duration, emitted: usize) -> usize {
+        if self.fast_verify {
+            let Some(plain) = self.plain else {
+                return self.default_width();
+            };
+            if self.window.len() == Self::FAST_WINDOW {
+                self.window.pop_front();
+            }
+            self.window.push_back((elapsed, emitted));
+            if self.window.len() < Self::FAST_WINDOW {
+                return 15;
+            }
+            let win_time: Duration = self.window.iter().map(|(d, _)| *d).sum();
+            let win_emitted: usize = self.window.iter().map(|(_, c)| *c).sum();
+            let budget = plain.saturating_mul(win_emitted as u32);
+            if win_time >= budget {
+                self.pause = 24 << self.misses.min(1);
+                self.misses = self.misses.saturating_add(1);
+                self.window.clear();
+                self.plain = None;
+                self.samples = 0;
+                self.seeded = false;
+            } else {
+                self.misses = 0;
+            }
+            return 15;
+        }
         let Some((last, count)) = self.previous.replace((elapsed, emitted)) else {
-            return 7;
+            return self.default_width();
         };
         // A forced repetitive round can run without a baseline; keep the width
         // rather than comparing against a plain step that was never timed.
         let Some(plain) = self.plain else {
-            return 7;
+            return self.default_width();
         };
         let budget = plain * (count + emitted) as u32;
         if elapsed + last >= budget {
@@ -1808,10 +2457,14 @@ impl DraftPacer {
             self.previous = None;
             self.plain = None;
             self.samples = 0;
-            7
+            self.default_width()
         } else {
             self.misses = 0;
-            if emitted >= 6 && count >= 6 { 15 } else { 7 }
+            if emitted >= 6 && count >= 6 {
+                15
+            } else {
+                7
+            }
         }
     }
 }
@@ -1876,6 +2529,35 @@ fn repetitive_output_only_skips_wait_when_calibrated() {
     assert!(p.wait(true, 100));
 }
 
+#[test]
+fn fast_verify_pacer_tolerates_two_zero_rounds_and_pauses_on_sustained_miss() {
+    let ms = Duration::from_millis;
+    // Seeded fast_verify pacer starts ready immediately without 3 warmup plain steps.
+    let mut p = DraftPacer::for_engine(true, Some(ms(52)));
+    assert!(p.ready(100));
+    assert!(!p.wait(false, 100));
+
+    // Six normal rounds (3 emitted in 70ms) followed by TWO 0/15 rounds (1 emitted in 70ms):
+    // 8-round total = 560ms vs budget 52ms * (6*3 + 2*1 = 20) = 1040ms -> must NOT pause!
+    for _ in 0..6 {
+        assert_eq!(p.observe_round(ms(70), 3), 15);
+    }
+    for _ in 0..2 {
+        assert_eq!(p.observe_round(ms(70), 1), 15);
+        assert_eq!(p.pause, 0, "two 0/15 rounds in a healthy stream must not pause fast_verify");
+    }
+
+    // Sustained 8 consecutive losing rounds (1 emitted in 70ms vs plain 52ms) MUST pause for 24 tokens.
+    let mut q = DraftPacer::for_engine(true, Some(ms(52)));
+    for r in 0..7 {
+        assert_eq!(q.observe_round(ms(70), 1), 15);
+        assert_eq!(q.pause, 0, "should not pause before 8-round window fills (round {r})");
+    }
+    assert_eq!(q.observe_round(ms(70), 1), 15);
+    assert_eq!(q.pause, 24);
+    assert!(!q.ready(100));
+}
+
 impl Glimmer {
     pub fn open(g: &Gguf, ctx: u32, path: Option<&Path>, n: usize) -> Result<(Gpu, Self)> {
         Self::open_opts(g, ctx, path, n, false)
@@ -1888,13 +2570,33 @@ impl Glimmer {
         n: usize,
         auto_discovered: bool,
     ) -> Result<(Gpu, Self)> {
+        Self::open_opts_slots(g, ctx, path, n, auto_discovered, 1)
+    }
+
+    pub fn open_opts_slots(
+        g: &Gguf,
+        ctx: u32,
+        path: Option<&Path>,
+        n: usize,
+        auto_discovered: bool,
+        slots: usize,
+    ) -> Result<(Gpu, Self)> {
+        let extra_slots_bytes = if slots > 1 {
+            let extra = (slots - 1) as u64;
+            let swa_ring = u64::from(ctx.min(WINDOW + CHUNK));
+            let row_b: u64 = if kv_q8_enabled() { 2 * 68 * 4 } else { 2 * 128 * 4 };
+            extra * (39 * swa_ring + 13 * u64::from(ctx.min(4096))) * row_b
+                + if path.is_some() && n != 0 { extra * 5 * swa_ring * 1024 * 4 } else { 0 }
+        } else {
+            0
+        };
         let Some(path) = path.filter(|_| n != 0) else {
             ensure!(
                 n == 0 || n == usize::MAX,
                 "Glimmer --n-draft requires --draft <assistant.gguf>"
             );
-            let gpu = device(g, ctx)?;
-            let model = Self::new(g, &gpu, ctx)?;
+            let gpu = device_for(g, ctx, extra_slots_bytes)?;
+            let model = Self::build_with_slots(g, &gpu, ctx, None, slots)?;
             return Ok((gpu, model));
         };
         let auto = n == usize::MAX;
@@ -1905,7 +2607,7 @@ impl Glimmer {
         let dg = Gguf::open(path)?;
         let bytes = dg.primary_mapping().0.len() as u64;
         let scratch_mib = if auto { 136 } else { 96 };
-        let gpu = device_for(g, ctx, bytes + (scratch_mib << 20))?;
+        let gpu = device_for(g, ctx, bytes + (scratch_mib << 20) + extra_slots_bytes)?;
         if g.primary_mapping().0.len() as u64 + bytes > gpu.device_local_heap_bytes() {
             if auto_discovered {
                 anyhow::bail!(
@@ -1917,13 +2619,14 @@ impl Glimmer {
                 "warning: Glimmer + DFlash exceed Metal working set; paging may make --no-draft faster"
             );
         }
-        let model = Self::build(g, &gpu, ctx, Some((&dg, n)))?;
+        let model = Self::build_with_slots(g, &gpu, ctx, Some((&dg, n)), slots)?;
         let width = if auto {
             "adaptive 7/15".to_owned()
         } else {
             n.to_string()
         };
         let sl_note = match model.draft.as_ref().and_then(|d| d.shortlist_vocab.as_ref()) {
+            Some(sl) if sl.narrow_cap > 0 => format!("shortlist={}/{}", sl.narrow_cap, sl.s2t.len()),
             Some(sl) => format!("shortlist={}", sl.s2t.len()),
             None => format!("vocab={V}"),
         };
@@ -1965,46 +2668,57 @@ impl Glimmer {
         gpu: &Gpu,
         anchor: u32,
         n: usize,
-    ) -> Result<(Vec<f32>, Vec<[f32; 2]>)> {
+    ) -> Result<(Vec<f32>, Vec<[f32; 2]>, usize)> {
         if let Some(ref mut d) = self.draft {
             d.flush_shortlist_reset(gpu, &self.buffers, self.head_buf)?;
         }
         let d = self.draft.as_ref().unwrap();
+        let use_narrow = d.use_narrow_for(&[anchor]);
         let mut block = vec![MASK; n];
         block[0] = anchor;
         let mut inputs = vec![0.; self.hidden * n];
         let bytes = self.hidden / self.emb_type.block_elems() as usize
             * self.emb_type.block_bytes() as usize;
+        let emb_data = self.emb_slice();
         for (&id, row) in block
             .iter()
             .take(2)
             .zip(inputs.chunks_exact_mut(self.hidden))
         {
-            let start = self.emb + id as usize * bytes;
-            quant::dequant_row(self.emb_type, &self.mapping[start..start + bytes], row);
+            let start = id as usize * bytes;
+            quant::dequant_row(self.emb_type, &emb_data[start..start + bytes], row);
         }
         for i in 2..n {
             inputs.copy_within(self.hidden..2 * self.hidden, i * self.hidden);
         }
+        let pos = self.history.len();
         gpu.write_buf(
             &self.buffers[0],
-            bytemuck::cast_slice(&[self.history.len() as u32, n as u32, 0, 0]),
+            bytemuck::cast_slice(&[pos as u32, n as u32, 0, 0]),
         )?;
         gpu.write_buf(&self.buffers[1], bytemuck::cast_slice(&inputs))?;
         let resident = self.decode.len() == 1;
         if let (true, true) = (resident, n == 8 || n == 16) {
-            if let Some(cmds) = d.propose_cmds.as_ref() {
+            let cmds_opt = if use_narrow {
+                d.propose_cmds_narrow.as_ref()
+            } else {
+                d.propose_cmds.as_ref()
+            };
+            if let Some(cmds) = cmds_opt {
                 gpu.submit_recorded(&cmds[usize::from(n == 16)])?;
             } else {
-                let items: Vec<_> = d
-                    .layers
-                    .iter()
-                    .flatten()
-                    .chain(&d.output)
-                    .chain(std::iter::once(&d.propose_head))
-                    .chain(std::iter::once(&d.shortlist_step))
-                    .map(|s| s.item(n as u32))
-                    .collect();
+                let mut items = Vec::with_capacity(128);
+                for layer in &d.layers {
+                    push_draft_steps(layer, n as u32, &mut items);
+                }
+                push_draft_steps(&d.output, n as u32, &mut items);
+                if use_narrow {
+                    push_draft_steps(&d.propose_head_narrow, n as u32, &mut items);
+                    items.push(d.shortlist_step_narrow.as_ref().unwrap().item(n as u32));
+                } else {
+                    push_draft_steps(&d.propose_head, n as u32, &mut items);
+                    items.push(d.shortlist_step.item(n as u32));
+                }
                 gpu.run_items(&items, 1)?;
             }
         } else {
@@ -2015,22 +2729,31 @@ impl Glimmer {
                 }
                 layers = &[];
             }
-            let items: Vec<_> = layers
-                .iter()
-                .flatten()
-                .chain(&d.output)
-                .chain(std::iter::once(&d.propose_head))
-                .chain(std::iter::once(&d.shortlist_step))
-                .map(|s| s.item(n as u32))
-                .collect();
+            let mut items = Vec::with_capacity(128);
+            for layer in layers {
+                push_draft_steps(layer, n as u32, &mut items);
+            }
+            push_draft_steps(&d.output, n as u32, &mut items);
+            if use_narrow {
+                push_draft_steps(&d.propose_head_narrow, n as u32, &mut items);
+                items.push(d.shortlist_step_narrow.as_ref().unwrap().item(n as u32));
+            } else {
+                push_draft_steps(&d.propose_head, n as u32, &mut items);
+                items.push(d.shortlist_step.item(n as u32));
+            }
             gpu.run_items(&items, 1)?;
         }
-        let ppr = d.pairs_per_row;
+        // Draft layers write `n` noise KV rows into Draft SWA rings at [pos..pos+n);
+        // advance `oldest` so a later rewind cannot read overwritten Draft SWA slots.
+        self.oldest = self
+            .oldest
+            .max((pos + n).saturating_sub(self.swa_ring as usize));
+        let ppr = d.pairs_per_row_for(use_narrow);
         let mut gates = vec![0f32; n * RANK];
         gpu.read_buf(&self.buffers[d.gate], bytemuck::cast_slice_mut(&mut gates))?;
         let mut pairs = vec![[0f32; 2]; (n - 1) * ppr];
         gpu.read_buf(&self.buffers[d.pairs], bytemuck::cast_slice_mut(&mut pairs))?;
-        Ok((gates, pairs))
+        Ok((gates, pairs, ppr))
     }
 
     fn propose_viterbi(
@@ -2040,9 +2763,9 @@ impl Glimmer {
         n: usize,
         out_probs: Option<&mut Vec<f32>>,
     ) -> Result<Vec<u32>> {
-        let (gates, pairs) = self.run_draft_propose_gpu(gpu, anchor, n)?;
+        let (gates, pairs, ppr) = self.run_draft_propose_gpu(gpu, anchor, n)?;
         let d = self.draft.as_ref().unwrap();
-        Ok(d.viterbi_select(anchor, n, &gates, &pairs, out_probs))
+        Ok(d.viterbi_select(anchor, n, ppr, &gates, &pairs, out_probs))
     }
 
     fn propose_tree(
@@ -2053,9 +2776,9 @@ impl Glimmer {
         tree_size: usize,
         cfg: &TreeConfig,
     ) -> Result<DraftTree> {
-        let (gates, pairs) = self.run_draft_propose_gpu(gpu, anchor, draft_n)?;
+        let (gates, pairs, ppr) = self.run_draft_propose_gpu(gpu, anchor, draft_n)?;
         let d = self.draft.as_ref().unwrap();
-        Ok(d.tree_select(anchor, draft_n, tree_size, &gates, &pairs, cfg))
+        Ok(d.tree_select(anchor, draft_n, tree_size, ppr, &gates, &pairs, cfg))
     }
 
     pub(super) fn speculate(
@@ -2083,19 +2806,30 @@ impl Glimmer {
         let limit = self.draft.as_ref().unwrap().width;
         let adaptive = limit == usize::MAX;
         let output_start = self.history.len();
-        let mut width = if adaptive { 7 } else { limit };
+        let mut width = if adaptive {
+            if self.q4ku_active { 15 } else { 7 }
+        } else {
+            limit
+        };
         let profile = std::env::var_os("LUNATIC_DFLASH_PROFILE").is_some();
         // Default timed prose/code trial in adaptive mode (`LUNATIC_GLIMMER_PROSE=0` opts out to repetitive-only).
         let prose_disabled = std::env::var("LUNATIC_GLIMMER_PROSE").as_deref() == Ok("0");
         let probe = adaptive && count >= 24 && !prose_disabled;
-        let mut pacer = probe.then(DraftPacer::default);
+        let is_sampled = sampled_cfg.is_some();
+        let is_long_split = output_start >= 256 && !(is_sampled && self.kv_q8);
+        let seeded_plain = self.cached_plain.and_then(|(cpos, csamp, csplit, cdur)| {
+            (csamp == is_sampled && csplit == is_long_split && cpos.abs_diff(output_start) < 2048)
+                .then_some(cdur)
+        });
+        let mut pacer = probe.then(|| DraftPacer::for_engine(self.q4ku_active, seeded_plain));
+        let (cost8_ratio, cost16_ratio) = if self.q4ku_active { (1.05f32, 1.12f32) } else { (2.38f32, 4.06f32) };
 
         let max_ver_rows = ((self.buffers[2].size as usize) / ((V as usize) * 4)).min(self.chunk as usize);
         let mut burst = (left >= 4 && max_ver_rows >= 8)
             .then(|| ShadowBurstDrafter::new(&self.history, prediction, views));
         let mut copy_width = 16usize.min(max_ver_rows);
         let mut copy_cooldown: usize = 0;
-        let mut raw_logits = Vec::new();
+        let mut top64_buf = vec![TopPair::default(); (CHUNK as usize) * TOP64];
         let mut step_probs = Vec::with_capacity(MAX_STEPS);
         let mut ewma_emp_acc = 4.0f32;
         let mut ewma_pred_acc = 4.0f32;
@@ -2141,6 +2875,13 @@ impl Glimmer {
                 };
                 if let Some(p) = &mut pacer {
                     p.observe_plain(begin.elapsed());
+                    if !p.seeded && p.samples >= 3 {
+                        if let Some(plain_d) = p.plain {
+                            let cur_pos = self.history.len();
+                            let cur_split = cur_pos >= 256 && !(is_sampled && self.kv_q8);
+                            self.cached_plain = Some((cur_pos, is_sampled, cur_split, plain_d));
+                        }
+                    }
                 }
                 left -= 1;
                 if !sink(anchor) {
@@ -2175,7 +2916,7 @@ impl Glimmer {
                         let alpha = (ewma_emp_acc / ewma_pred_acc.max(0.35)).clamp(0.65, 2.0);
                         let exp7: f32 = tree.node_probs[1..8].iter().sum();
                         let exp15: f32 = tree.node_probs[1..16].iter().sum();
-                        if (1.0 + exp7 * alpha) / 2.38 >= (1.0 + exp15 * alpha) / 4.06 {
+                        if (1.0 + exp7 * alpha) / cost8_ratio >= (1.0 + exp15 * alpha) / cost16_ratio {
                             tree.truncate(8);
                             pred_acc_this_round = exp7;
                         } else {
@@ -2187,30 +2928,19 @@ impl Glimmer {
                     let n = tree.tokens.len();
                     let draft_time = begin.elapsed();
                     self.run_tree_verify(gpu, &tree, mode)?;
-                    let (winners_buf, scale, cap) = {
+                    let (winners_buf, top64_buf_idx) = {
                         let d = self.draft.as_mut().unwrap();
                         d.rounds += 1;
                         d.proposed += n - 1;
-                        if mode == VerifyMode::SampledDecode {
-                            (d.winners, 1.0, 0.0)
-                        } else {
-                            let hp = d.verify[1].params;
-                            (d.winners, f32::from_bits(hp[6]), f32::from_bits(hp[7]))
-                        }
+                        (d.winners, d.top64)
                     };
                     let (path, emitted, accepted, last, stop) = if let Some(cfg) = sampled_cfg {
-                        raw_logits.resize(n * V as usize, 0.0);
-                        gpu.read_buf(&self.buffers[2], bytemuck::cast_slice_mut(&mut raw_logits))?;
-                        verify_tree_sampled(
-                            &tree,
-                            &mut raw_logits,
-                            V as usize,
-                            scale,
-                            cap,
-                            cfg,
-                            &mut rng,
-                            sink,
-                        )?
+                        ensure!(n <= CHUNK as usize, "tree verify rows {n} exceed top64 cap {CHUNK}");
+                        gpu.read_buf(
+                            &self.buffers[top64_buf_idx],
+                            bytemuck::cast_slice_mut(&mut top64_buf[..n * TOP64]),
+                        )?;
+                        verify_tree_sampled_top64(&tree, &top64_buf[..n * TOP64], cfg, &mut rng, sink)?
                     } else {
                         let mut winners = [0u32; MAX_TREE_NODES];
                         gpu.read_buf(
@@ -2270,7 +3000,7 @@ impl Glimmer {
                                     }
                                     exp15 += surv;
                                 }
-                                if (1.0 + exp7) / 2.38 >= (1.0 + exp15) / 4.06 {
+                                if (1.0 + exp7) / cost8_ratio >= (1.0 + exp15) / cost16_ratio {
                                     b.truncate(8);
                                     pred_acc_this_round = exp7 / alpha.max(0.25);
                                 } else {
@@ -2291,32 +3021,21 @@ impl Glimmer {
                     let n = block.len();
                     let draft_time = begin.elapsed();
                     self.run_inner(gpu, &block, true, mode)?;
-                    let (winners_buf, scale, cap) = {
+                    let (winners_buf, top64_buf_idx) = {
                         let d = self.draft.as_mut().unwrap();
                         if !copying {
                             d.rounds += 1;
                             d.proposed += n - 1;
                         }
-                        if mode == VerifyMode::SampledDecode {
-                            (d.winners, 1.0, 0.0)
-                        } else {
-                            let hp = d.verify[1].params;
-                            (d.winners, f32::from_bits(hp[6]), f32::from_bits(hp[7]))
-                        }
+                        (d.winners, d.top64)
                     };
                     let (emitted, accepted, last, stop) = if let Some(cfg) = sampled_cfg {
-                        raw_logits.resize(n * V as usize, 0.0);
-                        gpu.read_buf(&self.buffers[2], bytemuck::cast_slice_mut(&mut raw_logits))?;
-                        verify_prefix_sampled(
-                            &block,
-                            &mut raw_logits,
-                            V as usize,
-                            scale,
-                            cap,
-                            cfg,
-                            &mut rng,
-                            sink,
-                        )?
+                        ensure!(n <= CHUNK as usize, "verify rows {n} exceed top64 cap {CHUNK}");
+                        gpu.read_buf(
+                            &self.buffers[top64_buf_idx],
+                            bytemuck::cast_slice_mut(&mut top64_buf[..n * TOP64]),
+                        )?;
+                        verify_prefix_sampled_top64(&block, &top64_buf[..n * TOP64], cfg, &mut rng, sink)?
                     } else {
                         let mut winners = [0u32; MAX_CHUNK as usize];
                         gpu.read_buf(
@@ -2360,11 +3079,14 @@ impl Glimmer {
                 }
             } else if let Some(p) = &mut pacer {
                 width = p.observe_round(round_time, emitted);
-                if profile && p.pause != 0 {
-                    eprintln!(
-                        "Glimmer: draft slower than greedy, pausing for {} tokens",
-                        p.pause
-                    );
+                if p.pause != 0 {
+                    self.cached_plain = None;
+                    if profile {
+                        eprintln!(
+                            "Glimmer: draft slower than greedy, pausing for {} tokens",
+                            p.pause
+                        );
+                    }
                 }
             } else {
                 let eff_prop = if tree_round {
@@ -2454,19 +3176,22 @@ impl Draft {
             eprintln!("  draft N={n:2} {name:<18}: {:7.3} ms", ts[3]);
             Ok(ts[3])
         };
-        let l_items: Vec<_> = self.layers.iter().flatten().map(|s| s.item(n as u32)).collect();
-        let o_items: Vec<_> = self.output.iter().map(|s| s.item(n as u32)).collect();
-        let h_items = [self.propose_head.item(n as u32)];
+        let mut l_items = Vec::with_capacity(128);
+        for layer in &self.layers {
+            push_draft_steps(layer, n as u32, &mut l_items);
+        }
+        let mut o_items = Vec::new();
+        push_draft_steps(&self.output, n as u32, &mut o_items);
+        let mut h_items = Vec::new();
+        push_draft_steps(&self.propose_head, n as u32, &mut h_items);
         let s_items = [self.shortlist_step.item(n as u32)];
-        let all: Vec<_> = self
-            .layers
-            .iter()
-            .flatten()
-            .chain(&self.output)
-            .chain(std::iter::once(&self.propose_head))
-            .chain(std::iter::once(&self.shortlist_step))
-            .map(|s| s.item(n as u32))
-            .collect();
+        let mut all = Vec::with_capacity(160);
+        for layer in &self.layers {
+            push_draft_steps(layer, n as u32, &mut all);
+        }
+        push_draft_steps(&self.output, n as u32, &mut all);
+        push_draft_steps(&self.propose_head, n as u32, &mut all);
+        all.push(self.shortlist_step.item(n as u32));
         let head_lbl = match &self.shortlist_vocab {
             Some(sl) => format!("propose_head_{}k", sl.s2t.len() / 1024),
             None => "propose_head_202k".to_owned(),
@@ -2490,15 +3215,40 @@ impl Draft {
         let mut probs = Vec::with_capacity(MAX_STEPS);
         for t in &mut cts {
             let t0 = Instant::now();
-            let out = self.viterbi_select(block[0], n, &gates, &pairs, Some(&mut probs));
+            let out = self.viterbi_select(block[0], n, self.pairs_per_row, &gates, &pairs, Some(&mut probs));
             std::hint::black_box(out);
             *t = t0.elapsed().as_secs_f64() * 1e3;
         }
         cts.sort_by(f64::total_cmp);
+        let tcfg = TreeConfig::from_env();
+        let mut tts = [0f64; 7];
+        for t in &mut tts {
+            let t0 = Instant::now();
+            let tr = self.tree_select(block[0], n, n, self.pairs_per_row, &gates, &pairs, &tcfg);
+            std::hint::black_box(tr);
+            *t = t0.elapsed().as_secs_f64() * 1e3;
+        }
+        tts.sort_by(f64::total_cmp);
+        if !self.propose_head_narrow.is_empty() && self.shortlist_step_narrow.is_some() {
+            let mut hn_items = Vec::new();
+            push_draft_steps(&self.propose_head_narrow, n as u32, &mut hn_items);
+            let sn_items = [self.shortlist_step_narrow.as_ref().unwrap().item(n as u32)];
+            let mut all_n = Vec::with_capacity(160);
+            for layer in &self.layers {
+                push_draft_steps(layer, n as u32, &mut all_n);
+            }
+            push_draft_steps(&self.output, n as u32, &mut all_n);
+            push_draft_steps(&self.propose_head_narrow, n as u32, &mut all_n);
+            all_n.push(self.shortlist_step_narrow.as_ref().unwrap().item(n as u32));
+            let _ = bench("propose_head_narrow", &hn_items)?;
+            let _ = bench("shortlist_op13_nar", &sn_items)?;
+            let _ = bench("FULL_GPU_NARROW", &all_n)?;
+        }
         eprintln!(
-            "  draft N={n:2} readback={:.3}ms viterbi_dp={:.3}ms sum_parts={:.3}ms full_gpu={:.3}ms",
+            "  draft N={n:2} readback={:.3}ms viterbi_dp={:.3}ms tree_select={:.3}ms sum_parts={:.3}ms full_gpu={:.3}ms",
             rts[3],
             cts[3],
+            tts[3],
             t_l + t_o + t_h + t_s,
             t_all
         );

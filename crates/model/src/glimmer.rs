@@ -18,6 +18,7 @@ fn common_prefix_len_gl(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
+#[cfg(test)]
 fn compact_ring_kv_items<'a>(
     buf: &'a Buf,
     ring: usize,
@@ -71,26 +72,69 @@ fn kv_bytes_for(ctx: u32, chunk: u32, kv_q8: bool) -> u64 {
     (13 * u64::from(ctx) + 39 * u64::from(ctx.min(WINDOW + chunk))) * 2 * per_head
 }
 
-fn choose_chunk(g: &Gguf, gpu: &Gpu, ctx: u32, draft_bytes: u64, streaming: bool, kv_q8: bool) -> u32 {
+fn parse_chunk_override(raw: Option<&str>, ctx: u32, slots: usize) -> Option<u32> {
+    let parsed = raw?.trim().parse::<u32>().ok()?;
+    if !matches!(parsed, 64 | 128 | 256 | 512 | 1024 | 2048) {
+        return None;
+    }
+    // Multi-slot `BATCH_META` holds at most 1024 rows and 1024 tiles per wave.
+    let slot_cap = if slots > 1 { 1024 } else { 2048 };
+    let cap = slot_cap.min(ctx.max(CHUNK));
+    let mut c = parsed.min(slot_cap);
+    while c > cap && c > CHUNK {
+        c /= 2;
+    }
+    Some(c)
+}
+
+fn choose_chunk(
+    g: &Gguf,
+    gpu: &Gpu,
+    ctx: u32,
+    draft_bytes: u64,
+    streaming: bool,
+    kv_q8: bool,
+    q4ku: bool,
+    slots: usize,
+) -> u32 {
     if streaming || !gpu.has_metal4() || ctx <= CHUNK {
         return CHUNK;
     }
-    if let Ok(val) = std::env::var("LUNATIC_GLIMMER_CHUNK") {
-        if let Ok(parsed) = val.parse::<u32>() {
-            if matches!(parsed, 64 | 128 | 256) {
-                return parsed;
-            }
-        }
+    if let Some(parsed) =
+        parse_chunk_override(std::env::var("LUNATIC_GLIMMER_CHUNK").ok().as_deref(), ctx, slots)
+    {
+        return parsed;
     }
     let budget = gpu.device_local_heap_bytes();
-    let kv = kv_bytes_for(ctx, MAX_CHUNK, kv_q8);
-    let weights = g.primary_mapping().0.len() as u64 + draft_bytes;
-    let scratch_est = 1300u64 << 20; // ~1.1 GiB + extra 256-tok scratch margin
-    if weights + kv + scratch_est + (2 << 30) <= budget {
-        MAX_CHUNK
+    let weights = if q4ku {
+        (g.primary_mapping().0.len() as u64 * 132) / 144 + (draft_bytes * 132) / 144
     } else {
-        CHUNK
+        g.primary_mapping().0.len() as u64 + draft_bytes
+    };
+    let row_b: u64 = if kv_q8 { 2 * 68 * 4 } else { 2 * 128 * 4 };
+    let candidates: &[u32] = if q4ku { &[1024, 512, 256, CHUNK] } else { &[MAX_CHUNK, CHUNK] };
+    for &c in candidates {
+        if c > ctx && c > CHUNK {
+            continue;
+        }
+        let swa_ring = u64::from(ctx.min(WINDOW + c));
+        let mut kv = kv_bytes_for(ctx, c, kv_q8);
+        if slots > 1 {
+            let extra = (slots - 1) as u64;
+            let min_extra_glob = u64::from(ctx.min(4096));
+            kv += extra * 39 * swa_ring * row_b;
+            kv += extra * 13 * min_extra_glob * row_b;
+            if draft_bytes > 0 {
+                kv += extra * 5 * swa_ring * 1024 * 4;
+            }
+        }
+        // Scale scratch estimate with chunk (256 -> ~1.1 GiB, 1024 -> ~1.55 GiB).
+        let scratch_est = (1050u64 + u64::from(c) / 2) << 20;
+        if weights + kv + scratch_est + (2 << 30) <= budget {
+            return c;
+        }
     }
+    CHUNK
 }
 
 fn reusable(history: &[u32], ids: &[u32], oldest: usize, head: bool) -> usize {
@@ -108,7 +152,29 @@ fn reusable(history: &[u32], ids: &[u32], oldest: usize, head: bool) -> usize {
         hit
     }
 }
+
+/// Prefix length reusable from a ring snapshot taken at `snap_pos` with earliest live entry `snap_oldest`.
+/// A ring of `swa_ring` slots taken at `snap_pos` holds `[eff_oldest .. snap_pos)` uncorrupted, so any
+/// hit `h <= snap_pos` whose window start `h.saturating_sub(WINDOW - 1) >= eff_oldest` is exact.
+fn snapshot_reusable(
+    tokens: &[u32],
+    snap_pos: usize,
+    snap_oldest: usize,
+    swa_ring: usize,
+    ids: &[u32],
+    head: bool,
+) -> usize {
+    let cap = tokens.len().min(snap_pos);
+    let eff_oldest = snap_oldest.max(snap_pos.saturating_sub(swa_ring));
+    reusable(&tokens[..cap], ids, eff_oldest, head)
+}
+#[cfg(target_os = "macos")]
+mod ane_ffn;
+mod attn_nax;
+mod batch;
 mod dflash;
+mod q4ku;
+use batch::BatchAttnKind;
 use dflash::{Draft, DraftTree, TreeConfig, VerifyMode, MAX_TREE_NODES};
 const MSL: &str = concat!(
     include_str!("glimmer.metal"),
@@ -153,16 +219,35 @@ fn device_for(g: &Gguf, ctx: u32, draft_bytes: u64) -> Result<Gpu> {
 #[cfg(test)]
 mod tests;
 
-struct AttnFast {
-    split1: Pipe,
-    split2: Pipe,
-    gqa4: Pipe,
-    tiled_q: Option<Pipe>,
+enum AttnFast {
+    Target {
+        split1: Pipe,
+        split2: Pipe,
+        gqa4: Pipe,
+        tiled_q: Option<Pipe>,
+        nax: Option<attn_nax::TargetAttnNax>,
+        nax_batch: Option<attn_nax::TargetAttnNaxBatch>,
+    },
+    DraftNax {
+        nax: attn_nax::DraftAttnNax,
+        nax_batch: Option<attn_nax::DraftAttnNaxBatch>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AttnMode {
+    Causal,
+    Tree,
+    Segmented,
 }
 
 struct Step {
     pipe: Pipe,
+    batch_pipe: Option<Pipe>,
     tiled: Option<[Pipe; 4]>,
+    q4ku: Option<[Pipe; 3]>,
+    bf16_nax: Option<Pipe>,
+    fused_ffn_prefill: Option<Pipe>,
     attn_fast: Option<AttnFast>,
     params: [u32; 8],
     op: u32,
@@ -248,63 +333,134 @@ fn decision_batches(
 }
 
 impl Step {
+    pub(super) fn push_batch_items<'a>(
+        &'a self,
+        total_rows: u32,
+        num_tiles: u32,
+        kind: BatchAttnKind,
+        projection: Projection,
+        out: &mut Vec<Item<'a>>,
+    ) {
+        if matches!(self.op, 2 | 9) {
+            let [k, m, ..] = self.params;
+            let pipe = self.batch_pipe.as_ref().expect("multi-slot batch KV write pipe");
+            out.push(Item::Dispatch2(
+                pipe,
+                bytemuck::cast_slice(&self.params),
+                k + m,
+                total_rows,
+                self.barrier,
+            ));
+            return;
+        }
+        if let Some(a) = &self.attn_fast {
+            match a {
+                AttnFast::DraftNax { nax_batch: Some(nb), .. } => {
+                    nb.push_items(&self.params, num_tiles, total_rows, self.barrier, out);
+                    return;
+                }
+                AttnFast::Target { nax_batch: Some(nb), .. } => {
+                    match kind {
+                        BatchAttnKind::Decode => {
+                            nb.push_decode(&self.params, num_tiles, total_rows, self.barrier, out);
+                        }
+                        BatchAttnKind::Verify => {
+                            nb.push_verify(&self.params, num_tiles, total_rows, self.barrier, out);
+                        }
+                        BatchAttnKind::Prefill => {
+                            nb.push_prefill(&self.params, num_tiles, self.barrier, out);
+                        }
+                    }
+                    return;
+                }
+                _ => panic!("multi-slot batch attention requires Apple10 TargetAttnNaxBatch/DraftAttnNaxBatch"),
+            }
+        }
+        out.push(self.item_with_projection(total_rows, projection));
+    }
+
     fn push_items<'a>(
         &'a self,
         n: u32,
         projection: Option<Projection>,
-        segmented: bool,
+        mode: AttnMode,
         use_split_kv: bool,
         out: &mut Vec<Item<'a>>,
     ) {
         if let Some(a) = &self.attn_fast {
-            let [heads, ..] = self.params;
-            let groups = heads / 4;
-            if n == 1 && !segmented {
-                if use_split_kv {
-                    out.push(Item::Dispatch2(
-                        &a.split1,
-                        bytemuck::cast_slice(&self.params),
-                        groups,
-                        8,
-                        true,
-                    ));
-                    out.push(Item::Dispatch2(
-                        &a.split2,
-                        bytemuck::cast_slice(&self.params),
-                        heads,
-                        1,
-                        self.barrier,
-                    ));
+            match a {
+                AttnFast::DraftNax { nax: dnax, .. } => {
+                    dnax.push_items(&self.params, n, self.barrier, out);
                     return;
                 }
-            } else if n >= 16 && !segmented {
-                if let Some(tiled_q) = &a.tiled_q {
-                    out.push(Item::Dispatch2(
-                        tiled_q,
-                        bytemuck::cast_slice(&self.params),
-                        groups,
-                        n.div_ceil(2),
-                        self.barrier,
-                    ));
-                } else {
-                    out.push(Item::Dispatch2(
-                        &a.gqa4,
-                        bytemuck::cast_slice(&self.params),
-                        groups,
-                        n,
-                        self.barrier,
-                    ));
+                AttnFast::Target {
+                    split1,
+                    split2,
+                    gqa4,
+                    tiled_q,
+                    nax,
+                    ..
+                } => {
+                    if let Some(nax) = nax {
+                        if mode == AttnMode::Causal
+                            || (mode == AttnMode::Tree && n <= 32)
+                            || (mode == AttnMode::Segmented && nax.supports_segmented())
+                        {
+                            nax.push_items(&self.params, n, mode, use_split_kv, self.barrier, out);
+                            return;
+                        }
+                    }
+                    let [heads, ..] = self.params;
+                    let groups = heads / 4;
+                    let non_causal = mode != AttnMode::Causal;
+                    if n == 1 && !non_causal {
+                        if use_split_kv {
+                            out.push(Item::Dispatch2(
+                                split1,
+                                bytemuck::cast_slice(&self.params),
+                                groups,
+                                8,
+                                true,
+                            ));
+                            out.push(Item::Dispatch2(
+                                split2,
+                                bytemuck::cast_slice(&self.params),
+                                heads,
+                                1,
+                                self.barrier,
+                            ));
+                            return;
+                        }
+                    } else if n >= 16 && !non_causal {
+                        if let Some(tiled_q) = tiled_q {
+                            out.push(Item::Dispatch2(
+                                tiled_q,
+                                bytemuck::cast_slice(&self.params),
+                                groups,
+                                n.div_ceil(2),
+                                self.barrier,
+                            ));
+                        } else {
+                            out.push(Item::Dispatch2(
+                                gqa4,
+                                bytemuck::cast_slice(&self.params),
+                                groups,
+                                n,
+                                self.barrier,
+                            ));
+                        }
+                        return;
+                    } else {
+                        out.push(Item::Dispatch2(
+                            gqa4,
+                            bytemuck::cast_slice(&self.params),
+                            groups,
+                            n,
+                            self.barrier,
+                        ));
+                        return;
+                    }
                 }
-                return;
-            } else {
-                out.push(Item::Dispatch2(
-                    &a.gqa4,
-                    bytemuck::cast_slice(&self.params),
-                    groups,
-                    n,
-                    self.barrier,
-                ));
-                return;
             }
         }
         out.push(self.item_with_projection(n, projection.unwrap_or_else(|| Projection::for_rows(n))));
@@ -338,7 +494,7 @@ impl Step {
                     }
                 }
             }
-            1 | 7 | 11 | 14 => x = n,
+            1 | 7 | 11 | 14 | 24 => x = n,
             2 | 9 => {
                 x = k + m;
                 y = n;
@@ -350,7 +506,76 @@ impl Step {
             4 | 8 => x = (k * n).div_ceil(1024),
             13 => {
                 x = k.div_ceil(512);
-                y = n - 1;
+                y = if self.params[3] != 0 { n } else { n - 1 };
+            }
+            20 => {
+                let x_off = self.params[2];
+                let n_fixed = self.params[3];
+                let n_eff = if n_fixed != 0 {
+                    n_fixed
+                } else if x_off == u32::MAX {
+                    1
+                } else {
+                    n.saturating_sub(x_off).max(1)
+                };
+                x = k / 64;
+                y = n_eff;
+            }
+            21 => {
+                let x_off = self.params[2];
+                let n_fixed = self.params[3];
+                let n_eff = if n_fixed != 0 {
+                    n_fixed
+                } else if x_off == u32::MAX {
+                    1
+                } else {
+                    n.saturating_sub(x_off).max(1)
+                };
+                // Honor `projection` so `/v1/decisions` (`eval_logits_batch`) uses identical K-reduction
+                // order regardless of how segments pack across sub-batches (exact `BAT = 0.0` invariance).
+                let force_op2 = !matches!(projection, Projection::Tiled(3));
+                return q4ku::matmul_item(
+                    self.q4ku.as_ref().unwrap(),
+                    &self.params,
+                    n_eff,
+                    k,
+                    m,
+                    force_op2,
+                    self.barrier,
+                );
+            }
+            22 => {
+                x = k.div_ceil(4096);
+                y = n;
+            }
+            23 => {
+                x = 1;
+                y = n;
+            }
+            25 => {
+                let m_out = if (self.params[5] & 0xFFFF) != 0 {
+                    self.params[5] & 0xFFFF
+                } else {
+                    m
+                };
+                return q4ku::fused_ffn_item(
+                    &self.pipe,
+                    self.fused_ffn_prefill.as_ref().unwrap(),
+                    &self.params,
+                    n,
+                    m_out,
+                    self.barrier,
+                );
+            }
+            26 => {
+                return q4ku::bf16_matmul_item(
+                    &self.pipe,
+                    self.bf16_nax.as_ref().unwrap(),
+                    &self.params,
+                    n,
+                    m,
+                    self.barrier,
+                );
             }
             _ => unreachable!(),
         }
@@ -363,6 +588,18 @@ fn pipeline(gpu: &Gpu, op: u32, ty: u32, bufs: &[&Buf]) -> Result<Pipe> {
 }
 
 fn pipeline_with_kv(gpu: &Gpu, op: u32, ty: u32, bufs: &[&Buf], kv_q8: bool) -> Result<Pipe> {
+    pipeline_with_kv_opts(gpu, op, ty, bufs, kv_q8, false, false)
+}
+
+fn pipeline_with_kv_opts(
+    gpu: &Gpu,
+    op: u32,
+    ty: u32,
+    bufs: &[&Buf],
+    kv_q8: bool,
+    batch_meta: bool,
+    kv_paged: bool,
+) -> Result<Pipe> {
     let fmt = gguf::GgufType::from_u32(ty).context("unknown Glimmer type")?;
     // Metal walks 256 elements at a time, including eight classic GGML blocks.
     let bytes = fmt.block_bytes() * (256 / fmt.block_elems());
@@ -419,6 +656,7 @@ fn pipeline_with_kv(gpu: &Gpu, op: u32, ty: u32, bufs: &[&Buf], kv_q8: bool) -> 
         ""
     };
     let q8 = u32::from(kv_q8);
+    let pg = u32::from(kv_paged && !kv_q8);
     let threads = [
         if matches!(ty, 8 | 11 | 12 | 16..=18 | 21..=22) {
             64
@@ -443,10 +681,17 @@ fn pipeline_with_kv(gpu: &Gpu, op: u32, ty: u32, bufs: &[&Buf], kv_q8: bool) -> 
         32,
         256,
         256,
+        256,
+        32,
+        32,
+        256,
+        256,
+        256,
     ][op as usize];
+    let batch_def = if batch_meta { "#define BATCH_META 1\n" } else { "" };
     let compile = |mpp_req: i32| -> Result<Pipe> {
         let src = format!(
-            "#define OP {op}\n#define QTYPE {ty}\n#define BLOCK_BYTES {bytes}\n#define GLIMMER_REQUEST_MPP {mpp_req}\n#define KV_Q8 {q8}\n{grid}\n{MSL}"
+            "#define OP {op}\n#define QTYPE {ty}\n#define BLOCK_BYTES {bytes}\n#define GLIMMER_REQUEST_MPP {mpp_req}\n#define KV_Q8 {q8}\n#define KV_PAGED {pg}\n{batch_def}{grid}\n{MSL}"
         );
         gpu.native_pipe(&src, bufs, 32, threads)
     };
@@ -473,11 +718,25 @@ struct Plan<'a> {
     buffers: Vec<Buf>,
     steps: Vec<Step>,
     weights_1d: std::collections::HashMap<String, usize>,
+    q4ku_active: bool,
+    bf16_nax_enabled: bool,
+    q4ku_stage: Option<Buf>,
+    q8_codes: Option<usize>,
+    q8_scales: Option<usize>,
+    ffn_q8_codes: Option<usize>,
+    ffn_q8_scales: Option<usize>,
+    batch_meta: Option<usize>,
+    storage_rows: u32,
+    q4ku_weights: std::collections::HashSet<usize>,
 }
 
 impl Plan<'_> {
     fn alloc(&mut self, floats: u32) -> Result<usize> {
         self.buffers.push(self.gpu.alloc(4 * floats as u64)?);
+        Ok(self.buffers.len() - 1)
+    }
+    fn alloc_bytes(&mut self, bytes: u64) -> Result<usize> {
+        self.buffers.push(self.gpu.alloc(bytes.max(16))?);
         Ok(self.buffers.len() - 1)
     }
     fn inv_freq(&mut self, theta: f32) -> Result<usize> {
@@ -503,6 +762,16 @@ impl Plan<'_> {
         let (offset, ty) = check_tensor(self.g, name, shape)?;
         let (map, _) = self.g.primary_mapping();
         let bytes = self.g.tensor_bytes(name)?;
+        if self.q4ku_active && shape.len() == 2 && ty == 12 {
+            let k = shape[0] as u32;
+            let m = shape[1] as u32;
+            if let Some(qbuf) = q4ku::try_repack_slice(self.gpu, bytes, k, m, self.q4ku_stage.as_ref())? {
+                self.buffers.push(qbuf);
+                let id = self.buffers.len() - 1;
+                self.q4ku_weights.insert(id);
+                return Ok((id, ty));
+            }
+        }
         let buf = if shape.len() == 1 {
             let b = self.gpu.alloc(bytes.len() as u64)?;
             self.gpu.write_buf(&b, bytes)?;
@@ -530,6 +799,319 @@ impl Plan<'_> {
         }
         Ok((id, ty))
     }
+    fn is_q4ku(&self, buf_id: usize) -> bool {
+        self.q4ku_weights.contains(&buf_id)
+    }
+    fn add_quant_act(&mut self, x: usize, k: u32, x_off: u32, n_fixed: u32, barrier: bool) -> Result<()> {
+        let codes = self.q8_codes.expect("q8_codes allocated");
+        let scales = self.q8_scales.expect("q8_scales allocated");
+        let pipe = q4ku::bind_quant_act(
+            self.gpu,
+            &self.buffers[x],
+            &self.buffers[codes],
+            &self.buffers[scales],
+            &self.buffers[0],
+        )?;
+        self.steps.push(Step {
+            pipe,
+            batch_pipe: None,
+            tiled: None,
+            q4ku: None,
+            bf16_nax: None,
+            fused_ffn_prefill: None,
+            attn_fast: None,
+            params: q4ku::quant_act_params(k, x_off, n_fixed, self.storage_rows),
+            op: 20,
+            barrier,
+        });
+        Ok(())
+    }
+    fn try_weight_qkvg(
+        &mut self,
+        names: [&str; 4],
+        k: u32,
+        qd: u32,
+        kd: u32,
+    ) -> Result<Option<usize>> {
+        if !self.q4ku_active
+            || k == 0
+            || qd == 0
+            || kd == 0
+            || !k.is_multiple_of(256)
+            || !qd.is_multiple_of(64)
+            || !kd.is_multiple_of(64)
+            || qd > 0xFFFF
+            || kd > 0xFFFF
+        {
+            return Ok(None);
+        }
+        let dims = [qd, kd, kd, qd];
+        let mut raw_slices: Vec<(&[u8], u32)> = Vec::with_capacity(4);
+        for (&name, &m) in names.iter().zip(&dims) {
+            let (_, ty) = check_tensor(self.g, name, &[k as u64, m as u64])?;
+            if ty != 12 {
+                return Ok(None);
+            }
+            raw_slices.push((self.g.tensor_bytes(name)?, m));
+        }
+        if let Some(qbuf) = q4ku::try_repack_concat(self.gpu, &raw_slices, k, self.q4ku_stage.as_ref())? {
+            self.buffers.push(qbuf);
+            let id = self.buffers.len() - 1;
+            self.q4ku_weights.insert(id);
+            Ok(Some(id))
+        } else {
+            Ok(None)
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn add_q4ku_qkvg(
+        &mut self,
+        w: usize,
+        q: usize,
+        k_buf: usize,
+        v: usize,
+        gate: usize,
+        k: u32,
+        qd: u32,
+        kd: u32,
+        barrier: bool,
+    ) -> Result<()> {
+        let codes = self.q8_codes.expect("q8_codes allocated");
+        let scales = self.q8_scales.expect("q8_scales allocated");
+        let total_m = 2 * qd + 2 * kd;
+        let pipes = q4ku::bind_matmul_qkvg(
+            self.gpu,
+            &self.buffers[w],
+            &self.buffers[codes],
+            &self.buffers[scales],
+            &self.buffers[q],
+            &self.buffers[k_buf],
+            &self.buffers[v],
+            &self.buffers[gate],
+            &self.buffers[0],
+            k,
+            total_m,
+        )?;
+        let dummy = q4ku::bind_quant_act(
+            self.gpu,
+            &self.buffers[q],
+            &self.buffers[codes],
+            &self.buffers[scales],
+            &self.buffers[0],
+        )?;
+        self.steps.push(Step {
+            pipe: dummy,
+            batch_pipe: None,
+            tiled: None,
+            q4ku: Some(pipes),
+            bf16_nax: None,
+            fused_ffn_prefill: None,
+            attn_fast: None,
+            params: q4ku::qkvg_params(k, qd, kd, self.storage_rows),
+            op: 21,
+            barrier,
+        });
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn add_q4ku_matmul_from(
+        &mut self,
+        w: usize,
+        codes: usize,
+        scales: usize,
+        y: usize,
+        aux: usize,
+        k: u32,
+        m: u32,
+        x_off: u32,
+        n_fixed: u32,
+        ep: q4ku::Epilogue,
+        barrier: bool,
+    ) -> Result<()> {
+        let pipes = q4ku::bind_matmul(
+            self.gpu,
+            &self.buffers[w],
+            &self.buffers[codes],
+            &self.buffers[scales],
+            &self.buffers[y],
+            &self.buffers[aux],
+            &self.buffers[0],
+            k,
+            m,
+            ep,
+        )?;
+        // Dummy primary pipe slot (unused when op == 21).
+        let dummy = q4ku::bind_quant_act(
+            self.gpu,
+            &self.buffers[y],
+            &self.buffers[codes],
+            &self.buffers[scales],
+            &self.buffers[0],
+        )?;
+        self.steps.push(Step {
+            pipe: dummy,
+            batch_pipe: None,
+            tiled: None,
+            q4ku: Some(pipes),
+            bf16_nax: None,
+            fused_ffn_prefill: None,
+            attn_fast: None,
+            params: q4ku::matmul_params(k, m, x_off, n_fixed, self.storage_rows, ep),
+            op: 21,
+            barrier,
+        });
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn add_q4ku_matmul(
+        &mut self,
+        w: usize,
+        y: usize,
+        aux: usize,
+        k: u32,
+        m: u32,
+        x_off: u32,
+        n_fixed: u32,
+        ep: q4ku::Epilogue,
+        barrier: bool,
+    ) -> Result<()> {
+        let codes = self.q8_codes.expect("q8_codes allocated");
+        let scales = self.q8_scales.expect("q8_scales allocated");
+        self.add_q4ku_matmul_from(w, codes, scales, y, aux, k, m, x_off, n_fixed, ep, barrier)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn add_q4ku_matmul_narrow(
+        &mut self,
+        w: usize,
+        y: usize,
+        aux: usize,
+        k: u32,
+        m_weight: u32,
+        m_out: u32,
+        x_off: u32,
+        n_fixed: u32,
+        ep: q4ku::Epilogue,
+        barrier: bool,
+    ) -> Result<()> {
+        let codes = self.q8_codes.expect("q8_codes allocated");
+        let scales = self.q8_scales.expect("q8_scales allocated");
+        let pipes = q4ku::bind_matmul(
+            self.gpu,
+            &self.buffers[w],
+            &self.buffers[codes],
+            &self.buffers[scales],
+            &self.buffers[y],
+            &self.buffers[aux],
+            &self.buffers[0],
+            k,
+            m_weight,
+            ep,
+        )?;
+        let dummy = q4ku::bind_quant_act(
+            self.gpu,
+            &self.buffers[y],
+            &self.buffers[codes],
+            &self.buffers[scales],
+            &self.buffers[0],
+        )?;
+        self.steps.push(Step {
+            pipe: dummy,
+            batch_pipe: None,
+            tiled: None,
+            q4ku: Some(pipes),
+            bf16_nax: None,
+            fused_ffn_prefill: None,
+            attn_fast: None,
+            params: q4ku::matmul_params_narrow(k, m_weight, m_out, x_off, n_fixed, self.storage_rows, ep),
+            op: 21,
+            barrier,
+        });
+        Ok(())
+    }
+    fn add_fused_ffn_gate_up_quant(
+        &mut self,
+        w_gate: usize,
+        w_up: usize,
+        k: u32,
+        m: u32,
+        barrier: bool,
+    ) -> Result<()> {
+        let in_codes = self.q8_codes.expect("q8_codes allocated");
+        let in_scales = self.q8_scales.expect("q8_scales allocated");
+        let out_codes = self.ffn_q8_codes.expect("ffn_q8_codes allocated");
+        let out_scales = self.ffn_q8_scales.expect("ffn_q8_scales allocated");
+        let [pipe_dec, pipe_prefill] = q4ku::bind_fused_ffn_gate_up_quant(
+            self.gpu,
+            &self.buffers[w_gate],
+            &self.buffers[w_up],
+            &self.buffers[in_codes],
+            &self.buffers[in_scales],
+            &self.buffers[out_codes],
+            &self.buffers[out_scales],
+            &self.buffers[0],
+        )?;
+        self.steps.push(Step {
+            pipe: pipe_dec,
+            batch_pipe: None,
+            tiled: None,
+            q4ku: None,
+            bf16_nax: None,
+            fused_ffn_prefill: Some(pipe_prefill),
+            attn_fast: None,
+            params: q4ku::fused_ffn_params(k, m, m, self.storage_rows),
+            op: 25,
+            barrier,
+        });
+        Ok(())
+    }
+    fn linear_from_id(
+        &mut self,
+        w: usize,
+        ty: u32,
+        x: usize,
+        y: usize,
+        k: u32,
+        m: u32,
+        quantize: bool,
+        barrier: bool,
+    ) -> Result<()> {
+        if self.is_q4ku(w) {
+            if quantize {
+                self.add_quant_act(x, k, 0, 0, barrier)?;
+                self.add_q4ku_matmul(w, y, y, k, m, 0, 0, q4ku::Epilogue::None, true)
+            } else {
+                self.add_q4ku_matmul(w, y, y, k, m, 0, 0, q4ku::Epilogue::None, barrier)
+            }
+        } else if self.bf16_nax_enabled
+            && self.g.meta.get_str("general.architecture") == Some("dflash")
+            && ty == 30
+            && k % 256 == 0
+            && m % 64 == 0
+        {
+            let [p16, p32] = q4ku::bind_bf16_matmul(
+                self.gpu,
+                &self.buffers[w],
+                &self.buffers[x],
+                &self.buffers[y],
+                &self.buffers[0],
+            )?;
+            self.steps.push(Step {
+                pipe: p16,
+                batch_pipe: None,
+                tiled: None,
+                q4ku: None,
+                bf16_nax: Some(p32),
+                fused_ffn_prefill: None,
+                attn_fast: None,
+                params: q4ku::matmul_params(k, m, 0, 0, self.storage_rows, q4ku::Epilogue::None),
+                op: 26,
+                barrier,
+            });
+            Ok(())
+        } else {
+            self.add(0, &[w, x, y], [k, m, 0, ty, 0, 0, 0, 0], barrier)
+        }
+    }
     fn add(&mut self, op: u32, ids: &[usize], params: [u32; 8], barrier: bool) -> Result<()> {
         self.add_inner(op, ids, params, barrier, false, op == 0)
     }
@@ -543,8 +1125,9 @@ impl Plan<'_> {
         params: [u32; 8],
         barrier: bool,
         kv_q8: bool,
+        kv_paged: bool,
     ) -> Result<()> {
-        self.add_inner(op, ids, params, barrier, kv_q8, false)
+        self.add_inner_opts(op, ids, params, barrier, kv_q8, false, kv_paged)
     }
     fn add_attn(
         &mut self,
@@ -556,11 +1139,12 @@ impl Plan<'_> {
         params: [u32; 8],
         barrier: bool,
         kv_q8: bool,
+        kv_paged: bool,
     ) -> Result<()> {
         let ids = [q, cache, gate, out];
         let mut refs: Vec<_> = ids.iter().map(|&i| &self.buffers[i]).collect();
         refs.push(&self.buffers[0]);
-        let pipe = pipeline_with_kv(self.gpu, 3, 0, &refs, kv_q8)?;
+        let pipe = pipeline_with_kv_opts(self.gpu, 3, 0, &refs, kv_q8, false, kv_paged)?;
         let attn_fast = if let Some((p_out, p_stats)) = kv_split {
             let s1_refs = [
                 &self.buffers[q],
@@ -576,22 +1160,129 @@ impl Plan<'_> {
                 &self.buffers[out],
                 &self.buffers[0],
             ];
-            Some(AttnFast {
-                split1: pipeline_with_kv(self.gpu, 15, 0, &s1_refs, kv_q8)?,
+            let heads = params[0];
+            let kv_heads = params[1];
+            let is_local = params[3] != 0;
+            let nax = if attn_nax::attn_nax_enabled(self.gpu) && kv_heads > 0 && heads / kv_heads == 16 {
+                Some(attn_nax::TargetAttnNax::new(
+                    self.gpu,
+                    &self.buffers[q],
+                    &self.buffers[cache],
+                    &self.buffers[gate],
+                    &self.buffers[out],
+                    &self.buffers[p_out],
+                    &self.buffers[p_stats],
+                    &self.buffers[0],
+                    kv_q8,
+                    kv_paged,
+                    is_local,
+                )?)
+            } else {
+                None
+            };
+            let nax_batch = if nax.is_some() {
+                if let Some(bm) = self.batch_meta {
+                    Some(attn_nax::TargetAttnNaxBatch::new(
+                        self.gpu,
+                        &self.buffers[q],
+                        &self.buffers[cache],
+                        &self.buffers[gate],
+                        &self.buffers[out],
+                        &self.buffers[p_out],
+                        &self.buffers[p_stats],
+                        &self.buffers[0],
+                        &self.buffers[bm],
+                        kv_q8,
+                        kv_paged,
+                        is_local,
+                    )?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Some(AttnFast::Target {
+                split1: pipeline_with_kv_opts(self.gpu, 15, 0, &s1_refs, kv_q8, false, kv_paged)?,
                 split2: pipeline_with_kv(self.gpu, 16, 0, &s2_refs, false)?,
-                gqa4: pipeline_with_kv(self.gpu, 17, 0, &refs, kv_q8)?,
+                gqa4: pipeline_with_kv_opts(self.gpu, 17, 0, &refs, kv_q8, false, kv_paged)?,
                 tiled_q: if !kv_q8 {
-                    Some(pipeline_with_kv(self.gpu, 18, 0, &refs, false)?)
+                    Some(pipeline_with_kv_opts(self.gpu, 18, 0, &refs, false, false, kv_paged)?)
                 } else {
                     None
                 },
+                nax,
+                nax_batch,
             })
         } else {
             None
         };
         self.steps.push(Step {
             pipe,
+            batch_pipe: None,
             tiled: None,
+            q4ku: None,
+            bf16_nax: None,
+            fused_ffn_prefill: None,
+            attn_fast,
+            params,
+            op: 3,
+            barrier,
+        });
+        Ok(())
+    }
+    fn add_draft_attn(
+        &mut self,
+        q: usize,
+        cache: usize,
+        out: usize,
+        kv_split: Option<(usize, usize)>,
+        params: [u32; 8],
+        barrier: bool,
+    ) -> Result<()> {
+        let ids = [q, cache, q, out];
+        let mut refs: Vec<_> = ids.iter().map(|&i| &self.buffers[i]).collect();
+        refs.push(&self.buffers[0]);
+        let pipe = pipeline_with_kv(self.gpu, 3, 0, &refs, false)?;
+        let attn_fast = if let Some((p_out, p_stats)) = kv_split {
+            if attn_nax::attn_nax_enabled(self.gpu) && params[0] == 32 && params[1] == 8 {
+                let nax = attn_nax::DraftAttnNax::new(
+                    self.gpu,
+                    &self.buffers[q],
+                    &self.buffers[cache],
+                    &self.buffers[out],
+                    &self.buffers[p_out],
+                    &self.buffers[p_stats],
+                    &self.buffers[0],
+                )?;
+                let nax_batch = if let Some(bm) = self.batch_meta {
+                    Some(attn_nax::DraftAttnNaxBatch::new(
+                        self.gpu,
+                        &self.buffers[q],
+                        &self.buffers[cache],
+                        &self.buffers[out],
+                        &self.buffers[p_out],
+                        &self.buffers[p_stats],
+                        &self.buffers[0],
+                        &self.buffers[bm],
+                    )?)
+                } else {
+                    None
+                };
+                Some(AttnFast::DraftNax { nax, nax_batch })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.steps.push(Step {
+            pipe,
+            batch_pipe: None,
+            tiled: None,
+            q4ku: None,
+            bf16_nax: None,
+            fused_ffn_prefill: None,
             attn_fast,
             params,
             op: 3,
@@ -608,11 +1299,34 @@ impl Plan<'_> {
         kv_q8: bool,
         allow_tiled: bool,
     ) -> Result<()> {
+        self.add_inner_opts(op, ids, params, barrier, kv_q8, allow_tiled, false)
+    }
+    fn add_inner_opts(
+        &mut self,
+        op: u32,
+        ids: &[usize],
+        params: [u32; 8],
+        barrier: bool,
+        kv_q8: bool,
+        allow_tiled: bool,
+        kv_paged: bool,
+    ) -> Result<()> {
         let mut refs: Vec<_> = ids.iter().map(|&i| &self.buffers[i]).collect();
         refs.push(&self.buffers[0]); // dynamic frame
                                      // The window word is unused for projections; carry the GGML type there.
         let ty = if op == 0 { params[3] } else { 0 };
-        let pipe = pipeline_with_kv(self.gpu, op, ty, &refs, kv_q8)?;
+        let pipe = pipeline_with_kv_opts(self.gpu, op, ty, &refs, kv_q8, false, kv_paged)?;
+        let batch_pipe = if matches!(op, 2 | 9) {
+            if let Some(bm) = self.batch_meta {
+                let mut brefs = refs.clone();
+                brefs.push(&self.buffers[bm]);
+                Some(pipeline_with_kv_opts(self.gpu, op, ty, &brefs, kv_q8, true, kv_paged)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let tiled = if allow_tiled {
             ensure!(params[1] % 64 == 0, "unaligned Glimmer GEMM output");
             Some([
@@ -626,7 +1340,11 @@ impl Plan<'_> {
         };
         self.steps.push(Step {
             pipe,
+            batch_pipe,
             tiled,
+            q4ku: None,
+            bf16_nax: None,
+            fused_ffn_prefill: None,
             attn_fast: None,
             params,
             op,
@@ -677,6 +1395,45 @@ impl Plan<'_> {
             true,
         )
     }
+    #[allow(clippy::too_many_arguments)]
+    fn fused_norm_quant(
+        &mut self,
+        proj: usize,
+        post_w: &str,
+        x: usize,
+        next_w: &str,
+        norm: usize,
+        taps: Option<(usize, usize)>,
+        k: u32,
+        eps_post: f32,
+        eps_next: f32,
+        write_norm: bool,
+    ) -> Result<()> {
+        let (wp, _) = self.weight(post_w, &[k as u64])?;
+        let (wn, _) = self.weight(next_w, &[k as u64])?;
+        let (tap_buf, tap_en, tap_idx) = match taps {
+            Some((dst, idx)) => (dst, 1u32, idx as u32),
+            None => (x, 0u32, 0u32),
+        };
+        let codes = self.q8_codes.expect("q8_codes allocated");
+        let scales = self.q8_scales.expect("q8_scales allocated");
+        let window_flags = (self.storage_rows << 1) | u32::from(write_norm);
+        self.add(
+            24,
+            &[proj, wp, x, wn, norm, tap_buf, codes, scales],
+            [
+                k,
+                tap_en,
+                tap_idx,
+                window_flags,
+                eps_post.to_bits(),
+                eps_next.to_bits(),
+                0,
+                0,
+            ],
+            true,
+        )
+    }
     fn linear(
         &mut self,
         name: &str,
@@ -687,7 +1444,7 @@ impl Plan<'_> {
         barrier: bool,
     ) -> Result<()> {
         let (w, ty) = self.weight(name, &[k as u64, m as u64])?;
-        self.add(0, &[w, x, y], [k, m, 0, ty, 0, 0, 0, 0], barrier)
+        self.linear_from_id(w, ty, x, y, k, m, true, barrier)
     }
 }
 
@@ -734,6 +1491,13 @@ fn check_tensor(g: &Gguf, name: &str, shape: &[u64]) -> Result<(usize, u32)> {
     Ok((offset as usize, t.ty_raw))
 }
 
+struct SwaAnchor {
+    pos: usize,
+    oldest: usize,
+    swa_bufs: Vec<Buf>,
+    draft_bufs: Vec<Buf>,
+}
+
 struct GlimmerKvBank {
     tokens: Vec<u32>,
     oldest: usize,
@@ -741,6 +1505,7 @@ struct GlimmerKvBank {
     cap_swa_rows: usize,
     target_bufs: Vec<Buf>,
     draft_bufs: Vec<Buf>,
+    prompt_anchor: Option<SwaAnchor>,
     prompt_logits: Option<(usize, usize, Vec<f32>)>, // (prompt_len, oldest_at_prompt, logits)
     last_used_tick: u64,
 }
@@ -838,20 +1603,29 @@ fn mm_rows(
     Ok((ids, embs))
 }
 
+enum BatchHead {
+    Legacy(Pipe, Buf),
+    Q4ku(Pipe, [Pipe; 3], Buf),
+}
+
 pub struct Glimmer {
     decode: Vec<RecordedCmd>,
     decode_long: Option<RecordedCmd>,
     decode_greedy: Option<(RecordedCmd, RecordedCmd, Buf)>,
     prefill_chunk: Option<RecordedCmd>,
+    prefill_chunk_nodraft: Option<RecordedCmd>,
+    #[cfg(target_os = "macos")]
+    ane_ffn: Option<ane_ffn::AneFfnSplit>,
     verify_cmds: Option<[RecordedCmd; 4]>,
     verify_cmds_32: Option<[RecordedCmd; 2]>,
-    burst_verify: Option<(Step, Step, usize)>,
+    burst_verify: Option<(Vec<Step>, Step, usize)>,
     submission_steps: usize,
     steps: Vec<Step>,
     buffers: Vec<Buf>,
     // Both mappings must outlive the no-copy Metal imports.
     draft: Option<Draft>,
     mapping: Arc<memmap2::Mmap>,
+    emb_resident: Option<Vec<u8>>,
     emb: usize,
     emb_type: quant::Canonical,
     logits: Vec<f32>,
@@ -861,12 +1635,29 @@ pub struct Glimmer {
     chunk: u32,
     swa_ring: u32,
     kv_q8: bool,
+    kv_paged: bool,
+    q4ku_active: bool,
+    head_is_q4ku: bool,
+    pre_steps: usize,
+    layer_steps: usize,
+    head_steps: usize,
+    q8_codes: Option<usize>,
+    q8_scales: Option<usize>,
     norm_buf: usize,
     head_buf: usize,
     head_ty: u32,
     head_params: [u32; 8],
-    batch_head: Option<(Pipe, Buf)>,
+    batch_head: Option<BatchHead>,
+    batch_lm_head: Option<Vec<Step>>,
+    batch_meta_buf: Option<usize>,
+    batch_draft_cmds: std::collections::HashMap<(u32, u32, bool), RecordedCmd>,
+    batch_verify_cmds: std::collections::HashMap<(u32, u32, u8), RecordedCmd>,
+    batch_compact_cmds: [Option<RecordedCmd>; 4],
+    n_slots: usize,
+    batch_ctx: u32,
     target_kv_specs: Vec<(usize, bool, usize)>, // (buf_idx, is_local_swa, row_bytes)
+    compact_kv_pipes: Vec<(Pipe, [u32; 8], u32, bool)>, // (OP 19 pipe, params, gx, is_local) for all target+draft KV rings
+    cached_plain: Option<(usize, bool, bool, std::time::Duration)>, // (pos, sampled, split_kv, duration)
     history: Vec<u32>,
     // Earliest live local KV entry. A rewind cannot resurrect evicted keys.
     oldest: usize,
@@ -884,9 +1675,20 @@ impl Glimmer {
         self.kv_q8
     }
     pub fn new(g: &Gguf, gpu: &Gpu, ctx: u32) -> Result<Self> {
-        Self::build(g, gpu, ctx, None)
+        Self::build_with_slots(g, gpu, ctx, None, 1)
     }
-    fn build(g: &Gguf, gpu: &Gpu, ctx: u32, draft: Option<(&Gguf, usize)>) -> Result<Self> {
+    fn build_with_slots(
+        g: &Gguf,
+        gpu: &Gpu,
+        ctx: u32,
+        draft: Option<(&Gguf, usize)>,
+        slots: usize,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=batch::MAX_METAL_SLOTS).contains(&slots),
+            "Metal Glimmer supports --slots 1..={} (got {slots})",
+            batch::MAX_METAL_SLOTS
+        );
         let m = &g.meta;
         let get = |key: &str| {
             m.get_u32(&format!("muse-glimmer.{key}"))
@@ -968,20 +1770,52 @@ impl Glimmer {
             .context("invalid embedding type")?;
         let streaming =
             !gpu.has_metal4() && g.primary_mapping().0.len() as u64 > gpu.device_local_heap_bytes();
+        if slots > 1 {
+            ensure!(
+                !streaming && attn_nax::attn_nax_enabled(gpu) && heads / kv == 16,
+                "Metal Glimmer multi-slot (--slots {slots}) requires resident Apple10+ Metal 4 NAX attention"
+            );
+        }
         if !streaming {
             advise_gguf_willneed(g, gpu.device_local_heap_bytes());
         }
         let kv_q8 = kv_q8_enabled();
+        let target_q4ku_hint = !streaming && q4ku::q4ku_enabled(gpu) && q4ku::target_looks_q4ku(g);
+        let draft_q4ku_hint = !streaming
+            && q4ku::q4ku_enabled(gpu)
+            && draft.is_some_and(|(dg, _)| q4ku::target_looks_q4ku(dg));
+        let q4ku_active = target_q4ku_hint || draft_q4ku_hint;
         let draft_bytes = draft
             .map(|(dg, n)| dg.primary_mapping().0.len() as u64 + ((if n == usize::MAX { 136 } else { 96 }) << 20))
             .unwrap_or(0);
-        let chunk = choose_chunk(g, gpu, ctx, draft_bytes, streaming, kv_q8);
+        let chunk = choose_chunk(g, gpu, ctx, draft_bytes, streaming, kv_q8, target_q4ku_hint, slots);
+        let batch_ctx = batch::choose_batch_ctx(g, gpu, ctx, chunk, draft_bytes, kv_q8, target_q4ku_hint, slots)?;
+        let swa_ring = ctx.min(window + chunk);
+        let kv_paged = !kv_q8
+            && ctx.is_multiple_of(32)
+            && swa_ring.is_multiple_of(32)
+            && batch_ctx.is_multiple_of(32);
+        let q4ku_stage = if q4ku_active {
+            Some(gpu.alloc(128u64 << 20)?)
+        } else {
+            None
+        };
         let mut p = Plan {
             gpu,
             g,
             buffers: vec![],
             steps: vec![],
             weights_1d: std::collections::HashMap::new(),
+            q4ku_active,
+            bf16_nax_enabled: !streaming && q4ku::q4ku_enabled(gpu),
+            q4ku_stage,
+            q8_codes: None,
+            q8_scales: None,
+            ffn_q8_codes: None,
+            ffn_q8_scales: None,
+            batch_meta: None,
+            storage_rows: chunk,
+            q4ku_weights: std::collections::HashSet::new(),
         };
         p.alloc(FRAME_WORDS)?; // frame + segmented batch metadata
         let x = p.alloc(h * chunk)?;
@@ -995,6 +1829,14 @@ impl Glimmer {
             CHUNK
         };
         let logits = p.alloc(vocab * logits_rows)?;
+        if slots > 1 {
+            p.batch_meta = Some(p.alloc(batch::BATCH_META_WORDS)?);
+        }
+        if q4ku_active {
+            let max_k = if draft.is_some() { ff.max(h * 5) } else { ff };
+            p.q8_codes = Some(p.alloc_bytes(u64::from(max_k) * u64::from(chunk))?);
+            p.q8_scales = Some(p.alloc_bytes(u64::from(max_k / 64) * u64::from(chunk) * 8)?);
+        }
         let taps = if draft.is_some() {
             Some(p.alloc(h * 5 * chunk)?)
         } else {
@@ -1010,14 +1852,17 @@ impl Glimmer {
         let gate = p.alloc(qd * chunk)?;
         let att = p.alloc(qd * chunk)?;
         let kv_split = if !streaming && (heads / kv) % 4 == 0 {
-            let p_out = p.alloc(8 * qd)?;
-            let p_stats = p.alloc(8 * heads * 2)?;
+            let slots = if attn_nax::attn_nax_enabled(gpu) && heads / kv == 16 {
+                attn_nax::MAX_PARTIAL_SLOTS
+            } else {
+                8
+            };
+            let p_out = p.alloc(slots * qd)?;
+            let p_stats = p.alloc(slots * heads * 2)?;
             Some((p_out, p_stats))
         } else {
             None
         };
-        let a = p.alloc(ff * chunk)?;
-        let b = p.alloc(ff * chunk)?;
         let rope_inv = p.inv_freq(theta)?;
         let (head_offset, _) = check_tensor(g, "output.weight", &[h as u64, vocab as u64])?;
         let (head, ty) = p.weight("output.weight", &[h as u64, vocab as u64])?;
@@ -1025,8 +1870,6 @@ impl Glimmer {
             !matches!(ty, 11 | 16..=18 | 21..=22) || vocab % 4 == 0,
             "Q3_K/IQ2/IQ3 head requires four-row alignment"
         );
-        let mut blocks = Vec::new();
-        let mut target_kv_specs = Vec::with_capacity(layers as usize);
         let mut order: Vec<_> = pattern.into_iter().enumerate().collect();
         if streaming {
             // Keep the 1 GiB head resident as KV allocations grow. Bit-reversed
@@ -1035,72 +1878,307 @@ impl Glimmer {
             gpu.note_buf_hotness(&[(&p.buffers[head], 64)], 0);
             order.sort_by_key(|(i, _)| i.reverse_bits());
         }
-        p.norm("blk.0.attn_norm.weight", x, norm, h, eps, false)?;
-        let pre_step = std::mem::take(&mut p.steps);
+        struct LayerWeightIds {
+            i: usize,
+            local: bool,
+            qkvg: Option<usize>,
+            wq: Option<(usize, u32)>,
+            wk: Option<(usize, u32)>,
+            wv: Option<(usize, u32)>,
+            wg: Option<(usize, u32)>,
+            qw: usize,
+            kw: usize,
+            wo: (usize, u32),
+            w_gate: (usize, u32),
+            w_up: (usize, u32),
+            w_down: (usize, u32),
+        }
+        let mut loaded_layers = Vec::with_capacity(layers as usize);
         for (i, local) in order {
+            let name = |key: &str| format!("blk.{i}.{key}.weight");
+            let nq = name("attn_q");
+            let nk = name("attn_k");
+            let nv = name("attn_v");
+            let ng = name("attn_gate");
+            let qkvg = p.try_weight_qkvg([&nq, &nk, &nv, &ng], h, qd, kd)?;
+            let (wq, wk, wv, wg) = if qkvg.is_some() {
+                (None, None, None, None)
+            } else {
+                (
+                    Some(p.weight(&nq, &[h as u64, qd as u64])?),
+                    Some(p.weight(&nk, &[h as u64, kd as u64])?),
+                    Some(p.weight(&nv, &[h as u64, kd as u64])?),
+                    Some(p.weight(&ng, &[h as u64, qd as u64])?),
+                )
+            };
+            let (qw, _) = p.weight(&name("attn_q_norm"), &[128])?;
+            let (kw, _) = p.weight(&name("attn_k_norm"), &[128])?;
+            let wo = p.weight(&name("attn_output"), &[qd as u64, h as u64])?;
+            let w_gate = p.weight(&name("ffn_gate"), &[h as u64, ff as u64])?;
+            let w_up = p.weight(&name("ffn_up"), &[h as u64, ff as u64])?;
+            let w_down = p.weight(&name("ffn_down"), &[ff as u64, h as u64])?;
+            loaded_layers.push(LayerWeightIds {
+                i,
+                local,
+                qkvg,
+                wq,
+                wk,
+                wv,
+                wg,
+                qw,
+                kw,
+                wo,
+                w_gate,
+                w_up,
+                w_down,
+            });
+        }
+        loaded_layers.sort_by_key(|lw| lw.i);
+        let all_trunk_q4ku = q4ku_active
+            && h.is_multiple_of(64)
+            && ff.is_multiple_of(64)
+            && loaded_layers.iter().all(|lw| {
+                lw.qkvg.is_some()
+                    && p.is_q4ku(lw.wo.0)
+                    && p.is_q4ku(lw.w_gate.0)
+                    && p.is_q4ku(lw.w_up.0)
+                    && p.is_q4ku(lw.w_down.0)
+            });
+        let (a_opt, b_opt) = if all_trunk_q4ku {
+            p.ffn_q8_codes = Some(p.alloc_bytes(u64::from(ff) * u64::from(chunk))?);
+            p.ffn_q8_scales = Some(p.alloc_bytes(u64::from(ff / 64) * u64::from(chunk) * 8)?);
+            (None, None)
+        } else {
+            (Some(p.alloc(ff * chunk)?), Some(p.alloc(ff * chunk)?))
+        };
+        let mut target_kv_specs = Vec::with_capacity(layers as usize);
+        p.norm("blk.0.attn_norm.weight", x, norm, h, eps, false)?;
+        if all_trunk_q4ku {
+            p.add_quant_act(norm, h, 0, 0, true)?;
+        }
+        let pre_step = std::mem::take(&mut p.steps);
+        let pre_steps = pre_step.len();
+        let mut ffn_weight_ids: Vec<(usize, (usize, usize, usize))> = Vec::with_capacity(layers as usize);
+        let mut blocks = Vec::with_capacity(layers as usize);
+        for lw in &loaded_layers {
+            let i = lw.i;
+            let local = lw.local;
             let name = |key: &str| format!("blk.{i}.{key}.weight");
             let win = if local { window } else { 0 };
             // Preserve the oldest key needed by the first query while writing a whole chunk.
             let ring = if local { ctx.min(window + chunk) } else { ctx };
             let cache_words = if kv_q8 { kv * 68 } else { kv * 128 };
-            let cache = p.alloc(ring * cache_words)?; // FP16 or Q8_0 K+V
+            let alloc_rows = if local {
+                ring * slots as u32
+            } else {
+                ctx + (slots as u32 - 1) * batch_ctx
+            };
+            let cache = p.alloc(alloc_rows * cache_words)?; // FP16 or Q8_0 K+V
             target_kv_specs.push((cache, local, (cache_words * 4) as usize));
             let params = [heads, kv, ring, win, eps.to_bits(), theta.to_bits(), 0, 0];
-            p.linear(&name("attn_q"), norm, q, h, qd, true)?;
-            p.linear(&name("attn_k"), norm, k, h, kd, false)?;
-            p.linear(&name("attn_v"), norm, v, h, kd, false)?;
-            p.linear(&name("attn_gate"), norm, gate, h, qd, false)?;
-            let (qw, _) = p.weight(&name("attn_q_norm"), &[128])?;
-            let (kw, _) = p.weight(&name("attn_k_norm"), &[128])?;
-            p.add_kv(2, &[q, k, v, qw, kw, cache, rope_inv], params, true, kv_q8)?;
-            p.add_attn(q, cache, gate, att, kv_split, params, true, kv_q8)?;
-            p.linear(&name("attn_output"), att, proj, qd, h, true)?;
-            p.fused_norm(
-                proj,
-                &name("post_attention_norm"),
-                x,
-                &name("ffn_norm"),
-                norm,
-                None,
-                h,
-                1e-8,
-                eps,
-            )?;
-            p.linear(&name("ffn_gate"), norm, a, h, ff, true)?;
-            p.linear(&name("ffn_up"), norm, b, h, ff, false)?;
-            p.add(4, &[a, b], [ff, 0, 0, 0, 0, 0, 0, 0], true)?;
-            p.linear(&name("ffn_down"), a, proj, ff, h, true)?;
-            let next_norm = if i + 1 < layers as usize {
-                format!("blk.{}.attn_norm.weight", i + 1)
+            if all_trunk_q4ku {
+                // Layer 0 input is pre-quantized in `pre_step`; layers 1..51 are quantized inline by previous `OP 24`.
+                p.add_q4ku_qkvg(lw.qkvg.unwrap(), q, k, v, gate, h, qd, kd, true)?;
+                p.add_kv(2, &[q, k, v, lw.qw, lw.kw, cache, rope_inv], params, true, kv_q8, kv_paged)?;
+                p.add_attn(q, cache, gate, att, kv_split, params, true, kv_q8, kv_paged)?;
+                p.add_quant_act(att, qd, 0, 0, true)?;
+                p.add_q4ku_matmul(lw.wo.0, proj, proj, qd, h, 0, 0, q4ku::Epilogue::None, true)?;
+                p.fused_norm_quant(
+                    proj,
+                    &name("post_attention_norm"),
+                    x,
+                    &name("ffn_norm"),
+                    norm,
+                    None,
+                    h,
+                    1e-8,
+                    eps,
+                    false,
+                )?;
+                p.add_fused_ffn_gate_up_quant(lw.w_gate.0, lw.w_up.0, h, ff, true)?;
+                let ffn_codes = p.ffn_q8_codes.unwrap();
+                let ffn_scales = p.ffn_q8_scales.unwrap();
+                p.add_q4ku_matmul_from(
+                    lw.w_down.0,
+                    ffn_codes,
+                    ffn_scales,
+                    proj,
+                    proj,
+                    ff,
+                    h,
+                    0,
+                    0,
+                    q4ku::Epilogue::None,
+                    true,
+                )?;
+                let tap = taps.zip(dflash::TAPS.iter().position(|&l| l == i + 1));
+                if i + 1 < layers as usize {
+                    let next_norm = format!("blk.{}.attn_norm.weight", i + 1);
+                    p.fused_norm_quant(
+                        proj,
+                        &name("post_ffw_norm"),
+                        x,
+                        &next_norm,
+                        norm,
+                        tap,
+                        h,
+                        1e-8,
+                        eps,
+                        false,
+                    )?;
+                } else {
+                    // Keep final output_norm in FP32 `norm` so lm_head, eval_logits_batch,
+                    // batch_lm_head, burst_verify, and dflash::verify work unchanged.
+                    p.fused_norm(
+                        proj,
+                        &name("post_ffw_norm"),
+                        x,
+                        "output_norm.weight",
+                        norm,
+                        tap,
+                        h,
+                        1e-8,
+                        eps,
+                    )?;
+                }
             } else {
-                "output_norm.weight".to_owned()
-            };
-            let tap = taps.zip(dflash::TAPS.iter().position(|&l| l == i + 1));
-            p.fused_norm(
-                proj,
-                &name("post_ffw_norm"),
-                x,
-                &next_norm,
-                norm,
-                tap,
-                h,
-                1e-8,
-                eps,
-            )?;
+                let a = a_opt.unwrap();
+                let b = b_opt.unwrap();
+                if let Some(w_qkvg) = lw.qkvg {
+                    p.add_quant_act(norm, h, 0, 0, true)?;
+                    p.add_q4ku_qkvg(w_qkvg, q, k, v, gate, h, qd, kd, true)?;
+                } else {
+                    let (wq, tq) = lw.wq.unwrap();
+                    let (wk, tk) = lw.wk.unwrap();
+                    let (wv, tv) = lw.wv.unwrap();
+                    let (wg, tg) = lw.wg.unwrap();
+                    let any_qkv_q4ku = p.is_q4ku(wq) || p.is_q4ku(wk) || p.is_q4ku(wv) || p.is_q4ku(wg);
+                    if any_qkv_q4ku {
+                        p.add_quant_act(norm, h, 0, 0, true)?;
+                    }
+                    p.linear_from_id(wq, tq, norm, q, h, qd, false, true)?;
+                    p.linear_from_id(wk, tk, norm, k, h, kd, false, false)?;
+                    p.linear_from_id(wv, tv, norm, v, h, kd, false, false)?;
+                    p.linear_from_id(wg, tg, norm, gate, h, qd, false, false)?;
+                }
+                p.add_kv(2, &[q, k, v, lw.qw, lw.kw, cache, rope_inv], params, true, kv_q8, kv_paged)?;
+                p.add_attn(q, cache, gate, att, kv_split, params, true, kv_q8, kv_paged)?;
+                p.linear_from_id(lw.wo.0, lw.wo.1, att, proj, qd, h, true, true)?;
+                p.fused_norm(
+                    proj,
+                    &name("post_attention_norm"),
+                    x,
+                    &name("ffn_norm"),
+                    norm,
+                    None,
+                    h,
+                    1e-8,
+                    eps,
+                )?;
+                let (w_gate, tg_f) = lw.w_gate;
+                let (w_up, tu_f) = lw.w_up;
+                if p.is_q4ku(w_gate) && p.is_q4ku(w_up) {
+                    p.add_quant_act(norm, h, 0, 0, true)?;
+                    p.add_q4ku_matmul(w_gate, a, a, h, ff, 0, 0, q4ku::Epilogue::None, true)?;
+                    p.add_q4ku_matmul(w_up, a, a, h, ff, 0, 0, q4ku::Epilogue::SwiGluInPlace, true)?;
+                } else {
+                    p.linear_from_id(w_gate, tg_f, norm, a, h, ff, true, true)?;
+                    p.linear_from_id(w_up, tu_f, norm, b, h, ff, !p.is_q4ku(w_gate), false)?;
+                    p.add(4, &[a, b], [ff, 0, 0, 0, 0, 0, 0, 0], true)?;
+                }
+                p.linear_from_id(lw.w_down.0, lw.w_down.1, a, proj, ff, h, true, true)?;
+                let next_norm = if i + 1 < layers as usize {
+                    format!("blk.{}.attn_norm.weight", i + 1)
+                } else {
+                    "output_norm.weight".to_owned()
+                };
+                let tap = taps.zip(dflash::TAPS.iter().position(|&l| l == i + 1));
+                p.fused_norm(
+                    proj,
+                    &name("post_ffw_norm"),
+                    x,
+                    &next_norm,
+                    norm,
+                    tap,
+                    h,
+                    1e-8,
+                    eps,
+                )?;
+            }
+            ffn_weight_ids.push((i, (lw.w_gate.0, lw.w_up.0, lw.w_down.0)));
             blocks.push((i, std::mem::take(&mut p.steps)));
         }
-        blocks.sort_by_key(|(i, _)| *i);
         p.steps = pre_step
             .into_iter()
             .chain(blocks.into_iter().flat_map(|(_, steps)| steps))
             .collect();
-        let swa_ring = ctx.min(window + chunk);
         let head_params = [h, vocab, 1, ty, 0, 0, scale.to_bits(), cap.to_bits()];
-        p.add_head(&[head, norm, logits], head_params, true)?;
+        let head_is_q4ku = p.is_q4ku(head);
+        let head_steps = if head_is_q4ku {
+            p.add_quant_act(norm, h, u32::MAX, 1, true)?;
+            p.add_q4ku_matmul(
+                head,
+                logits,
+                logits,
+                h,
+                vocab,
+                u32::MAX,
+                1,
+                q4ku::Epilogue::HeadSoftcap { scale, cap },
+                true,
+            )?;
+            2usize
+        } else {
+            p.add_head(&[head, norm, logits], head_params, true)?;
+            1usize
+        };
+        let batch_lm_head = if slots > 1 {
+            let saved_steps = std::mem::take(&mut p.steps);
+            if head_is_q4ku {
+                p.add_quant_act(norm, h, 0, 0, true)?;
+                p.add_q4ku_matmul(
+                    head,
+                    logits,
+                    logits,
+                    h,
+                    vocab,
+                    0,
+                    0,
+                    q4ku::Epilogue::HeadSoftcap { scale, cap },
+                    true,
+                )?;
+            } else {
+                p.add_inner(
+                    0,
+                    &[head, norm, logits],
+                    [h, vocab, 0, ty, 0, 0, 0, 0],
+                    true,
+                    false,
+                    vocab % 64 == 0,
+                )?;
+            }
+            let bh = std::mem::take(&mut p.steps);
+            p.steps = saved_steps;
+            Some(bh)
+        } else {
+            None
+        };
         let burst_verify = if draft.is_none() && !streaming && logits_rows >= 8 {
             let saved_steps = std::mem::take(&mut p.steps);
-            p.add(0, &[head, norm, logits], [h, vocab, 0, ty, 0, 0, 0, 0], true)?;
-            let v_head = p.steps.pop().unwrap();
+            if head_is_q4ku {
+                p.add_quant_act(norm, h, 0, 0, true)?;
+                p.add_q4ku_matmul(head, logits, logits, h, vocab, 0, 0, q4ku::Epilogue::None, true)?;
+            } else {
+                p.add_inner(
+                    0,
+                    &[head, norm, logits],
+                    [h, vocab, 0, ty, 0, 0, 0, 0],
+                    true,
+                    false,
+                    vocab % 64 == 0,
+                )?;
+            }
+            let v_head = std::mem::take(&mut p.steps);
             let b_winners = p.alloc(logits_rows)?;
             p.add(11, &[logits, b_winners], [vocab, 0, 0, 0, 0, 0, scale.to_bits(), cap.to_bits()], true)?;
             let v_am = p.steps.pop().unwrap();
@@ -1109,12 +2187,13 @@ impl Glimmer {
         } else {
             None
         };
+        let target_all_q4ku = all_trunk_q4ku && head_is_q4ku;
         let mut draft = if let Some((dg, n)) = draft {
             if !streaming {
                 advise_gguf_willneed(dg, gpu.device_local_heap_bytes());
             }
             ensure!(
-                h == 6656 && vocab == 202048,
+                h == 6656 && ff == 19968 && vocab == 202048,
                 "DFlash requires Glimmer 1.5 30B"
             );
             let steps = std::mem::take(&mut p.steps);
@@ -1130,13 +2209,25 @@ impl Glimmer {
                 taps.unwrap(),
                 norm,
                 head,
-                steps.last().unwrap().params,
+                head_params,
+                head_is_q4ku,
+                slots,
             )?;
             p.steps = steps;
             Some(d)
         } else {
             None
         };
+        // Drop the temporary 128 MiB GPU repack staging buffer right after load!
+        p.q4ku_stage = None;
+        let used_q4ku = target_all_q4ku;
+        if !p.q4ku_weights.is_empty() {
+            eprintln!(
+                "Glimmer: Apple10 INT8 NAX q4ku active ({} matrices repacked, target_all={}, chunk={chunk})",
+                p.q4ku_weights.len(),
+                target_all_q4ku
+            );
+        }
         // Metal 4 binds raw addresses. Unlike Metal 3's setBuffer calls, those
         // cannot safely reference imports outside the device residency set.
         let missing = gpu.nonresident_import_bytes();
@@ -1145,7 +2236,7 @@ impl Glimmer {
         }
         // Four layers per pass when at most a quarter of the layers are
         // transient. For heavier oversubscription limit each pass to one.
-        let steps_per_layer = (p.steps.len() - 2) / layers as usize;
+        let steps_per_layer = (p.steps.len() - pre_steps - head_steps) / layers as usize;
         let submission_steps = if missing == 0 {
             p.steps.len()
         } else if missing <= (2560 << 20) {
@@ -1154,13 +2245,45 @@ impl Glimmer {
             steps_per_layer
         };
         let resident = submission_steps == p.steps.len();
+        #[cfg(target_os = "macos")]
+        let ane_ffn = if resident
+            && all_trunk_q4ku
+            && steps_per_layer == 9
+            && ffn_weight_ids.len() == layers as usize
+            && ffn_weight_ids
+                .iter()
+                .all(|&(_, (wg, wu, wd))| p.is_q4ku(wg) && p.is_q4ku(wu) && p.is_q4ku(wd))
+        {
+            let lw: Vec<(&Buf, &Buf, &Buf)> = ffn_weight_ids
+                .iter()
+                .map(|&(_, (wg, wu, wd))| (&p.buffers[wg], &p.buffers[wu], &p.buffers[wd]))
+                .collect();
+            match ane_ffn::AneFfnSplit::try_new(
+                gpu,
+                h,
+                ff,
+                chunk,
+                &p.buffers[norm],
+                &p.buffers[proj],
+                proj,
+                &lw,
+            ) {
+                Ok(split) => split,
+                Err(err) => {
+                    eprintln!("Glimmer: ANE FFN split unavailable ({err}); using GPU-only");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let decode = p
             .steps
             .chunks(submission_steps)
             .map(|batch| {
                 let mut items = Vec::with_capacity(batch.len() + 64);
                 for s in batch {
-                    s.push_items(1, None, false, false, &mut items);
+                    s.push_items(1, None, AttnMode::Causal, false, &mut items);
                 }
                 if let Some(d) = draft.as_ref().filter(|_| resident) {
                     items.extend(d.tail(VerifyMode::None).map(|s| s.item(1)));
@@ -1171,7 +2294,7 @@ impl Glimmer {
         let decode_long = if resident {
             let mut items = Vec::with_capacity(p.steps.len() + 64);
             for s in &p.steps {
-                s.push_items(1, None, false, true, &mut items);
+                s.push_items(1, None, AttnMode::Causal, true, &mut items);
             }
             if let Some(d) = draft.as_ref() {
                 items.extend(d.tail(VerifyMode::None).map(|s| s.item(1)));
@@ -1180,27 +2303,32 @@ impl Glimmer {
         } else {
             None
         };
-        let prefill_chunk = if resident {
-            let end = p.steps.len() - 1;
+        let (prefill_chunk, prefill_chunk_nodraft) = if resident {
+            let end = p.steps.len() - head_steps;
             let mut items = Vec::with_capacity(end + 64);
             for s in &p.steps[..end] {
-                s.push_items(chunk, None, false, false, &mut items);
+                s.push_items(chunk, None, AttnMode::Causal, false, &mut items);
             }
+            let nodraft = if draft.is_some() {
+                Some(gpu.record_items(&items)?)
+            } else {
+                None
+            };
             if let Some(d) = draft.as_ref() {
                 items.extend(d.encode_iter().map(|s| s.item(chunk)));
             }
-            Some(gpu.record_items(&items)?)
+            (Some(gpu.record_items(&items)?), nodraft)
         } else {
-            None
+            (None, None)
         };
         let (verify_cmds, verify_cmds_32) = if resident {
             if let Some(d) = draft.as_mut() {
                 d.record_propose(gpu)?;
                 let rec = |n: u32, mode: VerifyMode| -> Result<RecordedCmd> {
-                    let end = p.steps.len() - usize::from(mode.uses_verify_head());
+                    let end = p.steps.len() - if mode.uses_verify_head(head_is_q4ku) { head_steps } else { 0 };
                     let mut items = Vec::with_capacity(end + 64);
                     for s in &p.steps[..end] {
-                        mode.push_target_items(s, n, Projection::for_rows(n), true, &mut items);
+                        mode.push_target_items(s, n, Projection::for_rows(n), AttnMode::Tree, &mut items);
                     }
                     items.extend(d.tail(mode).map(|s| s.item(n)));
                     gpu.record_items(&items)
@@ -1230,7 +2358,7 @@ impl Glimmer {
             let rec_g = |split_kv: bool| -> Result<RecordedCmd> {
                 let mut items = Vec::with_capacity(p.steps.len() + 65);
                 for s in &p.steps {
-                    s.push_items(1, None, false, split_kv, &mut items);
+                    s.push_items(1, None, AttnMode::Causal, split_kv, &mut items);
                 }
                 items.push(Item::Dispatch2(
                     &op11,
@@ -1245,12 +2373,82 @@ impl Glimmer {
         } else {
             None
         };
+        let mut compact_kv_pipes = Vec::new();
+        if draft.is_some() {
+            let draft_specs = draft.as_ref().map(|d| d.kv_specs()).unwrap_or(&[]);
+            compact_kv_pipes.reserve(target_kv_specs.len() + draft_specs.len());
+            for &(buf_idx, is_local, row_b) in &target_kv_specs {
+                let row_words = (row_b / 4) as u32;
+                let ring = if is_local { swa_ring } else { ctx };
+                let pipe = pipeline_with_kv_opts(
+                    gpu,
+                    19,
+                    0,
+                    &[&p.buffers[buf_idx], &p.buffers[0]],
+                    false,
+                    false,
+                    kv_paged,
+                )?;
+                let (k_arg, m_arg, gx) = if kv_paged {
+                    (256u32, kv, 1u32)
+                } else {
+                    (row_words, 0u32, row_words.div_ceil(256))
+                };
+                compact_kv_pipes.push((
+                    pipe,
+                    [k_arg, m_arg, ring, u32::from(is_local), 0, 0, 0, 0],
+                    gx,
+                    is_local,
+                ));
+            }
+            for &(buf_idx, row_b) in draft_specs {
+                let row_words = (row_b / 4) as u32;
+                let pipe = pipeline_with_kv(
+                    gpu,
+                    19,
+                    0,
+                    &[&p.buffers[buf_idx], &p.buffers[0]],
+                    false,
+                )?;
+                compact_kv_pipes.push((
+                    pipe,
+                    [row_words, 0, swa_ring, 1, 0, 0, 0, 0],
+                    row_words.div_ceil(256),
+                    true,
+                ));
+            }
+        }
+        if slots > 1 {
+            eprintln!(
+                "Glimmer multi-slot: {slots} slots active (slot 0 ctx={ctx}, batched slot_ctx_cap={batch_ctx})"
+            );
+        }
+        let emb_row_bytes =
+            (h as usize / emb_type.block_elems() as usize) * emb_type.block_bytes() as usize;
+        let emb_total_bytes = (vocab as usize) * emb_row_bytes;
+        let emb_resident_disabled = matches!(
+            std::env::var("LUNATIC_GLIMMER_RESIDENT_EMB").ok().as_deref(),
+            Some("0" | "false" | "off")
+        );
+        let emb_resident = if !streaming
+            && gpu.device_local_heap_bytes() >= (28u64 << 30)
+            && emb_total_bytes <= (1536usize << 20)
+            && !emb_resident_disabled
+        {
+            let map = g.primary_mapping().0;
+            Some(map[emb..emb + emb_total_bytes].to_vec())
+        } else {
+            None
+        };
         Ok(Self {
             draft,
             decode,
             decode_long,
             decode_greedy,
             prefill_chunk,
+            prefill_chunk_nodraft,
+            #[cfg(target_os = "macos")]
+            ane_ffn,
             verify_cmds,
             verify_cmds_32,
             burst_verify,
@@ -1258,6 +2456,7 @@ impl Glimmer {
             steps: p.steps,
             buffers: p.buffers,
             mapping: g.primary_mapping().0,
+            emb_resident,
             emb,
             emb_type,
             logits: vec![0.; vocab as usize],
@@ -1267,12 +2466,29 @@ impl Glimmer {
             chunk,
             swa_ring,
             kv_q8,
+            kv_paged,
+            q4ku_active: used_q4ku,
+            head_is_q4ku,
+            pre_steps,
+            layer_steps: steps_per_layer,
+            head_steps,
+            q8_codes: p.q8_codes,
+            q8_scales: p.q8_scales,
             norm_buf: norm,
             head_buf: head,
             head_ty: ty,
             head_params,
             batch_head: None,
+            batch_lm_head,
+            batch_meta_buf: p.batch_meta,
+            batch_draft_cmds: std::collections::HashMap::new(),
+            batch_verify_cmds: std::collections::HashMap::new(),
+            batch_compact_cmds: [None, None, None, None],
+            n_slots: slots,
+            batch_ctx,
             target_kv_specs,
+            compact_kv_pipes,
+            cached_plain: None,
             history: vec![],
             oldest: 0,
             live_saved_logits: None,
@@ -1302,20 +2518,58 @@ impl Glimmer {
         };
     }
 
+    #[inline]
+    pub(super) fn emb_slice(&self) -> &[u8] {
+        match self.emb_resident.as_deref() {
+            Some(buf) => buf,
+            None => &self.mapping[self.emb..],
+        }
+    }
+
     fn embed_row(&self, id: u32, row: &mut [f32]) -> Result<()> {
         ensure!((id as usize) < self.logits.len(), "invalid Glimmer token");
         let bytes = self.hidden / self.emb_type.block_elems() as usize
             * self.emb_type.block_bytes() as usize;
-        let start = self.emb + id as usize * bytes;
-        quant::dequant_row(self.emb_type, &self.mapping[start..start + bytes], row);
+        let start = id as usize * bytes;
+        let emb_data = self.emb_slice();
+        quant::dequant_row(self.emb_type, &emb_data[start..start + bytes], row);
         rmsnorm_row(row, self.eps);
         Ok(())
     }
 
     fn embed_tokens(&self, ids: &[u32]) -> Result<Vec<f32>> {
+        let vocab = self.logits.len();
+        for &id in ids {
+            ensure!((id as usize) < vocab, "invalid Glimmer token");
+        }
         let mut inputs = vec![0f32; ids.len() * self.hidden];
-        for (&id, row) in ids.iter().zip(inputs.chunks_exact_mut(self.hidden)) {
-            self.embed_row(id, row)?;
+        let bytes = self.hidden / self.emb_type.block_elems() as usize
+            * self.emb_type.block_bytes() as usize;
+        let hidden = self.hidden;
+        let emb_type = self.emb_type;
+        let eps = self.eps;
+        let emb_data: &[u8] = self.emb_slice();
+        let work_slice = |sub_ids: &[u32], out: &mut [f32]| {
+            for (&id, row) in sub_ids.iter().zip(out.chunks_exact_mut(hidden)) {
+                let start = id as usize * bytes;
+                quant::dequant_row(emb_type, &emb_data[start..start + bytes], row);
+                rmsnorm_row(row, eps);
+            }
+        };
+        if ids.len() >= 64 {
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(8)
+                .min(ids.len() / 16);
+            let per = ids.len().div_ceil(n_threads);
+            std::thread::scope(|s| {
+                for (sub_ids, out_chunk) in ids.chunks(per).zip(inputs.chunks_mut(per * hidden)) {
+                    s.spawn(move || work_slice(sub_ids, out_chunk));
+                }
+            });
+        } else {
+            work_slice(ids, &mut inputs);
         }
         Ok(inputs)
     }
@@ -1367,10 +2621,11 @@ impl Glimmer {
     }
 
     fn run_token(&mut self, gpu: &Gpu, token: u32, sampled: bool) -> Result<()> {
-        // Q8 sampled verification uses the unsplit attention reduction even
-        // past the long-context threshold. Plain steps must use it too.
-        let split = self.history.len() >= 256 && !(sampled && self.kv_q8);
-        self.run_projected(gpu, &[token], true, VerifyMode::None, Projection::Decode, split, None)
+        // Q8 sampled verification uses the exact OP 3 decode reduction even
+        // past the long-context threshold. Plain sampled Q8 steps must match it bit-for-bit.
+        let exact_q8 = sampled && self.kv_q8;
+        let split = self.history.len() >= 256 && !exact_q8;
+        self.run_projected_inner(gpu, &[token], true, VerifyMode::None, Projection::Decode, split, exact_q8, false, None)
     }
     fn run_greedy_step(&mut self, gpu: &Gpu, token: u32) -> Result<u32> {
         let pos = self.history.len();
@@ -1395,6 +2650,7 @@ impl Glimmer {
     fn run_inner(&mut self, gpu: &Gpu, ids: &[u32], head: bool, verify: VerifyMode) -> Result<()> {
         self.run_projected(gpu, ids, head, verify, Projection::for_rows(ids.len() as u32), false, None)
     }
+    #[allow(clippy::too_many_arguments)]
     fn run_projected(
         &mut self,
         gpu: &Gpu,
@@ -1403,6 +2659,113 @@ impl Glimmer {
         verify: VerifyMode,
         projection: Projection,
         split: bool,
+        embs: Option<&[f32]>,
+    ) -> Result<()> {
+        self.run_projected_inner(gpu, ids, head, verify, projection, split, false, false, embs)
+    }
+    #[cfg(target_os = "macos")]
+    fn run_chunk_ane(&self, gpu: &Gpu, skip_draft: bool) -> Result<()> {
+        let ane = self.ane_ffn.as_ref().expect("run_chunk_ane called without ane_ffn");
+        let n = self.chunk;
+        debug_assert_eq!(n, ane.chunk_rows);
+        if let Err(err) = ane.reset_status(gpu) {
+            ane.retire("ANE status reset failed");
+            return Err(err);
+        }
+        let op24_write_params: Vec<[u32; 8]> = (0..ane.layers)
+            .map(|l| {
+                let mut par = self.steps[self.pre_steps + l * self.layer_steps + 5].params;
+                par[3] |= 1; // write_norm = 1 so ANE rotate reads FP32 norm AND GPU FFN reads q8_codes
+                par
+            })
+            .collect();
+        let mut items = Vec::with_capacity(self.steps.len() + ane.layers * 16 + 64);
+        let mut jobs: Vec<(usize, u64, u64)> = Vec::with_capacity(ane.layers);
+        // Overlap layer 0's ANE weight staging with pre_attn_norm + initial quant_act and layer 0 attention.
+        ane.push_stage_weights(0, 0, &mut items);
+        for s in &self.steps[..self.pre_steps] {
+            items.push(s.item(n));
+        }
+        let ev = ane.event();
+        for l in 0..ane.layers {
+            let base = self.pre_steps + l * self.layer_steps;
+            for s in &self.steps[base..base + 5] {
+                s.push_items(n, None, AttnMode::Causal, false, &mut items);
+            }
+            // Fused post-attn norm + residual + ffn_norm -> FP32 norm (for ANE) + INT8 q8_codes (for GPU FFN).
+            items.push(Item::Dispatch2(
+                &self.steps[base + 5].pipe,
+                bytemuck::cast_slice(&op24_write_params[l]),
+                n,
+                1,
+                true,
+            ));
+            ane.push_rotate_pack(&mut items);
+            let (ready, done) = ane.next_event_pair();
+            items.push(Item::SignalEvent(ev, ready));
+            jobs.push((l & 1, ready, done));
+
+            let (fused_p, down_p) = ane.layer_gpu_params(l);
+            items.push(q4ku::fused_ffn_item(
+                &self.steps[base + 6].pipe,
+                self.steps[base + 6].fused_ffn_prefill.as_ref().unwrap(),
+                fused_p,
+                n,
+                ane.gpu_channels,
+                true,
+            ));
+            items.push(q4ku::matmul_item_prefill(
+                self.steps[base + 7].q4ku.as_ref().unwrap(),
+                down_p,
+                n,
+                ane.hidden,
+                true,
+            ));
+            if l + 1 < ane.layers {
+                ane.push_stage_weights(l + 1, (l + 1) & 1, &mut items);
+            }
+
+            items.push(Item::WaitEvent(ev, done));
+            ane.push_join(&mut items);
+            self.steps[base + 8].push_items(n, None, AttnMode::Causal, false, &mut items);
+        }
+        if !skip_draft {
+            if let Some(d) = self.draft.as_ref() {
+                items.extend(d.encode_iter().map(|s| s.item(n)));
+            }
+        }
+        let ticket = match gpu.run_items_async(&items) {
+            Ok(t) => t,
+            Err(err) => {
+                ane.retire("Metal async submit failed");
+                return Err(err);
+            }
+        };
+        let enq_res = ane.enqueue_jobs(&jobs);
+        let gpu_res = gpu.wait_cmd(ticket);
+        if let Err(err) = enq_res {
+            ane.retire("ANE enqueue failed");
+            return Err(err);
+        }
+        if let Err(err) = gpu_res {
+            ane.retire("Metal wait_cmd failed during ANE chunk");
+            return Err(err);
+        }
+        let _ane_ms = ane.finish_and_check(gpu)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_projected_inner(
+        &mut self,
+        gpu: &Gpu,
+        ids: &[u32],
+        head: bool,
+        verify: VerifyMode,
+        projection: Projection,
+        split: bool,
+        exact_q8_decode: bool,
+        skip_draft: bool,
         embs: Option<&[f32]>,
     ) -> Result<()> {
         let pos = self.history.len();
@@ -1428,7 +2791,7 @@ impl Glimmer {
         gpu.write_buf(&self.buffers[1], bytemuck::cast_slice(&inputs))?;
         let resident = self.decode.len() == 1;
         let is_verify = verify != VerifyMode::None;
-        let result = if n == 1 && head && !is_verify && projection == Projection::Decode {
+        let result = if n == 1 && head && !is_verify && projection == Projection::Decode && !exact_q8_decode {
             if self.decode.len() > 1 {
                 gpu.submit_streaming(&self.decode)
             } else if split {
@@ -1442,26 +2805,62 @@ impl Glimmer {
             let idx = usize::from(n == 16) + 2 * usize::from(verify != VerifyMode::Greedy);
             gpu.submit_recorded(&cmds[idx]).map(|_| ())
         } else if resident && !head && !is_verify && n == self.chunk && self.prefill_chunk.is_some() {
-            gpu.submit_recorded(self.prefill_chunk.as_ref().unwrap())
-                .map(|_| ())
+            #[cfg(target_os = "macos")]
+            let ane_res = if self.ane_ffn.as_ref().is_some_and(|a| a.is_active()) {
+                match self.run_chunk_ane(gpu, skip_draft) {
+                    Ok(()) => Some(Ok(())),
+                    Err(err) => {
+                        if let Some(a) = self.ane_ffn.as_ref() {
+                            a.retire("run_chunk_ane failed");
+                        }
+                        eprintln!("Glimmer: ANE FFN split retired ({err}); falling back to GPU-only");
+                        // Re-seed frame & inputs cleanly and replay on GPU-only path.
+                        gpu.write_buf(&self.buffers[0], bytemuck::cast_slice(&[pos as u32, n, 0, 0]))?;
+                        gpu.write_buf(&self.buffers[1], bytemuck::cast_slice(&inputs))?;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "macos"))]
+            let ane_res: Option<Result<()>> = None;
+            if let Some(r) = ane_res {
+                r
+            } else {
+                let cmd = if skip_draft {
+                    self.prefill_chunk_nodraft.as_ref().or(self.prefill_chunk.as_ref()).unwrap()
+                } else {
+                    self.prefill_chunk.as_ref().unwrap()
+                };
+                gpu.submit_recorded(cmd).map(|_| ())
+            }
         } else {
-            let end = self.steps.len() - usize::from(!head || verify.uses_verify_head());
+            let end = self.steps.len() - if !head || verify.uses_verify_head(self.head_is_q4ku) { self.head_steps } else { 0 };
             self.steps[..end]
                 .chunks(self.submission_steps)
                 .try_for_each(|batch| {
                     let mut items = Vec::with_capacity(batch.len() + 64);
                     for s in batch {
-                        verify.push_target_items(s, n, projection, false, &mut items);
+                        if exact_q8_decode {
+                            items.push(s.item_with_projection(n, Projection::Decode));
+                        } else {
+                            verify.push_target_items(s, n, projection, AttnMode::Causal, &mut items);
+                        }
                     }
-                    if let Some(d) = self.draft.as_ref().filter(|_| resident) {
-                        items.extend(d.tail(verify).map(|s| s.item(n)));
+                    if !skip_draft {
+                        if let Some(d) = self.draft.as_ref().filter(|_| resident) {
+                            items.extend(d.tail(verify).map(|s| s.item(n)));
+                        }
                     }
                     gpu.run_items(&items, 1).map(|_| ())
                 })
         };
         let result = result.and_then(|_| {
-            if let Some(d) = self.draft.as_ref().filter(|_| !resident) {
-                d.inject_streaming(gpu, n, verify)?;
+            if !skip_draft {
+                if let Some(d) = self.draft.as_ref().filter(|_| !resident) {
+                    d.inject_streaming(gpu, n, verify)?;
+                }
             }
             Ok(())
         });
@@ -1512,14 +2911,14 @@ impl Glimmer {
             let idx = usize::from(verify != VerifyMode::Greedy);
             gpu.submit_recorded(&cmds[idx]).map(|_| ())
         } else {
-            let end = self.steps.len() - usize::from(verify.uses_verify_head());
+            let end = self.steps.len() - if verify.uses_verify_head(self.head_is_q4ku) { self.head_steps } else { 0 };
             let projection = Projection::for_rows(n as u32);
             self.steps[..end]
                 .chunks(self.submission_steps)
                 .try_for_each(|batch| {
                     let mut items = Vec::with_capacity(batch.len() + 64);
                     for s in batch {
-                        verify.push_target_items(s, n as u32, projection, true, &mut items);
+                        verify.push_target_items(s, n as u32, projection, AttnMode::Tree, &mut items);
                     }
                     if let Some(d) = self.draft.as_ref().filter(|_| resident) {
                         items.extend(d.tail(verify).map(|s| s.item(n as u32)));
@@ -1560,28 +2959,25 @@ impl Glimmer {
         if (1..len).all(|r| path[r] == r) {
             return Ok(());
         }
-        let draft_specs = self.draft.as_ref().map(|d| d.kv_specs()).unwrap_or(&[]);
-        let mut copies = Vec::with_capacity(
-            (self.target_kv_specs.len() + draft_specs.len()) * len.saturating_sub(1),
-        );
-        for &(buf_idx, is_local, row_b) in &self.target_kv_specs {
-            let ring = if is_local { self.swa_ring as usize } else { self.ctx };
-            compact_ring_kv_items(&self.buffers[buf_idx], ring, row_b, start, path, len, &mut copies);
+        ensure!(len <= MAX_TREE_NODES, "compact_tree_kv len {len} exceeds {MAX_TREE_NODES}");
+        ensure!(!self.compact_kv_pipes.is_empty(), "compact_tree_kv requires OP 19 pipes");
+        let mut frame = [0u32; 8 + MAX_TREE_NODES];
+        frame[0] = start as u32;
+        frame[1] = len as u32;
+        frame[2] = 0;
+        frame[3] = 0;
+        for (r, &p) in path[..len].iter().enumerate() {
+            frame[8 + r] = p as u32;
         }
-        for &(buf_idx, row_b) in draft_specs {
-            compact_ring_kv_items(
-                &self.buffers[buf_idx],
-                self.swa_ring as usize,
-                row_b,
-                start,
-                path,
-                len,
-                &mut copies,
-            );
-        }
-        if !copies.is_empty() {
-            gpu.run_items(&copies, 1)?;
-        }
+        gpu.write_buf(&self.buffers[0], bytemuck::cast_slice(&frame[..8 + len]))?;
+        let items: Vec<_> = self
+            .compact_kv_pipes
+            .iter()
+            .map(|(pipe, params, gx, _)| {
+                Item::Dispatch2(pipe, bytemuck::cast_slice(params), *gx, 1, false)
+            })
+            .collect();
+        gpu.run_items(&items, 1)?;
         Ok(())
     }
 
@@ -1591,6 +2987,7 @@ impl Glimmer {
         self.live_saved_logits = None;
         self.active_bank = None;
         self.bank_cache.clear();
+        self.cached_plain = None;
         if let Some(ref mut d) = self.draft {
             d.mark_reset_shortlist();
         }
@@ -1605,22 +3002,36 @@ impl Glimmer {
     pub fn reusable_prefix_len(&self, ids: &[u32]) -> usize {
         let mut best = reusable(&self.history, ids, self.oldest, true);
         if let Some((ref saved_ids, saved_oldest, _)) = self.live_saved_logits {
-            if saved_ids == ids && ids.len().saturating_sub(WINDOW as usize - 1) >= saved_oldest {
+            if saved_ids == ids
+                && self.history.len() >= ids.len()
+                && self.history[..ids.len()] == *ids
+                && ids.len().saturating_sub(WINDOW as usize - 1) >= self.oldest.max(saved_oldest)
+            {
                 best = ids.len();
             }
         }
+        let swa_cap_max = self.swa_ring as usize;
         for b in &self.bank_cache.banks {
+            if b.tokens.is_empty() || b.target_bufs.len() != self.target_kv_specs.len() {
+                continue;
+            }
             if let Some((plen, p_oldest, _)) = b.prompt_logits.as_ref() {
-                if *plen == ids.len()
-                    && b.tokens.len() >= *plen
-                    && b.tokens[..*plen] == *ids
-                    && ids.len().saturating_sub(WINDOW as usize - 1) >= *p_oldest
-                    && (*plen <= self.swa_ring as usize || b.tokens.len() == *plen)
-                {
+                let tip_ok = (*plen <= swa_cap_max || b.tokens.len() == *plen)
+                    && ids.len().saturating_sub(WINDOW as usize - 1)
+                        >= (*p_oldest).max(b.oldest).max(b.tokens.len().saturating_sub(swa_cap_max));
+                let anchor_ok = b.prompt_anchor.as_ref().is_some_and(|a| {
+                    a.pos == *plen
+                        && ids.len().saturating_sub(WINDOW as usize - 1)
+                            >= (*p_oldest).max(a.oldest).max(a.pos.saturating_sub(swa_cap_max))
+                });
+                if *plen == ids.len() && b.tokens.len() >= *plen && b.tokens[..*plen] == *ids && (tip_ok || anchor_ok) {
                     best = best.max(*plen);
                 }
             }
-            best = best.max(reusable(&b.tokens, ids, b.oldest, true));
+            best = best.max(snapshot_reusable(&b.tokens, b.tokens.len(), b.oldest, swa_cap_max, ids, true));
+            if let Some(a) = &b.prompt_anchor {
+                best = best.max(snapshot_reusable(&b.tokens, a.pos, a.oldest, swa_cap_max, ids, true));
+            }
         }
         best
     }
@@ -1648,6 +3059,7 @@ impl Glimmer {
                         cap_swa_rows: 0,
                         target_bufs: Vec::new(),
                         draft_bufs: Vec::new(),
+                        prompt_anchor: None,
                         prompt_logits: None,
                         last_used_tick: tick,
                     });
@@ -1666,6 +3078,7 @@ impl Glimmer {
                     let b = &mut self.bank_cache.banks[victim];
                     b.tokens.clear();
                     b.oldest = 0;
+                    b.prompt_anchor = None;
                     b.prompt_logits = None;
                     b.last_used_tick = tick;
                     self.active_bank = Some(victim);
@@ -1679,6 +3092,9 @@ impl Glimmer {
         if common < self.bank_cache.banks[bi].tokens.len() {
             let b = &mut self.bank_cache.banks[bi];
             b.tokens.truncate(common);
+            if b.prompt_anchor.as_ref().is_some_and(|a| a.pos > common) {
+                b.prompt_anchor = None;
+            }
             if b.prompt_logits.as_ref().is_some_and(|(pl, _, _)| *pl > common) {
                 b.prompt_logits = None;
             }
@@ -1722,9 +3138,19 @@ impl Glimmer {
                     .zip(&new_tgt)
                 {
                     if !is_local {
-                        grow_items.push(Item::Copy(old_b, 0, new_b, 0, (common * row_b) as u64));
+                        let rows = if self.kv_paged {
+                            common.next_multiple_of(32).min(self.bank_cache.banks[bi].cap_global_rows)
+                        } else {
+                            common
+                        };
+                        grow_items.push(Item::Copy(old_b, 0, new_b, 0, (rows * row_b) as u64));
                     } else if len <= swa_cap_max && common <= self.bank_cache.banks[bi].cap_swa_rows {
-                        grow_items.push(Item::Copy(old_b, 0, new_b, 0, (common * row_b) as u64));
+                        let rows = if self.kv_paged {
+                            common.next_multiple_of(32).min(self.bank_cache.banks[bi].cap_swa_rows)
+                        } else {
+                            common
+                        };
+                        grow_items.push(Item::Copy(old_b, 0, new_b, 0, (rows * row_b) as u64));
                     }
                 }
                 if len <= swa_cap_max
@@ -1758,14 +3184,24 @@ impl Glimmer {
             for (&(buf_idx, is_local, row_b), dst) in self.target_kv_specs.iter().zip(&b.target_bufs) {
                 if !is_local {
                     if delta > 0 {
-                        let off = (common * row_b) as u64;
-                        items.push(Item::Copy(&self.buffers[buf_idx], off, dst, off, (delta * row_b) as u64));
+                        let (start_r, end_r) = if self.kv_paged {
+                            (common & !31, len.next_multiple_of(32).min(b.cap_global_rows))
+                        } else {
+                            (common, len)
+                        };
+                        let off = (start_r * row_b) as u64;
+                        items.push(Item::Copy(&self.buffers[buf_idx], off, dst, off, ((end_r - start_r) * row_b) as u64));
                     }
                 } else if full_swa_snap {
                     items.push(Item::Copy(&self.buffers[buf_idx], 0, dst, 0, (swa_cap_max * row_b) as u64));
                 } else if delta > 0 {
-                    let off = (common * row_b) as u64;
-                    items.push(Item::Copy(&self.buffers[buf_idx], off, dst, off, (delta * row_b) as u64));
+                    let (start_r, end_r) = if self.kv_paged {
+                        (common & !31, len.next_multiple_of(32).min(b.cap_swa_rows))
+                    } else {
+                        (common, len)
+                    };
+                    let off = (start_r * row_b) as u64;
+                    items.push(Item::Copy(&self.buffers[buf_idx], off, dst, off, ((end_r - start_r) * row_b) as u64));
                 }
             }
             for (&(buf_idx, row_b), dst) in draft_specs.iter().zip(&b.draft_bufs) {
@@ -1789,6 +3225,81 @@ impl Glimmer {
         }
         if save_prompt_logits {
             b.prompt_logits = Some((len, self.oldest, self.logits.clone()));
+            // Preserve a lightweight SWA+draft anchor at prompt_end for long prompts (> swa_ring)
+            // so post-generation KV advances never evict follow-up or branching document hits.
+            if len > swa_cap_max {
+                let n_local = self.target_kv_specs.iter().filter(|&&(_, loc, _)| loc).count();
+                let need_alloc = b.prompt_anchor.as_ref().is_none_or(|a| {
+                    a.swa_bufs.len() != n_local || a.draft_bufs.len() != draft_specs.len()
+                });
+                let mut anchor_ready = !need_alloc;
+                if need_alloc {
+                    let mut swa_bufs = Vec::with_capacity(n_local);
+                    let mut draft_bufs = Vec::with_capacity(draft_specs.len());
+                    let mut ok = true;
+                    for &(_, is_local, row_b) in &self.target_kv_specs {
+                        if is_local {
+                            match gpu.alloc((swa_cap_max * row_b).max(16) as u64) {
+                                Ok(buf) => swa_bufs.push(buf),
+                                Err(_) => { ok = false; break; }
+                            }
+                        }
+                    }
+                    if ok {
+                        for &(_, row_b) in draft_specs {
+                            match gpu.alloc((swa_cap_max * row_b).max(16) as u64) {
+                                Ok(buf) => draft_bufs.push(buf),
+                                Err(_) => { ok = false; break; }
+                            }
+                        }
+                    }
+                    if ok && !(gpu.has_metal4() && gpu.nonresident_import_bytes() > 0) {
+                        b.prompt_anchor = Some(SwaAnchor {
+                            pos: len,
+                            oldest: self.oldest.max(len.saturating_sub(swa_cap_max)),
+                            swa_bufs,
+                            draft_bufs,
+                        });
+                        anchor_ready = true;
+                    } else {
+                        drop(swa_bufs);
+                        drop(draft_bufs);
+                        let _ = gpu.nonresident_import_bytes();
+                        b.prompt_anchor = None;
+                    }
+                }
+                if anchor_ready {
+                    let a = b.prompt_anchor.as_mut().unwrap();
+                    a.pos = len;
+                    a.oldest = self.oldest.max(len.saturating_sub(swa_cap_max));
+                    let mut items = Vec::with_capacity(n_local + draft_specs.len());
+                    let mut li = 0usize;
+                    for &(buf_idx, is_local, row_b) in &self.target_kv_specs {
+                        if is_local {
+                            items.push(Item::Copy(
+                                &self.buffers[buf_idx],
+                                0,
+                                &a.swa_bufs[li],
+                                0,
+                                (swa_cap_max * row_b) as u64,
+                            ));
+                            li += 1;
+                        }
+                    }
+                    for (&(buf_idx, row_b), dst) in draft_specs.iter().zip(&a.draft_bufs) {
+                        items.push(Item::Copy(
+                            &self.buffers[buf_idx],
+                            0,
+                            dst,
+                            0,
+                            (swa_cap_max * row_b) as u64,
+                        ));
+                    }
+                    if !items.is_empty() {
+                        gpu.run_items(&items, 1)?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1812,63 +3323,120 @@ impl Glimmer {
 
         let live_hit = reusable(&self.history, ids, self.oldest, head);
 
-        // 1. Search `bank_cache` for a longer match (including exact `prompt_logits` matches when `head == true`!).
+        // 1. Search `bank_cache` (both tip and `prompt_anchor`) for a longer match (or exact `prompt_logits` hit).
         let swa_cap_max = self.swa_ring as usize;
-        let mut best_bank: Option<(usize, usize, bool, u64)> = None; // (bi, hit_len, has_exact_logits, tick)
+        // (bi, hit_len, has_exact_logits, use_anchor, tick)
+        let mut best_bank: Option<(usize, usize, bool, bool, u64)> = None;
+        let mut consider = |bi: usize, h: usize, exact: bool, use_anchor: bool, tick: u64| {
+            if h == 0 {
+                return;
+            }
+            let better = best_bank.map_or(true, |(_, bl, bex, _, bt)| {
+                h > bl || (h == bl && ((exact && !bex) || (exact == bex && tick > bt)))
+            });
+            if better {
+                best_bank = Some((bi, h, exact, use_anchor, tick));
+            }
+        };
         for (bi, b) in self.bank_cache.banks.iter().enumerate() {
             if b.tokens.is_empty() || b.target_bufs.len() != self.target_kv_specs.len() {
                 continue;
             }
             if head {
                 if let Some((plen, p_oldest, _)) = b.prompt_logits.as_ref() {
-                    if *plen == ids.len()
-                        && b.tokens.len() >= *plen
-                        && b.tokens[..*plen] == *ids
-                        && ids.len().saturating_sub(WINDOW as usize - 1) >= (*p_oldest).max(b.oldest)
-                        && (*plen <= swa_cap_max || b.tokens.len() == *plen)
-                    {
-                        let better = best_bank.map_or(true, |(_, bl, bex, bt)| {
-                            *plen > bl || (*plen == bl && (!bex || b.last_used_tick > bt))
-                        });
-                        if better {
-                            best_bank = Some((bi, *plen, true, b.last_used_tick));
+                    if *plen == ids.len() && b.tokens.len() >= *plen && b.tokens[..*plen] == *ids {
+                        let tip_ok = (*plen <= swa_cap_max || b.tokens.len() == *plen)
+                            && ids.len().saturating_sub(WINDOW as usize - 1)
+                                >= (*p_oldest).max(b.oldest).max(b.tokens.len().saturating_sub(swa_cap_max));
+                        if tip_ok {
+                            consider(bi, *plen, true, false, b.last_used_tick);
+                            continue;
                         }
-                        continue;
+                        let anchor_ok = b.prompt_anchor.as_ref().is_some_and(|a| {
+                            a.pos == *plen
+                                && ids.len().saturating_sub(WINDOW as usize - 1)
+                                    >= (*p_oldest).max(a.oldest).max(a.pos.saturating_sub(swa_cap_max))
+                        });
+                        if anchor_ok {
+                            consider(bi, *plen, true, true, b.last_used_tick);
+                            continue;
+                        }
                     }
                 }
             }
-            let h = reusable(&b.tokens, ids, b.oldest, head);
-            if h > 0 && (h <= swa_cap_max || h == b.tokens.len()) {
-                let better = best_bank.map_or(true, |(_, bl, bex, bt)| {
-                    h > bl || (h == bl && !bex && b.last_used_tick > bt)
-                });
-                if better {
-                    best_bank = Some((bi, h, false, b.last_used_tick));
-                }
+            let h_tip = snapshot_reusable(&b.tokens, b.tokens.len(), b.oldest, swa_cap_max, ids, head);
+            consider(bi, h_tip, false, false, b.last_used_tick);
+            if let Some(a) = &b.prompt_anchor {
+                let h_anc = snapshot_reusable(&b.tokens, a.pos, a.oldest, swa_cap_max, ids, head);
+                consider(bi, h_anc, false, true, b.last_used_tick);
             }
         }
 
-        if let Some((bi, b_hit, exact_logits, _)) = best_bank {
+        if let Some((bi, b_hit, exact_logits, use_anchor, _)) = best_bank {
             if b_hit > live_hit || exact_logits {
-                let live_same = self.active_bank == Some(bi)
-                    && self.history.len() >= b_hit
-                    && self.history[..b_hit] == ids[..b_hit]
+                // Live Global KV [0..self.history.len()) is strictly append-only: reuse in place whenever prefix matches!
+                let live_global_ok = self.history.len() >= b_hit && self.history[..b_hit] == ids[..b_hit];
+                let live_swa_ok = !use_anchor
+                    && self.active_bank == Some(bi)
+                    && live_global_ok
                     && b_hit.saturating_sub(WINDOW as usize - 1) >= self.oldest;
                 let draft_specs = self.draft.as_ref().map(|d| d.kv_specs()).unwrap_or(&[]);
                 let saved_l = {
                     let b = &self.bank_cache.banks[bi];
-                    if !live_same && b_hit > 0 {
-                        let full_swa = b_hit > swa_cap_max;
+                    let snap_pos = if use_anchor {
+                        b.prompt_anchor.as_ref().unwrap().pos
+                    } else {
+                        b.tokens.len()
+                    };
+                    let snap_oldest = if use_anchor {
+                        b.prompt_anchor.as_ref().unwrap().oldest
+                    } else {
+                        b.oldest
+                    };
+                    if !live_swa_ok && b_hit > 0 {
+                        let full_swa = snap_pos > swa_cap_max;
                         let mut items = Vec::with_capacity(self.target_kv_specs.len() + draft_specs.len());
-                        for (&(buf_idx, is_local, row_b), src) in self.target_kv_specs.iter().zip(&b.target_bufs) {
-                            let rows = if is_local && full_swa { swa_cap_max } else { b_hit };
-                            items.push(Item::Copy(src, 0, &self.buffers[buf_idx], 0, (rows * row_b) as u64));
+                        let mut li = 0usize;
+                        for (&(buf_idx, is_local, row_b), bank_buf) in self.target_kv_specs.iter().zip(&b.target_bufs) {
+                            if !is_local {
+                                if !live_global_ok {
+                                    let rows = if self.kv_paged {
+                                        b_hit.next_multiple_of(32).min(b.cap_global_rows)
+                                    } else {
+                                        b_hit
+                                    };
+                                    items.push(Item::Copy(bank_buf, 0, &self.buffers[buf_idx], 0, (rows * row_b) as u64));
+                                }
+                            } else if use_anchor {
+                                let src = &b.prompt_anchor.as_ref().unwrap().swa_bufs[li];
+                                items.push(Item::Copy(src, 0, &self.buffers[buf_idx], 0, (swa_cap_max * row_b) as u64));
+                                li += 1;
+                            } else {
+                                let rows = if full_swa {
+                                    swa_cap_max
+                                } else if self.kv_paged {
+                                    b_hit.next_multiple_of(32).min(b.cap_swa_rows)
+                                } else {
+                                    b_hit
+                                };
+                                items.push(Item::Copy(bank_buf, 0, &self.buffers[buf_idx], 0, (rows * row_b) as u64));
+                                li += 1;
+                            }
                         }
-                        for (&(buf_idx, row_b), src) in draft_specs.iter().zip(&b.draft_bufs) {
-                            let rows = if full_swa { swa_cap_max } else { b_hit };
-                            items.push(Item::Copy(src, 0, &self.buffers[buf_idx], 0, (rows * row_b) as u64));
+                        if use_anchor {
+                            let a = b.prompt_anchor.as_ref().unwrap();
+                            for (&(buf_idx, row_b), src) in draft_specs.iter().zip(&a.draft_bufs) {
+                                items.push(Item::Copy(src, 0, &self.buffers[buf_idx], 0, (swa_cap_max * row_b) as u64));
+                            }
+                        } else {
+                            for (&(buf_idx, row_b), src) in draft_specs.iter().zip(&b.draft_bufs) {
+                                let rows = if full_swa { swa_cap_max } else { b_hit };
+                                items.push(Item::Copy(src, 0, &self.buffers[buf_idx], 0, (rows * row_b) as u64));
+                            }
                         }
-                        gpu.run_items(&items, 1)?;
+                        if !items.is_empty() {
+                            gpu.run_items(&items, 1)?;
+                        }
                     }
                     let oldest_restored = if exact_logits {
                         let (_, po, l) = b.prompt_logits.as_ref().unwrap();
@@ -1876,20 +3444,25 @@ impl Glimmer {
                     } else {
                         None
                     };
-                    (b.oldest, oldest_restored)
+                    (snap_oldest.max(snap_pos.saturating_sub(swa_cap_max)), oldest_restored)
                 };
                 self.bank_cache.tick += 1;
                 self.bank_cache.banks[bi].last_used_tick = self.bank_cache.tick;
-                // Keep `active_bank = Some(bi)` only when continuing at the tip of `banks[bi]` (or exact prompt hit);
-                // branching from an interior prefix forks into a new bank on `sync_kv_bank` so `banks[bi]` stays intact!
-                if exact_logits || b_hit == self.bank_cache.banks[bi].tokens.len() {
+                // Keep `active_bank = Some(bi)` only when continuing at the tip of `banks[bi]`;
+                // restoring from `prompt_anchor` or an interior prefix forks into a new bank so `banks[bi]` stays intact!
+                if !use_anchor && b_hit == self.bank_cache.banks[bi].tokens.len() {
                     self.active_bank = Some(bi);
                 } else {
                     self.active_bank = None;
                 }
                 self.history.clear();
                 self.history.extend_from_slice(&ids[..b_hit]);
-                self.oldest = saved_l.0;
+                // Never decrease `self.oldest` when live SWA buffers were kept in place (`live_swa_ok`).
+                self.oldest = if live_swa_ok {
+                    self.oldest.max(saved_l.0)
+                } else {
+                    saved_l.0
+                };
                 if let Some((po, l)) = saved_l.1 {
                     self.oldest = self.oldest.max(po);
                     self.logits.copy_from_slice(&l);
@@ -1947,7 +3520,21 @@ impl Glimmer {
                 (n, Projection::for_rows(n as u32))
             };
             let rows = embs.map(|e| &e[pos * self.hidden..(pos + n) * self.hidden]);
-            self.run_projected(gpu, &remaining[..n], head && n == remaining.len(), VerifyMode::None, projection, false, rows)?;
+            // Draft only has 5 SWA layers (window=2048, ring=swa_ring) and zero global state;
+            // any chunk >= swa_ring tokens before prompt end is completely overwritten before
+            // prefill completes (even for SwaAnchor branching within the last swa_ring tokens).
+            let skip_draft = remaining.len().saturating_sub(n) >= self.swa_ring as usize;
+            self.run_projected_inner(
+                gpu,
+                &remaining[..n],
+                head && n == remaining.len(),
+                VerifyMode::None,
+                projection,
+                false,
+                false,
+                skip_draft,
+                rows,
+            )?;
         }
         if head {
             self.live_saved_logits = Some((ids.to_vec(), self.oldest, self.logits.clone()));
@@ -2019,7 +3606,7 @@ impl Glimmer {
         } else {
             self.chunk as usize
         };
-        let eff_cap = (self.chunk as usize).min(global_free).min(swa_cap);
+        let eff_cap = (self.chunk as usize).min(MAX_CHUNK as usize).min(global_free).min(swa_cap);
         if eff_cap == 0 {
             return seq_eval(self, suffixes);
         }
@@ -2031,24 +3618,51 @@ impl Glimmer {
                 let _ = gpu.nonresident_import_bytes();
                 return seq_eval(self, suffixes);
             }
-            let pipe = pipeline_with_kv(
-                gpu,
-                0,
-                self.head_ty,
-                &[
-                    &self.buffers[self.head_buf],
+            if self.head_is_q4ku {
+                let codes = self.q8_codes.unwrap();
+                let scales = self.q8_scales.unwrap();
+                let qp = q4ku::bind_quant_act(
+                    gpu,
                     &self.buffers[self.norm_buf],
+                    &self.buffers[codes],
+                    &self.buffers[scales],
+                    &self.buffers[0],
+                )?;
+                let scale = f32::from_bits(self.head_params[6]);
+                let cap = f32::from_bits(self.head_params[7]);
+                let mp = q4ku::bind_matmul(
+                    gpu,
+                    &self.buffers[self.head_buf],
+                    &self.buffers[codes],
+                    &self.buffers[scales],
+                    &buf,
                     &buf,
                     &self.buffers[0],
-                ],
-                false,
-            )?;
-            self.batch_head = Some((pipe, buf));
+                    self.hidden as u32,
+                    vocab as u32,
+                    q4ku::Epilogue::HeadSoftcap { scale, cap },
+                )?;
+                self.batch_head = Some(BatchHead::Q4ku(qp, mp, buf));
+            } else {
+                let pipe = pipeline_with_kv(
+                    gpu,
+                    0,
+                    self.head_ty,
+                    &[
+                        &self.buffers[self.head_buf],
+                        &self.buffers[self.norm_buf],
+                        &buf,
+                        &self.buffers[0],
+                    ],
+                    false,
+                )?;
+                self.batch_head = Some(BatchHead::Legacy(pipe, buf));
+            }
         }
         let mut results: Vec<Option<Vec<f32>>> = vec![None; suffixes.len()];
         let mut total_hit = self.prime_prefix(gpu, prefix)?;
         if !batches.is_empty() {
-            let trunk_end = self.steps.len() - 1;
+            let trunk_end = self.steps.len() - self.head_steps;
             let mut frame = vec![0u32; FRAME_WORDS as usize];
             let mut packed = Vec::with_capacity(eff_cap);
             let mut max_sub_n = 0usize;
@@ -2080,18 +3694,40 @@ impl Glimmer {
                     let inputs = self.embed_tokens(&packed)?;
                     gpu.write_buf(&self.buffers[0], bytemuck::cast_slice(&frame))?;
                     gpu.write_buf(&self.buffers[1], bytemuck::cast_slice(&inputs))?;
-                    let (batch_pipe, batch_buf) = self.batch_head.as_ref().unwrap();
-                    let mut items = Vec::with_capacity(trunk_end + 1);
+                    let mut items = Vec::with_capacity(trunk_end + 2);
                     for s in &self.steps[..trunk_end] {
-                        s.push_items(sub_n, Some(*projection), true, false, &mut items);
+                        s.push_items(sub_n, Some(*projection), AttnMode::Segmented, false, &mut items);
                     }
-                    items.push(Item::Dispatch2(
-                        batch_pipe,
-                        bytemuck::cast_slice(&self.head_params),
-                        (vocab as u32).div_ceil(8),
-                        n_segs as u32,
-                        true,
-                    ));
+                    let q_params;
+                    let m_params;
+                    let batch_buf = match self.batch_head.as_ref().unwrap() {
+                        BatchHead::Legacy(batch_pipe, buf) => {
+                            items.push(Item::Dispatch2(
+                                batch_pipe,
+                                bytemuck::cast_slice(&self.head_params),
+                                (vocab as u32).div_ceil(8),
+                                n_segs as u32,
+                                true,
+                            ));
+                            buf
+                        }
+                        BatchHead::Q4ku(qp, mp, buf) => {
+                            q_params = q4ku::quant_act_seg_params(self.hidden as u32, n_segs as u32, self.chunk);
+                            let scale = f32::from_bits(self.head_params[6]);
+                            let cap = f32::from_bits(self.head_params[7]);
+                            m_params = q4ku::matmul_params(
+                                self.hidden as u32,
+                                vocab as u32,
+                                0,
+                                n_segs as u32,
+                                self.chunk,
+                                q4ku::Epilogue::HeadSoftcap { scale, cap },
+                            );
+                            items.push(q4ku::quant_act_item(qp, &q_params, self.hidden as u32, n_segs as u32, true));
+                            items.push(q4ku::matmul_item(mp, &m_params, n_segs as u32, self.hidden as u32, vocab as u32, true, true));
+                            buf
+                        }
+                    };
                     gpu.run_items(&items, 1)?;
                     let mut flat = vec![0f32; n_segs * vocab];
                     gpu.read_buf(batch_buf, bytemuck::cast_slice_mut(&mut flat))?;
@@ -2254,23 +3890,27 @@ impl Glimmer {
                         } else {
                             VerifyMode::Greedy
                         };
-                        let trunk_end = self.steps.len() - 1;
+                        let trunk_end = self.steps.len() - self.head_steps;
                         let (ref v_head, ref v_am, winners_buf) = *self.burst_verify.as_ref().unwrap();
-                        let mut items = Vec::with_capacity(trunk_end + 2);
+                        let mut items = Vec::with_capacity(trunk_end + 3);
                         for s in &self.steps[..trunk_end] {
-                            mode.push_target_items(s, n as u32, proj, false, &mut items);
+                            mode.push_target_items(s, n as u32, proj, AttnMode::Causal, &mut items);
                         }
-                        if mode == VerifyMode::SampledDecode {
-                            mode.push_target_items(&self.steps[trunk_end], n as u32, proj, false, &mut items);
+                        if mode == VerifyMode::SampledDecode && !self.head_is_q4ku {
+                            for s in &self.steps[trunk_end..] {
+                                mode.push_target_items(s, n as u32, proj, AttnMode::Causal, &mut items);
+                            }
                         } else {
-                            items.push(v_head.item(n as u32));
+                            for s in v_head {
+                                items.push(s.item_with_projection(n as u32, if mode == VerifyMode::SampledDecode { Projection::Decode } else { proj }));
+                            }
                             if sampled_cfg.is_none() {
                                 items.push(v_am.item(n as u32));
                             }
                         }
                         gpu.run_items(&items, 1)?;
                         if let Some(cfg) = sampled_cfg {
-                            let (s_eff, c_eff) = if mode == VerifyMode::SampledDecode { (1.0, 0.0) } else { (scale, cap) };
+                            let (s_eff, c_eff) = if mode == VerifyMode::SampledDecode && !self.head_is_q4ku { (1.0, 0.0) } else { (scale, cap) };
                             raw_logits.resize(n * vocab, 0.0);
                             gpu.read_buf(&self.buffers[2], bytemuck::cast_slice_mut(&mut raw_logits))?;
                             dflash::verify_prefix_sampled_pub(&block, &mut raw_logits, vocab, s_eff, c_eff, cfg, &mut rng, sink)

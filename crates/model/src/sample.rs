@@ -91,6 +91,38 @@ fn finalize_top_k(top: &[(f32, u32)], cfg: &SampleCfg) -> (Vec<u32>, Vec<f32>) {
     (ids, probs)
 }
 
+/// Exact normalized sampling distribution from pre-sorted top-K `(logit, token_id)` pairs
+/// (descending by finite logit, ascending by token_id on ties). Bit-for-bit identical to
+/// `target_distribution` when `sorted_top` holds at least `min(top_k, MAX_K)` top entries.
+pub fn target_distribution_from_sorted_top(
+    sorted_top: &[(f32, u32)],
+    cfg: &SampleCfg,
+) -> (Vec<u32>, Vec<f32>) {
+    let k = if cfg.top_k == 0 { MAX_K } else { cfg.top_k as usize }.min(MAX_K);
+    let valid_end = sorted_top
+        .iter()
+        .take(k)
+        .take_while(|&&(v, id)| v.is_finite() && id != u32::MAX)
+        .count();
+    finalize_top_k(&sorted_top[..valid_end], cfg)
+}
+
+/// Sample one token from pre-sorted top-K `(logit, token_id)` pairs (e.g. extracted on GPU).
+/// Bit-for-bit and RNG-for-RNG identical to `sample()`.
+pub fn sample_from_top_k(sorted_top: &[(f32, u32)], cfg: &SampleCfg, rng: &mut Rng) -> u32 {
+    if cfg.temp <= 0.0 {
+        return sorted_top
+            .first()
+            .filter(|&&(v, id)| v.is_finite() && id != u32::MAX)
+            .map_or(0, |&(_, id)| id);
+    }
+    let (ids, probs) = target_distribution_from_sorted_top(sorted_top, cfg);
+    if ids.is_empty() {
+        return 0;
+    }
+    draw_from_probs(&ids, &probs, rng)
+}
+
 /// Exact normalized sampling distribution matching `sample()` (`MAX_K=64` cap, `temp`, `min_p`, `top_p`).
 pub fn target_distribution(logits: &[f32], cfg: &SampleCfg) -> (Vec<u32>, Vec<f32>) {
     let k = if cfg.top_k == 0 { MAX_K } else { cfg.top_k as usize }.min(MAX_K);
@@ -2357,5 +2389,44 @@ mod tests {
         assert!(!relax.state_after(&[1, THINK_O], THINK_C));
         assert!(relax.state_after(&[1, 2], THINK_O));
         assert!(!relax.state_after(&[1, THINK_O, THINK_C], 2));
+    }
+
+    #[test]
+    fn sample_from_top_k_matches_sample_exact() {
+        let mut logits = vec![-10.0f32; 500];
+        for (i, v) in logits.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.31).sin() * 4.0;
+        }
+        // Inject exact tie, NaN, and -inf
+        logits[17] = 5.5;
+        logits[42] = 5.5;
+        logits[99] = f32::NAN;
+        logits[100] = f32::NEG_INFINITY;
+
+        let mut sorted: Vec<(f32, u32)> = logits
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.is_finite())
+            .map(|(i, &v)| (v, i as u32))
+            .collect();
+        sorted.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        sorted.truncate(MAX_K);
+
+        let cfgs = [
+            SampleCfg { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0 },
+            SampleCfg { temp: 1.0, top_k: 64, top_p: 0.95, min_p: 0.0 },
+            SampleCfg { temp: 0.7, top_k: 16, top_p: 0.85, min_p: 0.05 },
+            SampleCfg { temp: 1.3, top_k: 0, top_p: 1.0, min_p: 0.0 },
+        ];
+        for cfg in &cfgs {
+            let mut rng_a = Rng::new(0xDEAD_BEEF);
+            let mut rng_b = Rng::new(0xDEAD_BEEF);
+            for _ in 0..64 {
+                let ta = sample(&logits, cfg, &mut rng_a);
+                let tb = sample_from_top_k(&sorted, cfg, &mut rng_b);
+                assert_eq!(ta, tb, "mismatch for cfg={cfg:?}");
+                assert_eq!(rng_a.0, rng_b.0, "RNG drift for cfg={cfg:?}");
+            }
+        }
     }
 }

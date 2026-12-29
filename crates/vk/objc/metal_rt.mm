@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #include <AvailabilityMacros.h>
 #include <sys/sysctl.h>
@@ -116,6 +117,10 @@ struct CachedPso {
     bool icb_supported;
 };
 
+struct LmtlEvent {
+    id<MTLSharedEvent> event;
+};
+
 struct RecordedStep {
     uint8_t kind;
     uint8_t barrier_before;
@@ -135,6 +140,9 @@ struct RecordedStep {
     uint64_t dst_off;
     uint64_t size;
     uint32_t fill_val;
+    // Shared event signal/wait
+    id<MTLSharedEvent> event;
+    uint64_t event_val;
 };
 
 struct BufRef {
@@ -890,6 +898,91 @@ extern "C" uint64_t lmtl_buf_size(LmtlBuf* buf) {
     return buf ? buf->size : 0;
 }
 
+extern "C" LmtlBuf* lmtl_buf_from_iosurface(
+    LmtlDevice* dev,
+    void* iosurface_ref,
+    uint64_t size,
+    char* err_out,
+    size_t err_cap
+) {
+    @autoreleasepool {
+        if (!dev || !iosurface_ref || size == 0) {
+            set_err(err_out, err_cap, "invalid arguments to lmtl_buf_from_iosurface");
+            return nullptr;
+        }
+        IOSurfaceRef surf = (IOSurfaceRef)iosurface_ref;
+        void* base = IOSurfaceGetBaseAddress(surf);
+        if (!base) {
+            set_err(err_out, err_cap, "IOSurfaceGetBaseAddress returned null");
+            return nullptr;
+        }
+        CFRetain(surf);
+        id<MTLBuffer> mb = [dev->device newBufferWithBytesNoCopy:base
+                                                          length:(NSUInteger)size
+                                                         options:MTLResourceStorageModeShared
+                                                     deallocator:^(void*, NSUInteger) {
+                                                         CFRelease(surf);
+                                                     }];
+        if (!mb) {
+            CFRelease(surf);
+            set_err(err_out, err_cap, "newBufferWithBytesNoCopy failed for IOSurface");
+            return nullptr;
+        }
+        auto* lb = new LmtlBuf();
+        lb->buf = mb;
+        lb->offset = 0;
+        lb->size = size;
+        lb->host_ptr = static_cast<uint8_t*>(base);
+        lb->gpu_addr = mb.gpuAddress;
+        lb->owns_residency = true;
+        lb->is_evictable_import = false;
+        lb->in_residency = true;
+        lb->hotness = 0;
+        lb->root_import = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(dev->mu);
+            dev->pinned_residency_bytes += size;
+            register_residency(dev, mb);
+        }
+        return lb;
+    }
+}
+
+extern "C" LmtlEvent* lmtl_event_create(LmtlDevice* dev, char* err_out, size_t err_cap) {
+    @autoreleasepool {
+        if (!dev || !dev->device) {
+            set_err(err_out, err_cap, "invalid device for lmtl_event_create");
+            return nullptr;
+        }
+        id<MTLSharedEvent> ev = [dev->device newSharedEvent];
+        if (!ev) {
+            set_err(err_out, err_cap, "newSharedEvent returned nil");
+            return nullptr;
+        }
+        auto* le = new LmtlEvent();
+        le->event = ev;
+        return le;
+    }
+}
+
+extern "C" void lmtl_event_destroy(LmtlEvent* ev) {
+    @autoreleasepool {
+        delete ev;
+    }
+}
+
+extern "C" void lmtl_event_signal_cpu(LmtlEvent* ev, uint64_t value) {
+    if (ev && ev->event) {
+        if (ev->event.signaledValue < value) {
+            ev->event.signaledValue = value;
+        }
+    }
+}
+
+extern "C" void* lmtl_event_native(LmtlEvent* ev) {
+    return (ev && ev->event) ? (__bridge void*)ev->event : nullptr;
+}
+
 extern "C" LmtlPipeline* lmtl_pipeline_create(
     LmtlDevice* dev,
     const char* msl_src,
@@ -1157,6 +1250,10 @@ static void build_recorded_steps(
                 st.size = op.size;
                 st.fill_val = op.fill_val;
                 st.push_off = op_push_offs[i];
+            } else if (op.kind == LMTL_OP_SIGNAL_EVENT || op.kind == LMTL_OP_WAIT_EVENT) {
+                st.icb_ok = false;
+                st.event = op.event ? op.event->event : nil;
+                st.event_val = op.event_val;
             }
             steps.push_back(st);
         }
@@ -1347,7 +1444,7 @@ static void encode_mtl3_spans_locked(
     id<MTLBuffer> cur_buf[31];
     uint64_t cur_off[31];
     for (int i = 0; i < 31; ++i) { cur_buf[i] = nil; cur_off[i] = ~0ull; }
-    size_t emitted = 0;
+    bool enc_has_ops = false;
 
     for (size_t sp = 0; sp < n_spans; ++sp) {
         if (!spans[sp].steps || spans[sp].steps->empty()) continue;
@@ -1355,12 +1452,29 @@ static void encode_mtl3_spans_locked(
         const auto& refs  = *spans[sp].refs;
         const uint8_t* push_host = spans[sp].push_host;
 
-        for (size_t idx = spans[sp].first; idx < spans[sp].end(); ++idx, ++emitted) {
+        for (size_t idx = spans[sp].first; idx < spans[sp].end(); ++idx) {
             const RecordedStep& st = steps[idx];
+            if (st.kind == LMTL_OP_SIGNAL_EVENT || st.kind == LMTL_OP_WAIT_EVENT) {
+                if (st.event != nil) {
+                    [enc endEncoding];
+                    if (st.kind == LMTL_OP_SIGNAL_EVENT) {
+                        [cb encodeSignalEvent:st.event value:st.event_val];
+                    } else {
+                        [cb encodeWaitForEvent:st.event value:st.event_val];
+                    }
+                    enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    cur_pso = nil;
+                    for (int i = 0; i < 31; ++i) { cur_buf[i] = nil; cur_off[i] = ~0ull; }
+                    enc_has_ops = false;
+                }
+                continue;
+            }
             const bool want_bar = spans[sp].barrier_at(idx);
-            if (emitted > 0 && want_bar) {
+            const bool had_ops = enc_has_ops;
+            if (had_ops && want_bar) {
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             }
+            enc_has_ops = true;
             if (st.kind == LMTL_OP_DISPATCH || st.kind == LMTL_OP_DISPATCH_INDIRECT) {
                 if (st.pso != cur_pso) {
                     [enc setComputePipelineState:st.pso];
@@ -1392,7 +1506,7 @@ static void encode_mtl3_spans_locked(
                 }
             } else if (st.kind == LMTL_OP_COPY) {
                 if (st.size > 0) {
-                    if (emitted > 0 && !want_bar) {
+                    if (had_ops && !want_bar) {
                         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                     }
                     if (dev->copy_pso != cur_pso) {
@@ -1445,8 +1559,18 @@ static int execute_step_spans_locked(
         return -1;
     }
     bool any_steps = false;
+    bool has_events = false;
     for (size_t s = 0; s < n_spans; ++s) {
-        if (spans[s].steps && !spans[s].steps->empty()) { any_steps = true; break; }
+        if (spans[s].steps && spans[s].first < spans[s].end()) {
+            any_steps = true;
+            const auto& steps = *spans[s].steps;
+            for (size_t idx = spans[s].first; idx < spans[s].end(); ++idx) {
+                if (steps[idx].kind == LMTL_OP_SIGNAL_EVENT || steps[idx].kind == LMTL_OP_WAIT_EVENT) {
+                    has_events = true;
+                    break;
+                }
+            }
+        }
     }
     if (!any_steps) {
         if (out_total_secs) *out_total_secs = 0.0;
@@ -1456,7 +1580,7 @@ static int execute_step_spans_locked(
     flush_residency_locked(dev);
 
 #if LUNATIC_HAS_MTL4_SDK
-    if (dev->use_metal4) {
+    if (dev->use_metal4 && !has_events) {
         if (macos_at_least(26)) {
             id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)dev->mtl4_queue;
             id<MTL4CommandAllocator> a4 = (id<MTL4CommandAllocator>)dev->mtl4_alloc;

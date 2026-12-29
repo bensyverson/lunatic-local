@@ -27,6 +27,9 @@
 #ifndef KV_Q8
 #define KV_Q8 0
 #endif
+#ifndef KV_PAGED
+#define KV_PAGED 0
+#endif
 
 // Require M or N sub-tile divisible by 16 via preprocessor macros (M5 NAX rule #80).
 #if (OP == 5 || OP == 6 || OP == 10 || OP == 12) && \
@@ -42,6 +45,20 @@
 using namespace metal;
 struct Frame { uint pos, n, flags, n_segs; };
 struct Params { uint k, m, ring, window; float eps, theta, scale, cap; };
+
+#if KV_PAGED && !KV_Q8
+// 32-token paged FP16 KV layout: [ring/32, kv_heads, K[32][128] + V[128][32]] (32 KiB/page for kv=2).
+inline float4 kv_paged_k(device const half4 *cache, uint phys, uint kv_heads, uint kvh, uint i) {
+    device const half *ch = reinterpret_cast<device const half *>(cache);
+    ulong base = (ulong(phys >> 5u) * ulong(kv_heads) + ulong(kvh)) * 8192u;
+    return float4(*reinterpret_cast<device const half4 *>(ch + base + ulong(phys & 31u) * 128u + ulong(i) * 4u));
+}
+inline float4 kv_paged_v(device const half4 *cache, uint phys, uint kv_heads, uint kvh, uint i) {
+    device const half *ch = reinterpret_cast<device const half *>(cache);
+    ulong base = (ulong(phys >> 5u) * ulong(kv_heads) + ulong(kvh)) * 8192u + 4096u + ulong(i) * 128u + ulong(phys & 31u);
+    return float4(float(ch[base]), float(ch[base + 32u]), float(ch[base + 64u]), float(ch[base + 96u]));
+}
+#endif
 
 // Specialize mixed GGUF layouts at pipeline creation.
 #define IQ_GROUPED (QTYPE==16 || QTYPE==17 || QTYPE==18 || QTYPE==21 || QTYPE==22)
@@ -602,6 +619,110 @@ kernel void main0(device const float *proj [[buffer(0)]], device const float *w_
             norm_out[j] = x[j] * r2 * w_next[j];
     }
 }
+#elif OP == 24
+// Fused post-norm + residual (+ optional tap) + next pre-norm + inline INT8 quant_act
+// (exact 64-elem groups per simdgroup, vectorized float2 loads/stores).
+// Params: p.k = h (multiple of 64), p.m = tap_en, p.ring = tap_idx,
+//         p.window = (storage_rows << 1) | write_norm, p.eps = eps_post, p.theta = eps_next.
+// Grid: f.n, 256 threads/TG (8 simdgroups).
+kernel void main0(device const float *proj [[buffer(0)]], device const float *w_post [[buffer(1)]],
+                  device float *x [[buffer(2)]], device const float *w_next [[buffer(3)]],
+                  device float *norm_out [[buffer(4)]], device float *taps [[buffer(5)]],
+                  device char *codes [[buffer(6)]], device float2 *scales [[buffer(7)]],
+                  constant Frame &f [[buffer(8)]], constant Params &p [[buffer(9)]],
+                  uint t [[threadgroup_position_in_grid]],
+                  ushort sg [[simdgroup_index_in_threadgroup]],
+                  ushort lane [[thread_index_in_simdgroup]]) {
+    if (t >= f.n) return;
+    const uint h = p.k;
+    const uint groups = h >> 6u;
+    const uint storage_rows = p.window >> 1u;
+    const bool write_norm = (p.window & 1u) != 0u;
+    const ulong row_off = ulong(t) * ulong(h);
+    device const float2 *proj2 = reinterpret_cast<device const float2 *>(proj + row_off);
+    device const float2 *wpost2 = reinterpret_cast<device const float2 *>(w_post);
+    device float2 *x2 = reinterpret_cast<device float2 *>(x + row_off);
+    device const float2 *wnext2 = reinterpret_cast<device const float2 *>(w_next);
+    device float2 *norm2 = reinterpret_cast<device float2 *>(norm_out + row_off);
+    device float2 *tap2 = reinterpret_cast<device float2 *>(taps + (ulong(t) * 5u + ulong(p.ring)) * ulong(h));
+
+    threadgroup float sums[8], sums2[8];
+    float2 reg[16];
+    const uint n_per_sg = (groups + 7u) >> 3u;
+    float ss1 = 0.f;
+    if (n_per_sg <= 16u) {
+        for (uint k = 0u, g = uint(sg); g < groups; ++k, g += 8u) {
+            float2 pv = proj2[g * 32u + uint(lane)];
+            reg[k] = pv;
+            ss1 += dot(pv, pv);
+        }
+    } else {
+        for (uint g = uint(sg); g < groups; g += 8u) {
+            float2 pv = proj2[g * 32u + uint(lane)];
+            ss1 += dot(pv, pv);
+        }
+    }
+    ss1 = simd_sum(ss1);
+    if (lane == 0u) sums[sg] = ss1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float r1 = rsqrt(simd_sum(lane < 8u ? sums[lane] : 0.f) / float(h) + p.eps);
+
+    float ss2 = 0.f;
+    if (n_per_sg <= 16u) {
+        for (uint k = 0u, g = uint(sg); g < groups; ++k, g += 8u) {
+            uint idx = g * 32u + uint(lane);
+            float2 xv = x2[idx] + reg[k] * r1 * wpost2[idx];
+            reg[k] = xv;
+            x2[idx] = xv;
+            if (p.m) tap2[idx] = xv;
+            ss2 += dot(xv, xv);
+        }
+    } else {
+        for (uint g = uint(sg); g < groups; g += 8u) {
+            uint idx = g * 32u + uint(lane);
+            float2 xv = x2[idx] + proj2[idx] * r1 * wpost2[idx];
+            x2[idx] = xv;
+            if (p.m) tap2[idx] = xv;
+            ss2 += dot(xv, xv);
+        }
+    }
+    ss2 = simd_sum(ss2);
+    if (lane == 0u) sums2[sg] = ss2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float r2 = rsqrt(simd_sum(lane < 8u ? sums2[lane] : 0.f) / float(h) + p.theta);
+
+    if (n_per_sg <= 16u) {
+        for (uint k = 0u, g = uint(sg); g < groups; ++k, g += 8u) {
+            uint idx = g * 32u + uint(lane);
+            float2 nv = reg[k] * r2 * wnext2[idx];
+            if (write_norm) norm2[idx] = nv;
+            float amax = simd_max(max(abs(nv.x), abs(nv.y)));
+            float sum_x = simd_sum(nv.x + nv.y);
+            float s = amax * (1.0f / 127.0f);
+            float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            *reinterpret_cast<device char2 *>(codes + row_off + ulong(g * 64u + uint(lane) * 2u)) =
+                char2(rint(clamp(nv * inv, -127.0f, 127.0f)));
+            if (lane == 0u) {
+                scales[ulong(g) * ulong(storage_rows) + ulong(t)] = float2(s, sum_x);
+            }
+        }
+    } else {
+        for (uint g = uint(sg); g < groups; g += 8u) {
+            uint idx = g * 32u + uint(lane);
+            float2 nv = x2[idx] * r2 * wnext2[idx];
+            if (write_norm) norm2[idx] = nv;
+            float amax = simd_max(max(abs(nv.x), abs(nv.y)));
+            float sum_x = simd_sum(nv.x + nv.y);
+            float s = amax * (1.0f / 127.0f);
+            float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            *reinterpret_cast<device char2 *>(codes + row_off + ulong(g * 64u + uint(lane) * 2u)) =
+                char2(rint(clamp(nv * inv, -127.0f, 127.0f)));
+            if (lane == 0u) {
+                scales[ulong(g) * ulong(storage_rows) + ulong(t)] = float2(s, sum_x);
+            }
+        }
+    }
+}
 #elif OP == 2
 // Per-head RMSNorm, interleaved RoPE on local layers only, FP16 or Q8_0 KV ring write.
 kernel void main0(device float4 *q [[buffer(0)]], device const float4 *k [[buffer(1)]],
@@ -613,14 +734,26 @@ kernel void main0(device float4 *q [[buffer(0)]], device const float4 *k [[buffe
                   device half4 *cache [[buffer(5)]],
 #endif
                   device const float2 *inv_freq [[buffer(6)]],
-                  constant Frame &f [[buffer(7)]], constant Params &p [[buffer(8)]],
+                  constant Frame &f [[buffer(7)]],
+#ifdef BATCH_META
+                  device const uint *batch_meta [[buffer(8)]],
+                  constant Params &p [[buffer(9)]],
+#else
+                  constant Params &p [[buffer(8)]],
+#endif
                   uint2 g [[threadgroup_position_in_grid]], uint i [[thread_index_in_simdgroup]]) {
     if (g.y>=f.n) return;
     bool key = g.x>=p.k;
-    constant uint *f_ext = reinterpret_cast<constant uint *>(&f);
     uint h = key ? g.x-p.k : g.x;
+#ifdef BATCH_META
+    uint4 br = reinterpret_cast<device const uint4 *>(batch_meta)[g.y];
+    uint pos = br.x;
+    uint phys_slot = (p.window != 0u) ? (br.z + (br.y % p.ring)) : (br.w + br.y);
+#else
+    constant uint *f_ext = reinterpret_cast<constant uint *>(&f);
     uint pos = f.flags ? f_ext[8u + g.y] : (f.pos + g.y);
-    uint phys = f.pos + g.y;
+    uint phys_slot = (f.pos + g.y) % p.ring;
+#endif
     uint idx = (g.y*(key?p.m:p.k)+h)*32+i;
     float4 x = key ? k[idx] : q[idx];
     x *= rsqrt(simd_sum(dot(x,x))/128.f+p.eps) * (key ? kw[i] : qw[i]);
@@ -645,17 +778,29 @@ kernel void main0(device float4 *q [[buffer(0)]], device const float4 *k [[buffe
         float v_inv = vd_h > 0.h ? (1.f / float(vd_h)) : 0.f;
         char4 kq = char4(rint(clamp(x * k_inv, -127.f, 127.f)));
         char4 vq = char4(rint(clamp(vx * v_inv, -127.f, 127.f)));
-        uint slot = ((phys % p.ring) * p.m + h) * 68u;
-        cache[slot + i] = as_type<uint>(kq);
-        cache[slot + 34u + i] = as_type<uint>(vq);
+        ulong slot = (ulong(phys_slot) * ulong(p.m) + ulong(h)) * 68u;
+        cache[slot + ulong(i)] = as_type<uint>(kq);
+        cache[slot + 34u + ulong(i)] = as_type<uint>(vq);
         if ((i & 7u) == 0u) {
             uint blk = i >> 3u;
             reinterpret_cast<device half *>(cache + slot + 32u)[blk] = kd_h;
             reinterpret_cast<device half *>(cache + slot + 66u)[blk] = vd_h;
         }
+#elif KV_PAGED
+        device half *ch = reinterpret_cast<device half *>(cache);
+        ulong page = ulong(phys_slot >> 5u);
+        ulong pt = ulong(phys_slot & 31u);
+        ulong base = (page * ulong(p.m) + ulong(h)) * 8192u;
+        *reinterpret_cast<device half4 *>(ch + base + pt * 128u + ulong(i) * 4u) = half4(x);
+        half4 vh = half4(v[idx]);
+        ulong vb = base + 4096u + ulong(i) * 128u + pt;
+        ch[vb] = vh.x;
+        ch[vb + 32u] = vh.y;
+        ch[vb + 64u] = vh.z;
+        ch[vb + 96u] = vh.w;
 #else
-        uint slot = ((phys%p.ring)*p.m+h)*64+i;
-        cache[slot]=half4(x); cache[slot+32]=half4(v[idx]);
+        ulong slot = (ulong(phys_slot) * ulong(p.m) + ulong(h)) * 64u + ulong(i);
+        cache[slot]=half4(x); cache[slot+32u]=half4(v[idx]);
 #endif
     } else q[idx]=x;
 }
@@ -693,6 +838,12 @@ kernel void main0(device const float4 *q [[buffer(0)]],
             float score=simd_sum(dot(query,kk));
             float next=max(score,hi), old=exp(hi-next), a=exp(score-next);
             acc=acc*old+vv*a; sum=sum*old+a; hi=next;
+#elif KV_PAGED
+            float4 kk = kv_paged_k(cache, j % p.ring, p.m, kvh, i);
+            float4 vv = kv_paged_v(cache, j % p.ring, p.m, kvh, i);
+            float score=simd_sum(dot(query,kk));
+            float next=max(score,hi), old=exp(hi-next), a=exp(score-next);
+            acc=acc*old+vv*a; sum=sum*old+a; hi=next;
 #else
             uint slot=((j%p.ring)*p.m+kvh)*64+i;
             float score=simd_sum(dot(query,float4(cache[slot])));
@@ -710,6 +861,12 @@ kernel void main0(device const float4 *q [[buffer(0)]],
             float vd=float(reinterpret_cast<device const half *>(cache+slot+66u)[blk]);
             float4 kk=float4(as_type<char4>(cache[slot+i]))*kd;
             float4 vv=float4(as_type<char4>(cache[slot+34u+i]))*vd;
+            float score=simd_sum(dot(query,kk));
+            float next=max(score,hi), old=exp(hi-next), a=exp(score-next);
+            acc=acc*old+vv*a; sum=sum*old+a; hi=next;
+#elif KV_PAGED
+            float4 kk = kv_paged_k(cache, phys % p.ring, p.m, kvh, i);
+            float4 vv = kv_paged_v(cache, phys % p.ring, p.m, kvh, i);
             float score=simd_sum(dot(query,kk));
             float next=max(score,hi), old=exp(hi-next), a=exp(score-next);
             acc=acc*old+vv*a; sum=sum*old+a; hi=next;
@@ -732,6 +889,12 @@ kernel void main0(device const float4 *q [[buffer(0)]],
             float vd=float(reinterpret_cast<device const half *>(cache+slot+66u)[blk]);
             float4 kk=float4(as_type<char4>(cache[slot+i]))*kd;
             float4 vv=float4(as_type<char4>(cache[slot+34u+i]))*vd;
+            float score=simd_sum(dot(query,kk));
+            float next=max(score,hi), old=exp(hi-next), a=exp(score-next);
+            acc=acc*old+vv*a; sum=sum*old+a; hi=next;
+#elif KV_PAGED
+            float4 kk = kv_paged_k(cache, phys % p.ring, p.m, kvh, i);
+            float4 vv = kv_paged_v(cache, phys % p.ring, p.m, kvh, i);
             float score=simd_sum(dot(query,kk));
             float next=max(score,hi), old=exp(hi-next), a=exp(score-next);
             acc=acc*old+vv*a; sum=sum*old+a; hi=next;
@@ -799,6 +962,9 @@ kernel void main0(device const float4 *q [[buffer(0)]],
         float vd = float(reinterpret_cast<device const half *>(cache + slot + 66u)[blk]);
         float4 kk = float4(as_type<char4>(cache[slot + i])) * kd;
         float4 vv = float4(as_type<char4>(cache[slot + 34u + i])) * vd;
+#elif KV_PAGED
+        float4 kk = kv_paged_k(cache, j % p.ring, p.m, kvh, i);
+        float4 vv = kv_paged_v(cache, j % p.ring, p.m, kvh, i);
 #else
         uint slot = ((j % p.ring) * p.m + kvh) * 64u + i;
         float4 kk = float4(cache[slot]);
@@ -904,6 +1070,9 @@ kernel void main0(device const float4 *q [[buffer(0)]],
             float vd = float(reinterpret_cast<device const half *>(cache + slot + 66u)[blk]);
             float4 kk = float4(as_type<char4>(cache[slot + i])) * kd;
             float4 vv = float4(as_type<char4>(cache[slot + 34u + i])) * vd;
+#elif KV_PAGED
+            float4 kk = kv_paged_k(cache, j % p.ring, p.m, kvh, i);
+            float4 vv = kv_paged_v(cache, j % p.ring, p.m, kvh, i);
 #else
             uint slot = ((j % p.ring) * p.m + kvh) * 64u + i;
             float4 kk = float4(cache[slot]);
@@ -928,6 +1097,9 @@ kernel void main0(device const float4 *q [[buffer(0)]],
             float vd = float(reinterpret_cast<device const half *>(cache + slot + 66u)[blk]);
             float4 kk = float4(as_type<char4>(cache[slot + i])) * kd;
             float4 vv = float4(as_type<char4>(cache[slot + 34u + i])) * vd;
+#elif KV_PAGED
+            float4 kk = kv_paged_k(cache, phys % p.ring, p.m, kvh, i);
+            float4 vv = kv_paged_v(cache, phys % p.ring, p.m, kvh, i);
 #else
             uint slot = ((phys % p.ring) * p.m + kvh) * 64u + i;
             float4 kk = float4(cache[slot]);
@@ -952,6 +1124,9 @@ kernel void main0(device const float4 *q [[buffer(0)]],
             float vd = float(reinterpret_cast<device const half *>(cache + slot + 66u)[blk]);
             float4 kk = float4(as_type<char4>(cache[slot + i])) * kd;
             float4 vv = float4(as_type<char4>(cache[slot + 34u + i])) * vd;
+#elif KV_PAGED
+            float4 kk = kv_paged_k(cache, phys % p.ring, p.m, kvh, i);
+            float4 vv = kv_paged_v(cache, phys % p.ring, p.m, kvh, i);
 #else
             uint slot = ((phys % p.ring) * p.m + kvh) * 64u + i;
             float4 kk = float4(cache[slot]);
@@ -1036,6 +1211,9 @@ kernel void main0(device const float4 *q [[buffer(0)]],
         float vd = float(reinterpret_cast<device const half *>(cache + slot + 66u)[blk]);
         float4 kk = float4(as_type<char4>(cache[slot + i])) * kd;
         float4 vv = float4(as_type<char4>(cache[slot + 34u + i])) * vd;
+#elif KV_PAGED
+        float4 kk = kv_paged_k(cache, j % p.ring, p.m, kvh, i);
+        float4 vv = kv_paged_v(cache, j % p.ring, p.m, kvh, i);
 #else
         uint slot = ((j % p.ring) * p.m + kvh) * 64u + i;
         float4 kk = float4(cache[slot]);
@@ -1110,5 +1288,72 @@ kernel void main0(device const float4 *q [[buffer(0)]],
             if (hl < 3u) threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
+}
+#elif OP == 19
+// Single-pass barrier-free GPU tree KV compaction for one KV ring buffer.
+// Single-slot layout: f_ext[0] = start, f_ext[1] = len, f_ext[2] = kv_base, f_ext[3] = ring override,
+//                     f_ext[8 + r] = path[r].
+// Multi-slot layout (f_ext[0] == 0xFFFFFFFFu, Grid.y = n_jobs, p.window = is_local):
+//   job j at base = 8 + j * 24: [start, len, swa_base, swa_ring, glob_base, glob_ring, path[0..18]].
+// Params: p.k = row_words (u32 words per token row), p.ring = ring length, p.window = is_local.
+// Grid: (ceil(p.k / 256), n_jobs), 256 threads/TG.
+kernel void main0(device uint *cache [[buffer(0)]],
+                  constant uint *f_ext [[buffer(1)]],
+                  constant Params &p [[buffer(2)]],
+                  uint2 gid [[thread_position_in_grid]]) {
+    uint col = gid.x;
+#if KV_PAGED
+    if (col >= 256u) return;
+#else
+    if (col >= p.k) return;
+    ulong stride = ulong(p.k);
+#endif
+    uint start, len, kv_base, ring, path_off;
+    if (f_ext[0u] == 0xFFFFFFFFu) {
+        uint base = 8u + gid.y * 24u;
+        start = f_ext[base];
+        len = f_ext[base + 1u];
+        kv_base = (p.window != 0u) ? f_ext[base + 2u] : f_ext[base + 4u];
+        ring = (p.window != 0u) ? f_ext[base + 3u] : f_ext[base + 5u];
+        path_off = base + 6u;
+    } else {
+        start = f_ext[0u];
+        len = f_ext[1u];
+        kv_base = f_ext[2u];
+        ring = (f_ext[3u] != 0u) ? f_ext[3u] : p.ring;
+        path_off = 8u;
+    }
+#if KV_PAGED
+    device half *ch = reinterpret_cast<device half *>(cache);
+    uint kv_heads = p.m;
+    bool is_v = col >= 128u;
+    uint d = is_v ? (col - 128u) : col;
+    for (uint r = 1u; r < len; ++r) {
+        uint src = f_ext[path_off + r];
+        if (src == r) continue;
+        ulong src_slot = ulong(kv_base) + ulong((start + src) % ring);
+        ulong dst_slot = ulong(kv_base) + ulong((start + r) % ring);
+        ulong sp = src_slot >> 5u, st = src_slot & 31u;
+        ulong dp = dst_slot >> 5u, dt = dst_slot & 31u;
+        for (uint h = 0u; h < kv_heads; ++h) {
+            ulong s_base = (sp * ulong(kv_heads) + ulong(h)) * 8192u;
+            ulong d_base = (dp * ulong(kv_heads) + ulong(h)) * 8192u;
+            if (!is_v) {
+                ch[d_base + dt * 128u + ulong(d)] = ch[s_base + st * 128u + ulong(d)];
+            } else {
+                ch[d_base + 4096u + ulong(d) * 32u + dt] = ch[s_base + 4096u + ulong(d) * 32u + st];
+            }
+        }
+    }
+#else
+    for (uint r = 1u; r < len; ++r) {
+        uint src = f_ext[path_off + r];
+        if (src == r) continue;
+        ulong src_slot = ulong(kv_base) + ulong((start + src) % ring);
+        ulong dst_slot = ulong(kv_base) + ulong((start + r) % ring);
+        cache[dst_slot * stride + ulong(col)] =
+            cache[src_slot * stride + ulong(col)];
+    }
+#endif
 }
 #endif
