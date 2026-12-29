@@ -1103,24 +1103,50 @@ fn main() -> Result<()> {
                                 model::config::ensure_loadable_arch(arch)?;
                             }
                         }
-                        // On macOS the engine itself opens or builds the weights, maybe without a file.
+                        // On macOS Metal the engine itself opens or builds the weights, maybe without a file.
                         #[cfg(all(feature = "vulkan", target_os = "macos"))]
                         let skip_v1 = true;
-                        #[cfg(all(feature = "vulkan", not(target_os = "macos")))]
+                        #[cfg(not(all(feature = "vulkan", target_os = "macos")))]
                         let skip_v1 = {
                             let arch = g.meta.get_str("general.architecture").unwrap_or("");
-                            let gpu = vk::Gpu::new().ok();
-                            let deferred = gpu.as_ref().is_some_and(|d| d.is_integrated());
-                            #[cfg(feature = "cuda")]
-                            let deferred = deferred && !cuda::runtime::has_cuda_gpu();
-                            let ws = gpu.as_ref().map_or(0, |d| d.device_local_heap_bytes());
                             let sl = flag("--slots", 1);
-                            matches!(arch, "qwen4exp" | "qwen35moe")
+                            #[cfg(feature = "cuda")]
+                            let cuda_stream = cuda_loads
                                 && tp == 1
-                                && (deferred || model::moe_stream::should_stream_moe_gguf(&g, ws, ctx * sl * 16_384))
+                                && matches!(arch, "qwen4exp" | "qwen35moe")
+                                && {
+                                    let vram = cuda::runtime::min_device_total_vram_bytes(
+                                        1,
+                                        devices_spec.as_deref(),
+                                    ) as u64;
+                                    cuda::moe_stream::should_stream_moe_gguf(
+                                        &g,
+                                        vram,
+                                        ctx.saturating_mul(sl).saturating_mul(16_384),
+                                    )
+                                };
+                            #[cfg(not(feature = "cuda"))]
+                            let cuda_stream = false;
+                            #[cfg(feature = "vulkan")]
+                            let vk_stream = !cuda_loads && {
+                                let gpu = vk::Gpu::new().ok();
+                                let deferred = gpu.as_ref().is_some_and(|d| d.is_integrated());
+                                #[cfg(feature = "cuda")]
+                                let deferred = deferred && !cuda::runtime::has_cuda_gpu();
+                                let ws = gpu.as_ref().map_or(0, |d| d.device_local_heap_bytes());
+                                matches!(arch, "qwen4exp" | "qwen35moe")
+                                    && tp == 1
+                                    && (deferred
+                                        || model::moe_stream::should_stream_moe_gguf(
+                                            &g,
+                                            ws,
+                                            ctx.saturating_mul(sl).saturating_mul(16_384),
+                                        ))
+                            };
+                            #[cfg(not(feature = "vulkan"))]
+                            let vk_stream = false;
+                            cuda_stream || vk_stream
                         };
-                        #[cfg(not(feature = "vulkan"))]
-                        let skip_v1 = false;
                         if !skip_v1 {
                             open_or_build(&g, DEFAULT_SIDECAR_ALIGN)?;
                         }
