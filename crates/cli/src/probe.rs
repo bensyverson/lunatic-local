@@ -1142,7 +1142,7 @@ fn sysctl_string(name: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn sysctl_u64(name: &str) -> Option<u64> {
+pub(crate) fn sysctl_u64(name: &str) -> Option<u64> {
     use std::ffi::{c_char, c_int, c_void, CString};
     unsafe extern "C" {
         fn sysctlbyname(
