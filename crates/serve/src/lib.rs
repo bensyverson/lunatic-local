@@ -2401,7 +2401,7 @@ impl Engine {
                         }
                         eng
                     } else if is_flint {
-                        let df_cand = if n_draft > 0 && tp_size == 1 {
+                        let df_cand = if n_draft > 0 && matches!(tp_size, 1 | 2) {
                             cuda::dflash::discover_dflash_gguf(model, draft_path)
                         } else {
                             None
@@ -2417,7 +2417,7 @@ impl Engine {
                         }
                         eng
                     } else if is_qwen35 {
-                        let df_cand = if n_draft > 0 && tp_size == 1 {
+                        let df_cand = if n_draft > 0 && matches!(tp_size, 1 | 2) {
                             cuda::dflash::discover_dflash_gguf(model, draft_path)
                         } else {
                             None
