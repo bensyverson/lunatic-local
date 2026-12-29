@@ -7,7 +7,18 @@ use kernels::inkling::{pipe_id_misc_m_tab, pipe_id_misc_m_tab_rows, PcIdMisc, Pc
 use quant::Canonical;
 use vk::{Buf, Gpu, Item};
 
-fn try_gpu() -> Option<Gpu> {
+fn try_metal_gpu() -> Option<Gpu> {
+    if std::env::var_os("LUNATIC_FORCE_NO_GPU").is_some() {
+        return None;
+    }
+    let g = Gpu::new().ok();
+    if g.is_none() && std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1") {
+        panic!("LUNATIC_REQUIRE_GPU=1 but Gpu::new() failed");
+    }
+    g
+}
+
+fn try_nax_gpu() -> Option<Gpu> {
     if std::env::var_os("LUNATIC_FORCE_NO_GPU").is_some() {
         return None;
     }
@@ -137,7 +148,7 @@ fn dequant_q4_0_cpu(codes: &[u8], params: &[u16], rows: usize, k: usize) -> Vec<
 
 #[test]
 fn q4_0_dense_verify_nax_matches_cpu() {
-    let Some(gpu) = try_gpu() else { return };
+    let Some(gpu) = try_nax_gpu() else { return };
     let mut rnd = rng(0x1122_3344_5566_7788);
     for &(m, rows, k, cols, splits) in &[
         (2u32, 64usize, 128usize, 16u32, 4u32),
@@ -184,7 +195,7 @@ fn q4_0_dense_verify_nax_matches_cpu() {
 
 #[test]
 fn wht128_q8_and_f16_kernels_match_cpu() {
-    let Some(gpu) = try_gpu() else { return };
+    let Some(gpu) = try_metal_gpu() else { return };
     let mut rnd = rng(0x2233_4455_6677_8899);
     let dummy = upload(&gpu, &[0u8; 16]);
 
@@ -237,7 +248,7 @@ fn wht128_q8_and_f16_kernels_match_cpu() {
 
 #[test]
 fn fused_wht128_gdn_qsa_swiglu_match_cpu() {
-    let Some(gpu) = try_gpu() else { return };
+    let Some(gpu) = try_metal_gpu() else { return };
     let mut rnd = rng(0x3344_5566_7788_99AA);
     let dummy = upload(&gpu, &[0u8; 16]);
 
@@ -360,7 +371,8 @@ fn fused_wht128_gdn_qsa_swiglu_match_cpu() {
     }
 
     // D. pipe_q4_gdn_verify_nax_opt(..., wht128 = true) vs wht128 = false + CPU fwht128
-    for m in [4u32, 16] {
+    if verify_nax_ok(&gpu) {
+        for m in [4u32, 16] {
         let (s, nv, nk) = (128usize, 4usize, 2usize);
         let conv = (2 * nk + nv) * s;
         let z_stride = conv + nv * s;
@@ -416,12 +428,13 @@ fn fused_wht128_gdn_qsa_swiglu_match_cpu() {
         }
         let cos = num / (den_a.sqrt() * den_b.sqrt());
         assert!(cos > 0.9999, "GDN verify_nax WHT m={m} cosine too low: {cos}");
+        }
     }
 }
 
 #[test]
 fn q4_0_prefill_nax_and_int8_repack_match_cpu() {
-    let Some(gpu) = try_gpu() else { return };
+    let Some(gpu) = try_nax_gpu() else { return };
     let mut rnd = rng(0x4455_6677_8899_AABB);
     let dummy = upload(&gpu, &[0u8; 16]);
 
@@ -520,7 +533,7 @@ fn q4_0_prefill_nax_and_int8_repack_match_cpu() {
 
 #[test]
 fn end_to_end_wht128_orthogonality_on_gpu() {
-    let Some(gpu) = try_gpu() else { return };
+    let Some(gpu) = try_nax_gpu() else { return };
     let mut rnd = rng(0x5566_7788_99AA_BBCC);
     let dummy = upload(&gpu, &[0u8; 16]);
     let (m, rows, k) = (16usize, 512usize, 2048usize);
@@ -580,7 +593,7 @@ fn end_to_end_wht128_orthogonality_on_gpu() {
 
 #[test]
 fn qsa_op_attn_gate_wht_q_matches_cpu() {
-    let Some(gpu) = try_gpu() else { return };
+    let Some(gpu) = try_metal_gpu() else { return };
     let mut rnd = rng(0x9001_0001);
     let dummy = upload(&gpu, &[0u8; 64]);
 
@@ -687,7 +700,7 @@ fn qsa_op_attn_gate_wht_q_matches_cpu() {
 
 #[test]
 fn gemv_id_misc_and_qwen4_mm_signed_q4_0_match_cpu() {
-    let Some(gpu) = try_gpu() else { return };
+    let Some(gpu) = try_metal_gpu() else { return };
     let mut rnd = rng(0x9002_0002);
     let dummy = upload(&gpu, &[0u8; 64]);
     let tab = upload(&gpu, bytemuck::cast_slice(&kernels::tables_u32()));
@@ -791,7 +804,7 @@ fn gemv_id_misc_and_qwen4_mm_signed_q4_0_match_cpu() {
 
 #[test]
 fn swiglu_unfused_tail_and_verify_nax_m32_cols32() {
-    let Some(gpu) = try_gpu() else { return };
+    let Some(gpu) = try_metal_gpu() else { return };
     let mut rnd = rng(0x9003_0003);
     let dummy = upload(&gpu, &[0u8; 64]);
 
@@ -824,6 +837,9 @@ fn swiglu_unfused_tail_and_verify_nax_m32_cols32() {
         }
     }
 
+    if !verify_nax_ok(&gpu) {
+        return;
+    }
     for &(m, rows, k, cols, splits) in &[
         (20u32, 512usize, 2048usize, 32u32, 8u32),
         (32, 1024, 2048, 32, 8),

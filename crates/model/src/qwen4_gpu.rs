@@ -2699,11 +2699,17 @@ impl Qwen4Gpu {
             blocks.push(load_block(g, sc, cfg.is_recr[il], il, true, &mut gdn_idx, &mut qsa_idx, &mut keep, &mut wht_matrices, &mut wht_saved_bytes)?);
         }
         if wht_matrices > 0 {
+            let mem_note = if sc.in_memory() {
+                " (--sidecar memory retains original Q8_0 pages; use --sidecar file to reclaim RAM)"
+            } else {
+                ""
+            };
             eprintln!(
-                "[qwen4] WHT-128 Q4_0 Group A active: {} matrices rotated in {:.0} ms (-{:.1} MB/step weight traffic)",
+                "[qwen4] WHT-128 Q4_0 Group A active: {} matrices rotated in {:.0} ms (-{:.1} MB/step weight traffic){}",
                 wht_matrices,
                 wht_t0.elapsed().as_secs_f64() * 1e3,
                 wht_saved_bytes as f64 / (1024.0 * 1024.0),
+                mem_note,
             );
         }
 
@@ -10969,7 +10975,7 @@ impl Qwen4Gpu {
                 std::env::var("LUNATIC_DFLASH_ALWAYS").ok().as_deref(),
                 Some("1" | "true")
             );
-        let costs = self.step_costs.map(|t| if greedy { t.greedy } else { t.sampled });
+        let costs = self.step_costs.map(|t| if greedy && self.relax_think.is_none() { t.greedy } else { t.sampled });
         let fast_wide_verify = gpu.has_nax() || gpu.device_local_heap_bytes() >= (48u64 << 30);
         let mut policy =
             DraftPolicy::new(costs.unwrap_or_else(|| StepCosts::untimed(fast_wide_verify)), costs.is_some());
