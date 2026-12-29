@@ -2320,6 +2320,7 @@ fn enqueue_prepared(
         agent: REQUEST_AGENT.try_with(|a| a.clone()).unwrap_or_else(|_| "-".into()),
         slice: None,
         alone: false,
+        short_yielded: false,
         park: None,
         num_loops,
     });

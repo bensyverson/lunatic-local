@@ -198,6 +198,7 @@ impl Server {
             agent: "test".into(),
             slice: None,
             alone: false,
+            short_yielded: false,
             park: None,
             num_loops: None,
         };
@@ -525,6 +526,7 @@ fn requests_that_lanes_still_hold_at_the_end_are_told() {
             agent: "test".into(),
             slice: None,
             alone: false,
+            short_yielded: false,
             park: None,
             num_loops: None,
         };
@@ -695,6 +697,7 @@ fn dummy_req(len: usize) -> (QueuedGenReq, UnboundedReceiver<u32>) {
         agent: "test".into(),
         slice: None,
         alone: false,
+        short_yielded: false,
         park: None,
         num_loops: None,
     };
@@ -747,6 +750,14 @@ fn should_coalesce_lanes_only_skips_warm_long_and_alone() {
     drop(rx_dead);
     let (r_live, _rx7) = dummy_req(90);
     assert!(crate::should_coalesce_lanes_only(&VecDeque::from([r_dead, r_live]), ctx, |_| 0));
+
+    // Anchor hints (`base_end` / `breakpoints`) stay on single admit; ordinary `session_key` still coalesces.
+    let (mut r_sk, _rx_sk) = dummy_req(80);
+    r_sk.prompt_hints.session_key = Some(42);
+    assert!(crate::should_coalesce_lanes_only(&VecDeque::from([r_sk]), ctx, |_| 0));
+    let (mut r_bp, _rx_bp) = dummy_req(80);
+    r_bp.prompt_hints.breakpoints.push(40);
+    assert!(!crate::should_coalesce_lanes_only(&VecDeque::from([r_bp]), ctx, |_| 0));
 }
 
 #[test]
@@ -788,6 +799,24 @@ fn collect_batch_admits_groups_short_cold_lanes_and_respects_barriers() {
     let mut q = VecDeque::from([r0, r1, r2]);
     assert!(collect_batch_admits(&mut q, ctx, 3, false, |_| 0).is_none());
     assert_eq!(q.len(), 3);
+
+    // Requests with anchor hints (`base_end` / `breakpoints`) stay on single `admit()`, while plain `session_key` batches.
+    let (mut r0, _x0) = dummy_req(80);
+    r0.prompt_hints.session_key = Some(1);
+    let (mut r1, _x1) = dummy_req(80);
+    r1.prompt_hints.base_end = Some(64);
+    let (mut r2, _x2) = dummy_req(80);
+    r2.prompt_hints.session_key = Some(2);
+    let mut q = VecDeque::from([r0, r1, r2]);
+    assert!(collect_batch_admits(&mut q, ctx, 3, false, |_| 0).is_none());
+    assert_eq!(q.len(), 3);
+    let (mut s0, _sx0) = dummy_req(80);
+    s0.prompt_hints.session_key = Some(1);
+    let (mut s1, _sx1) = dummy_req(80);
+    s1.prompt_hints.session_key = Some(2);
+    let mut q = VecDeque::from([s0, s1]);
+    assert_eq!(collect_batch_admits(&mut q, ctx, 3, false, |_| 0).unwrap().len(), 2);
+    assert!(q.is_empty());
 
     // Warm-prefix prompt stops batching (`reusable_prefix_len > 0`).
     let (r0, _x0) = dummy_req(80);
@@ -850,6 +879,7 @@ fn batched_cold_burst_admits_all_lanes_and_matches_target() {
                 agent: "test".into(),
                 slice: None,
                 alone: false,
+                short_yielded: false,
                 park: None,
                 num_loops: None,
             });
@@ -944,6 +974,7 @@ fn admit_batch_max_new_zero_preserves_own_prefix_report() {
                 agent: "test".into(),
                 slice: None,
                 alone: false,
+                short_yielded: false,
                 park: None,
                 num_loops: None,
             });

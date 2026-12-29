@@ -1108,7 +1108,9 @@ fn main() -> Result<()> {
                         let skip_v1 = true;
                         #[cfg(not(all(feature = "vulkan", target_os = "macos")))]
                         let skip_v1 = {
+                            #[cfg(any(feature = "cuda", feature = "vulkan"))]
                             let arch = g.meta.get_str("general.architecture").unwrap_or("");
+                            #[cfg(any(feature = "cuda", feature = "vulkan"))]
                             let sl = flag("--slots", 1);
                             #[cfg(feature = "cuda")]
                             let cuda_stream = cuda_loads

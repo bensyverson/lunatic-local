@@ -49,12 +49,11 @@ fn finalize_top_k(top: &[(f32, u32)], cfg: &SampleCfg) -> (Vec<u32>, Vec<f32>) {
     if top.is_empty() {
         return (Vec::new(), Vec::new());
     }
+    if !(cfg.temp > 0.0 && cfg.temp.is_finite()) {
+        return (vec![top[0].1], vec![1.0]);
+    }
     let max = top[0].0;
-    let inv_t = if cfg.temp > 0.0 && cfg.temp.is_finite() {
-        1.0 / f64::from(cfg.temp)
-    } else {
-        f64::INFINITY
-    };
+    let inv_t = 1.0 / f64::from(cfg.temp);
     let mut probs: Vec<f32> = top
         .iter()
         .map(|&(v, _)| ((f64::from(v) - f64::from(max)) * inv_t).exp() as f32)

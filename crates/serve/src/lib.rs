@@ -4955,6 +4955,8 @@ pub struct QueuedGenReq {
     pub slice: Option<slice::SliceCarry>,
     /// Lanes could not go on with it, so it runs alone.
     pub alone: bool,
+    /// Already yielded mid-prefill once to a shorter chat (`lanes.rs`), so it won't starve.
+    pub short_yielded: bool,
     /// The park this request owns while its answer is parked (`LUNATIC_DECODE_SLICE`): freed when it
     /// resumes or its caller leaves. The pin lasts exactly as long as this lease is held.
     pub park: Option<prefix_cache::ParkLease>,
@@ -5709,6 +5711,7 @@ pub(crate) fn should_coalesce_lanes_only(
             || r.mm.is_some()
             || r.scores.is_some()
             || r.alone
+            || lanes::has_anchor_hints(&r.prompt_hints)
             || r.max_new == 0
             || r.ids.len() < 16
             || r.ids.len() > lanes::BATCH_ADMIT_MAX_TOKENS
@@ -6797,6 +6800,7 @@ mod queue_order_tests {
             agent: agent.into(),
             slice: None,
             alone: false,
+            short_yielded: false,
             park: None,
             num_loops: None,
         };

@@ -15,7 +15,7 @@ use crate::slice::Segment;
 use crate::{Backend, Engine, ModelGraph, QueuedGenReq, SharedEngine};
 use model::qwen4_gpu::lanes::{Admission, LaneEnd, LaneRequest, LaneTotals, Why};
 use model::qwen4_gpu::Qwen4Gpu;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -105,6 +105,13 @@ fn decision_is_due(waiting: bool, since_last: Duration, last_took: Duration) -> 
     waiting && since_last >= last_took
 }
 
+/// Whether a request carries mid-prompt anchor hints (`base_end`, `pre_gen_end`, or explicit
+/// `cache_control`/turn `breakpoints`) that single-request `admit()` pins during prefill.
+/// Batched 1-pass segmented cold admission cannot place mid-prompt anchors, so these stay on single `admit()`.
+pub(crate) fn has_anchor_hints(h: &prefix_cache::PromptHints) -> bool {
+    h.base_end.is_some() || h.pre_gen_end.is_some() || !h.breakpoints.is_empty()
+}
+
 /// Select `>= 2` contiguous unstarted short cold `Kind::Lane` requests from the front of `q`
 /// (up to `free_lanes` and `BATCH_ADMIT_MAX_TOKENS` total tokens) without bypassing `Kind::Alone`
 /// or `Kind::LastRows`. Returns `None` when fewer than 2 items qualify, leaving `q` untouched.
@@ -139,6 +146,7 @@ pub(crate) fn collect_batch_admits(
                 continue;
             }
             if r.slice.is_some()
+                || has_anchor_hints(&r.prompt_hints)
                 || r.max_new == 0
                 || r.ids.len() > BATCH_ADMIT_MAX_TOKENS
                 || total_tokens + r.ids.len() > BATCH_ADMIT_MAX_TOKENS
@@ -159,6 +167,7 @@ pub(crate) fn collect_batch_admits(
             }
             if kind(r, ctx) != Kind::Lane
                 || r.slice.is_some()
+                || has_anchor_hints(&r.prompt_hints)
                 || r.max_new == 0
                 || r.ids.len() > BATCH_ADMIT_MAX_TOKENS
                 || total_tokens + r.ids.len() > BATCH_ADMIT_MAX_TOKENS
@@ -236,9 +245,6 @@ pub(crate) struct Lanes {
     mem_rounds: usize,
     /// Set by `lanes::run` when the front of `mem_alone` is due for its next single-path slice.
     mem_due: bool,
-    /// Enqueue timestamps of long prompts that already yielded mid-prefill once to a shorter chat,
-    /// preventing repeated short arrivals from starving a long prompt indefinitely.
-    short_yielded: HashSet<Instant>,
     /// Rounds that the only lane has run alone.
     lone_rounds: usize,
     /// When a decision last had the engine, and for how long.
@@ -429,7 +435,7 @@ impl Lanes {
             AsideOrSingle,
             ShortChat,
         }
-        let already_short_yielded = self.short_yielded.contains(&item.enqueued_at);
+        let already_short_yielded = item.short_yielded;
         let mut yielded: Option<AdmitYield> = None;
         // Lanes and the newcomer's prompt take turns of the same length.
         let mut chunk = Instant::now();
@@ -510,7 +516,6 @@ impl Lanes {
         self.lone_rounds = 0;
         match admitted {
             Ok(a) => {
-                self.short_yielded.remove(&item.enqueued_at);
                 let mut r = Running { lane: usize::MAX, item, seg, over: early_over };
                 if !first_emitted {
                     r.seg.cached = a.cached_tokens;
@@ -548,7 +553,7 @@ impl Lanes {
                         queue.lock().unwrap().push_front(item);
                     }
                     AdmitYield::ShortChat => {
-                        self.short_yielded.insert(item.enqueued_at);
+                        item.short_yielded = true;
                         let mut q = queue.lock().unwrap();
                         let mut pos = 0usize;
                         while pos < q.len() {
@@ -567,11 +572,9 @@ impl Lanes {
                 }
             }
             Err(_) if left(&item) => {
-                self.short_yielded.remove(&item.enqueued_at);
                 item.log_done(&seg);
             }
             Err(e) => {
-                self.short_yielded.remove(&item.enqueued_at);
                 lane_error("admitting a request", &e);
                 if first_emitted && !early_over {
                     item.step_aside(&seg, false);
@@ -664,7 +667,6 @@ impl Lanes {
         {
             match admitted {
                 Ok(a) => {
-                    self.short_yielded.remove(&item.enqueued_at);
                     if !first_emitted && matches!(a.outcome, Admission::Alone(Why::AllLanesTaken)) {
                         // Never ran in this batch: requeue cleanly without publishing another item's
                         // `last_prefix_report` or marking `slice` started.
@@ -702,11 +704,9 @@ impl Lanes {
                     }
                 }
                 Err(_) if left(&item) => {
-                    self.short_yielded.remove(&item.enqueued_at);
                     item.log_done(&seg);
                 }
                 Err(e) => {
-                    self.short_yielded.remove(&item.enqueued_at);
                     lane_error("admitting a request", &e);
                     if first_emitted && !early_over {
                         item.step_aside(&seg, false);
@@ -807,9 +807,6 @@ pub(crate) fn run<'a>(
             set.requeue(&mut q, ctx);
             for line in crate::prune_gone_lines(&mut q, crate::unix_ms()) {
                 eprintln!("{line}");
-            }
-            if set.running.is_empty() && q.is_empty() {
-                set.short_yielded.clear();
             }
             let at = |i: usize| q.get(i).map_or(Kind::Nobody, |r| kind(r, ctx));
             let first = at(0);
