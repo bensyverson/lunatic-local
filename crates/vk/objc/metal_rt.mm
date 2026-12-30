@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -203,6 +204,7 @@ struct LmtlDevice {
     double inflight_t0;
     id<MTLCommandBuffer> inflight_cb3_pre;
     id<MTLCommandBuffer> inflight_cb3;
+    std::shared_ptr<std::atomic<bool>> split_cb_err = std::make_shared<std::atomic<bool>>(false);
     id<MTLSharedEvent> pending_io_event;
     uint64_t pending_io_ticket;
 
@@ -444,7 +446,12 @@ static int drain_inflight_locked(LmtlDevice* dev, double* out_secs, char* err_ou
             return -1;
         }
         if (cb != nil && cb.status == MTLCommandBufferStatusError) {
+            dev->split_cb_err->store(false, std::memory_order_relaxed);
             set_err(err_out, err_cap, cb.error ? [[cb.error localizedDescription] UTF8String] : "async MTLCommandBuffer execution error");
+            return -1;
+        }
+        if (dev->split_cb_err->exchange(false, std::memory_order_acquire)) {
+            set_err(err_out, err_cap, "intermediate split MTLCommandBuffer execution error");
             return -1;
         }
         if (out_secs) {
@@ -1468,9 +1475,13 @@ static id<MTLCommandBuffer> encode_mtl3_spans_locked(
                         // Also guarantee the signal is delivered if the command buffer errors.
                         id<MTLSharedEvent> sig_ev = st.event;
                         uint64_t sig_val = st.event_val;
+                        auto err_flag = dev->split_cb_err;
                         [cb addCompletedHandler:^(id<MTLCommandBuffer> ended) {
                             if (ended.status == MTLCommandBufferStatusError) {
-                                sig_ev.signaledValue = sig_val;
+                                err_flag->store(true, std::memory_order_release);
+                                if (sig_ev.signaledValue < sig_val) {
+                                    sig_ev.signaledValue = sig_val;
+                                }
                             }
                         }];
                         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -1639,6 +1650,7 @@ static int execute_step_spans_locked(
 #endif
 
     // Metal 3 Concurrent Compute Encoder path (single compute pass, zero blit encoder splits!)
+    dev->split_cb_err->store(false, std::memory_order_relaxed);
     id<MTLCommandBuffer> cb = [dev->queue3 commandBufferWithUnretainedReferences];
     if (macos_at_least(15)) {
         if (dev->residency_set) {
@@ -1671,7 +1683,12 @@ static int execute_step_spans_locked(
     std::atomic_thread_fence(std::memory_order_seq_cst);
     double t1 = now_secs();
     if (cb.status == MTLCommandBufferStatusError) {
+        dev->split_cb_err->store(false, std::memory_order_relaxed);
         set_err(err_out, err_cap, cb.error ? [[cb.error localizedDescription] UTF8String] : "MTLCommandBuffer execution error");
+        return -1;
+    }
+    if (dev->split_cb_err->exchange(false, std::memory_order_acquire)) {
+        set_err(err_out, err_cap, "intermediate split MTLCommandBuffer execution error");
         return -1;
     }
     if (out_total_secs) {
@@ -2328,6 +2345,7 @@ extern "C" int lmtl_submit_runs_gated_start(
 
         // Metal 3 path: commit cb1, then encodeWaitForEvent on cb2 and commit cb2 immediately.
         // Both cb1 and cb2 are saved so `drain_inflight_locked` waits, checks errors, and times both.
+        dev->split_cb_err->store(false, std::memory_order_relaxed);
         id<MTLCommandBuffer> cb1 = [dev->queue3 commandBufferWithUnretainedReferences];
         if (!cb1) {
             set_err(err_out, err_cap, "MTLCommandQueue commandBufferWithUnretainedReferences returned nil (pre)");

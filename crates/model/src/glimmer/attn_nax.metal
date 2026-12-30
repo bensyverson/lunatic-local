@@ -2336,7 +2336,6 @@ kernel void main0(
     uint plain_begin = max((kv_begin + 31u) >> 5u, (max_begin + 31u) >> 5u);
     uint min_end_excl = is_tree ? slot_pos : (slot_pos + tg_tok0 + 1u);
     uint plain_end = min(kv_end >> 5u, min_end_excl >> 5u);
-    uint ring_pages = p.ring >> 5u;
     uint kv_base_pages = kv_base >> 5u;
 
 #if KV_Q8
@@ -2465,11 +2464,7 @@ kernel void main0(
             for (uint r = 0u; r < 4u; ++r) qsc_reg[r] = q_scale[lane_y + r * 8u];
 #endif
             do {
-                uint pg_k = pp0 + uint(sg);
-#if ATTN_LOCAL
-                if (p.window != 0u && pg_k >= ring_pages) pg_k -= ring_pages;
-#endif
-                uint ppage_k = kv_base_pages + pg_k;
+                uint ppage_k = kv_base_pages + pp0 + uint(sg);
                 auto k_dev = make_k_dev(ppage_k);
                 {
 #if KV_Q8
