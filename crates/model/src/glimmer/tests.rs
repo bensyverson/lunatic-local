@@ -2390,6 +2390,37 @@ fn make_uniform_q4_k_bytes(k: usize, m: usize, seed: u32) -> Vec<u8> {
     bytes
 }
 
+fn set_uniform_q4_k_scales(blk: &mut [u8], d: f32, dmin: f32, sc: u8, mn: u8) {
+    blk[0..2].copy_from_slice(&f16::from_f32(d).to_le_bytes());
+    blk[2..4].copy_from_slice(&f16::from_f32(dmin).to_le_bytes());
+    let (sc, mn) = (sc & 63, mn & 63);
+    for j in 0..4 {
+        blk[4 + j] = sc | ((sc >> 4) << 6);
+        blk[8 + j] = mn | ((mn >> 4) << 6);
+        blk[12 + j] = (sc & 15) | ((mn & 15) << 4);
+    }
+}
+
+#[test]
+fn q4ku_block_is_uniform_rejects_half_overflow() {
+    let mut blk = make_uniform_q4_k_bytes(256, 64, 11)[..144].to_vec();
+    assert!(q4ku::block_is_uniform(&blk));
+
+    // Uniform sc0 = 63, d = 2048.0 -> d * sc0 = 129024.0 > 65504.0 (half::INFINITY).
+    let mut ov_d = blk.clone();
+    set_uniform_q4_k_scales(&mut ov_d, 2048.0, 0.5, 63, 1);
+    assert!(!q4ku::block_is_uniform(&ov_d), "d * sc0 half overflow must be rejected");
+
+    // Uniform mn0 = 63, dmin = 2048.0 -> -dmin * mn0 = -129024.0 < -65504.0.
+    let mut ov_m = blk.clone();
+    set_uniform_q4_k_scales(&mut ov_m, 0.5, 2048.0, 1, 63);
+    assert!(!q4ku::block_is_uniform(&ov_m), "-dmin * mn0 half overflow must be rejected");
+
+    // Non-uniform block still rejected.
+    blk[5] ^= 1;
+    assert!(!q4ku::block_is_uniform(&blk));
+}
+
 #[test]
 fn q4ku_repack_detects_uniform_and_rejects_non_uniform() -> Result<()> {
     let Some(gpu) = hardware_gpu(Gpu::new())? else {
@@ -2414,6 +2445,12 @@ fn q4ku_repack_detects_uniform_and_rejects_non_uniform() -> Result<()> {
     raw_hi[5 * 144 + 13] ^= 1;
     let rejected_hi = q4ku::try_repack_slice(&gpu, &raw_hi, k as u32, m as u32, None)?;
     assert!(rejected_hi.is_none(), "GPU OP 0 must reject non-uniform high-subgroup scale/min");
+
+    // Uniform interior block whose d * sc0 overflows FP16 (> 65504) must be rejected by GPU OP 0.
+    let mut raw_ov = raw.clone();
+    set_uniform_q4_k_scales(&mut raw_ov[3 * 144..4 * 144], 2048.0, 0.5, 63, 1);
+    let rejected_ov = q4ku::try_repack_slice(&gpu, &raw_ov, k as u32, m as u32, None)?;
+    assert!(rejected_ov.is_none(), "GPU OP 0 must reject half-overflowing uniform scale");
 
     // Mutate last block (CPU fast probe).
     let last_blk = raw.len() - 144;
@@ -3010,369 +3047,6 @@ fn glimmer_op24_fused_norm_quant_matches_unfused() -> Result<()> {
             }
         }
         assert!(s_diff < 1e-4, "OP 24 scales diff {s_diff} (h={h}, n={n})");
-    }
-    Ok(())
-}
-
-#[test]
-#[ignore = "Apple10 NAX q4ku microbenchmark; run on an idle Mac"]
-fn q4ku_projection_bench() -> Result<()> {
-    let gpu = Gpu::new()?;
-    anyhow::ensure!(gpu.has_metal4() && gpu.has_nax(), "requires Metal 4 + Apple10 NAX");
-    let max_n = 1024usize;
-    for (k, m) in [(6656usize, 19968usize), (19968, 6656)] {
-        let raw = make_uniform_q4_k_bytes(k, m, 3);
-        let qw = q4ku::try_repack_slice(&gpu, &raw, k as u32, m as u32, None)?.expect("uniform");
-        let x = upload(&gpu, &vec![0.25f32; max_n * k])?;
-        let codes = gpu.alloc((max_n * k) as u64)?;
-        let scales = gpu.alloc(((k / 64) * max_n * 8) as u64)?;
-        let out = gpu.alloc((max_n * m * 4) as u64)?;
-        let frame = gpu.alloc(16)?;
-        let p_quant = q4ku::bind_quant_act(&gpu, &x, &codes, &scales, &frame)?;
-        let p_mat = q4ku::bind_matmul(&gpu, &qw, &codes, &scales, &out, &out, &frame, k as u32, m as u32, q4ku::Epilogue::None)?;
-        let raw_bytes = (k / 256) * 144 * m;
-        for &n in &[1usize, 8, 16, 32, 64, 256, 512, 1024] {
-            gpu.write_buf(&frame, bytemuck::cast_slice(&[0u32, n as u32, 0, 0]))?;
-            let qp = q4ku::quant_act_params(k as u32, 0, 0, max_n as u32);
-            let mp = q4ku::matmul_params(k as u32, m as u32, 0, 0, max_n as u32, q4ku::Epilogue::None);
-            let mut items = Vec::new();
-            for _ in 0..5 {
-                items.push(q4ku::quant_act_item(&p_quant, &qp, k as u32, n as u32, true));
-                items.push(q4ku::matmul_item(&p_mat, &mp, n as u32, k as u32, m as u32, false, true));
-            }
-            let rec = gpu.record_items(&items)?;
-            for _ in 0..3 { gpu.submit_recorded(&rec)?; }
-            let mut times = [0.0f64; 7];
-            for t in &mut times {
-                let s = Instant::now();
-                gpu.submit_recorded(&rec)?;
-                *t = s.elapsed().as_secs_f64() / 5.0;
-            }
-            times.sort_by(f64::total_cmp);
-            let s = times[times.len() / 2];
-            let tops = (2.0 * (k as f64) * (m as f64) * (n as f64)) / s * 1e-12;
-            eprintln!(
-                "q4ku NAX K={k:5} M={m:5} N={n:4}: {:7.3} ms  {:6.1} GB/s  {:5.2} TOPS",
-                s * 1e3,
-                (raw_bytes as f64) / s * 1e-9,
-                tops
-            );
-        }
-    }
-    Ok(())
-}
-
-#[test]
-#[ignore = "Apple10 NAX attention layout microbenchmark (32K Global 12L)"]
-fn attn_nax_layout_bench() -> Result<()> {
-    let gpu = Gpu::new()?;
-    anyhow::ensure!(gpu.has_metal4() && gpu.has_nax(), "requires Metal 4 + Apple10 NAX");
-    let (heads, kv, n, pos, ring) = (32u32, 2u32, 1024u32, 32768u32, 36864u32);
-    let q = upload(&gpu, &vec![0.1f32; (n * heads * 128) as usize])?;
-    let gate = upload(&gpu, &vec![0.1f32; (n * heads * 128) as usize])?;
-    let out = gpu.alloc((n * heads * 128 * 4) as u64)?;
-    let p_out = gpu.alloc((attn_nax::MAX_PARTIAL_SLOTS as u64) * (heads as u64) * 128 * 4)?;
-    let p_stats = gpu.alloc((attn_nax::MAX_PARTIAL_SLOTS as u64) * (heads as u64) * 8)?;
-    let frame = gpu.alloc(16)?;
-    gpu.write_buf(&frame, bytemuck::cast_slice(&[pos, n, 0u32, 0u32]))?;
-    let cache = gpu.alloc((ring as u64) * (kv as u64) * 256 * 2)?;
-    let params = [heads, kv, ring, 0u32, 0, 0, 0, 0];
-
-    // 1. Current ATTN_OP == 0 (interleaved stride=512, FP16) vs KV_PAGED=1
-    let cur = attn_nax::TargetAttnNax::new(&gpu, &q, &cache, &gate, &out, &p_out, &p_stats, &frame, false, false, false)?;
-    let mut items = Vec::new();
-    cur.push_items(&params, n, AttnMode::Causal, false, true, &mut items);
-    let rec_cur = gpu.record_items(&items)?;
-    for _ in 0..2 { gpu.submit_recorded(&rec_cur)?; }
-    let mut ts = [0f64; 5];
-    for t in &mut ts { let s = Instant::now(); gpu.submit_recorded(&rec_cur)?; *t = s.elapsed().as_secs_f64(); }
-    ts.sort_by(f64::total_cmp);
-    eprintln!("1a. TargetAttnNax KV_PAGED=0 (zero KV)  : {:6.2} ms/L  -> 12L = {:6.1} ms", ts[2] * 1e3, ts[2] * 12e3);
-
-    let cur_pg = attn_nax::TargetAttnNax::new(&gpu, &q, &cache, &gate, &out, &p_out, &p_stats, &frame, false, true, false)?;
-    let mut items_pg = Vec::new();
-    cur_pg.push_items(&params, n, AttnMode::Causal, false, true, &mut items_pg);
-    let rec_pg = gpu.record_items(&items_pg)?;
-    for _ in 0..2 { gpu.submit_recorded(&rec_pg)?; }
-    for t in &mut ts { let s = Instant::now(); gpu.submit_recorded(&rec_pg)?; *t = s.elapsed().as_secs_f64(); }
-    ts.sort_by(f64::total_cmp);
-    eprintln!("1b. TargetAttnNax KV_PAGED=1 (zero KV)  : {:6.2} ms/L  -> 12L = {:6.1} ms", ts[2] * 1e3, ts[2] * 12e3);
-
-    // Fill cache with realistic non-zero half values and re-time both KV_PAGED=0 and KV_PAGED=1
-    let noisy: Vec<u16> = (0..(ring as usize * kv as usize * 256))
-        .map(|i| f16::from_f32(((((i as u32).wrapping_mul(2654435761u32)) >> 24) as f32 - 128.0) * 0.015).to_bits())
-        .collect();
-    gpu.write_buf(&cache, bytemuck::cast_slice(&noisy))?;
-    for _ in 0..2 { gpu.submit_recorded(&rec_cur)?; }
-    for t in &mut ts { let s = Instant::now(); gpu.submit_recorded(&rec_cur)?; *t = s.elapsed().as_secs_f64(); }
-    ts.sort_by(f64::total_cmp);
-    eprintln!("1a'. TargetAttnNax KV_PAGED=0 (noisy)   : {:6.2} ms/L  -> 12L = {:6.1} ms", ts[2] * 1e3, ts[2] * 12e3);
-    for _ in 0..2 { gpu.submit_recorded(&rec_pg)?; }
-    for t in &mut ts { let s = Instant::now(); gpu.submit_recorded(&rec_pg)?; *t = s.elapsed().as_secs_f64(); }
-    ts.sort_by(f64::total_cmp);
-    eprintln!("1b'. TargetAttnNax KV_PAGED=1 (noisy)   : {:6.2} ms/L  -> 12L = {:6.1} ms", ts[2] * 1e3, ts[2] * 12e3);
-
-    // 2. Contiguous FP16 (K[kv, ring, 128] + V[kv, ring, 128], stride=128) & 3. Contiguous INT8 Q x INT8 K + transposed INT8 V
-    let bench_src = r#"
-#include <metal_stdlib>
-#include <metal_tensor>
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-using namespace metal;
-struct P { uint heads, kv, pos, n, mode, r0, r1, r2; };
-inline float rsum(float v) { v += simd_shuffle_xor(v, 1u); return v + simd_shuffle_xor(v, 8u); }
-kernel void main0(device const half *q_h [[buffer(0)]], device const uchar *kv_buf [[buffer(1)]],
-                  device float *out [[buffer(2)]], constant P &p [[buffer(3)]],
-                  uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
-                  ushort lane [[thread_index_in_simdgroup]]) {
-    using namespace mpp::tensor_ops;
-    uint kvh = tg.y, q_tile = tg.x;
-    uint tid = uint(sg) * 32u + uint(lane);
-    uint lx = ((uint(lane) >> 3u) & 1u) * 8u + (uint(lane) & 1u) * 4u;
-    uint ly = ((uint(lane) >> 4u) & 1u) * 4u + ((uint(lane) >> 1u) & 3u);
-    threadgroup half q_smem[32][128];
-    threadgroup int8_t q_i8[32][128];
-    threadgroup half p_smem[4][32][32];
-    threadgroup float red[4][32];
-    threadgroup float row_l[32];
-    for (uint r = uint(sg); r < 32u; r += 4u) {
-        *reinterpret_cast<threadgroup half4 *>(&q_smem[r][uint(lane)*4u]) = half4(0.1h);
-        *reinterpret_cast<threadgroup char4 *>(&q_i8[r][uint(lane)*4u]) = char4(1);
-    }
-    if (tid < 32u) row_l[tid] = 1.0f;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint steps = p.pos >> 7u; // 128 tokens/step
-    if (p.mode == 0u) {
-        // Contiguous FP16: K[kv][ring][128], V[kv][ring][128], stride=128
-        device half *k_base = (device half *)kv_buf + ulong(kvh) * ulong(p.pos) * 128u;
-        device half *v_base = (device half *)kv_buf + ulong(p.kv + kvh) * ulong(p.pos) * 128u;
-        constexpr auto dqk = matmul2d_descriptor(32, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply);
-        constexpr auto dpv = matmul2d_descriptor(32, 32, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
-        matmul2d<dqk, execution_simdgroup> op_qk; matmul2d<dpv, execution_simdgroup> op_pv;
-        auto qt = tensor(&q_smem[0][0], extents<int, 128, 32>(), array<int, 2>{1, 128});
-        auto pt0 = tensor(&p_smem[0][0][0], extents<int, 32, 32>(), array<int, 2>{1, 32});
-        auto vt0 = tensor(v_base, extents<int, 32, 32>(), array<int, 2>{1, 128});
-        auto acc = op_pv.template get_destination_cooperative_tensor<decltype(pt0), decltype(vt0), float>();
-        for (uint16_t e = 0; e < acc.get_capacity(); ++e) if (acc.is_valid_element(e)) acc[e] = 0.0f;
-        for (uint sb = 0u; sb < steps; ++sb) {
-            uint j0 = sb * 128u;
-            auto kt = tensor(k_base + ulong(j0 + uint(sg)*32u) * 128u, extents<int, 128, 32>(), array<int, 2>{1, 128});
-            auto sc = op_qk.template get_destination_cooperative_tensor<decltype(qt), decltype(kt), float>();
-            op_qk.run(qt, kt, sc);
-            for (uint r = 0u; r < 4u; ++r) {
-                float ps = 0.0f;
-                for (uint j = 0u; j < 2u; ++j) {
-                    uint e0 = ((r >> 1u) * 16u) + (j * 8u) + ((r & 1u) * 4u);
-                    float4 w = fast::exp2(float4(sc[e0], sc[e0+1], sc[e0+2], sc[e0+3]) * 0.1275f);
-                    ps += (w.x + w.y) + (w.z + w.w);
-                    *reinterpret_cast<threadgroup half4 *>(&p_smem[sg][ly + r*8u][lx + j*16u]) = half4(w);
-                }
-                if (lx == 0u) red[sg][ly + r*8u] = rsum(ps);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid < 32u) row_l[tid] += red[0][tid] + red[1][tid] + red[2][tid] + red[3][tid];
-            #pragma clang loop unroll(disable)
-            for (uint pi = 0u; pi < 4u; ++pi) {
-                auto pt = tensor(&p_smem[pi][0][0], extents<int, 32, 32>(), array<int, 2>{1, 32});
-                auto vt = tensor(v_base + ulong(j0 + pi*32u) * 128u + ulong(sg)*32u, extents<int, 32, 32>(), array<int, 2>{1, 128});
-                op_pv.run(pt, vt, acc);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        if (tid == 0u && q_tile == 0u && kvh == 0u) out[0] = acc[0] / row_l[0];
-    } else if (p.mode == 1u) {
-        // Contiguous FP16 + transposed V[kv][pages][128][32] (transpose_right=true!)
-        device half *k_base = (device half *)kv_buf + ulong(kvh) * ulong(p.pos) * 128u;
-        device half *v_base = (device half *)kv_buf + ulong(p.kv + kvh) * ulong(p.pos) * 128u;
-        constexpr auto dqk = matmul2d_descriptor(32, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply);
-        constexpr auto dpv = matmul2d_descriptor(32, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-        matmul2d<dqk, execution_simdgroup> op_qk; matmul2d<dpv, execution_simdgroup> op_pv;
-        auto qt = tensor(&q_smem[0][0], extents<int, 128, 32>(), array<int, 2>{1, 128});
-        auto pt0 = tensor(&p_smem[0][0][0], extents<int, 32, 32>(), array<int, 2>{1, 32});
-        auto vt0 = tensor(v_base, extents<int, 32, 32>(), array<int, 2>{1, 32});
-        auto acc = op_pv.template get_destination_cooperative_tensor<decltype(pt0), decltype(vt0), float>();
-        for (uint16_t e = 0; e < acc.get_capacity(); ++e) if (acc.is_valid_element(e)) acc[e] = 0.0f;
-        for (uint sb = 0u; sb < steps; ++sb) {
-            uint j0 = sb * 128u;
-            auto kt = tensor(k_base + ulong(j0 + uint(sg)*32u) * 128u, extents<int, 128, 32>(), array<int, 2>{1, 128});
-            auto sc = op_qk.template get_destination_cooperative_tensor<decltype(qt), decltype(kt), float>();
-            op_qk.run(qt, kt, sc);
-            for (uint r = 0u; r < 4u; ++r) {
-                float ps = 0.0f;
-                for (uint j = 0u; j < 2u; ++j) {
-                    uint e0 = ((r >> 1u) * 16u) + (j * 8u) + ((r & 1u) * 4u);
-                    float4 w = fast::exp2(float4(sc[e0], sc[e0+1], sc[e0+2], sc[e0+3]) * 0.1275f);
-                    ps += (w.x + w.y) + (w.z + w.w);
-                    *reinterpret_cast<threadgroup half4 *>(&p_smem[sg][ly + r*8u][lx + j*16u]) = half4(w);
-                }
-                if (lx == 0u) red[sg][ly + r*8u] = rsum(ps);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid < 32u) row_l[tid] += red[0][tid] + red[1][tid] + red[2][tid] + red[3][tid];
-            #pragma clang loop unroll(disable)
-            for (uint pi = 0u; pi < 4u; ++pi) {
-                auto pt = tensor(&p_smem[pi][0][0], extents<int, 32, 32>(), array<int, 2>{1, 32});
-                auto vt = tensor(v_base + ulong(sb*4u + pi)*4096u + ulong(sg)*1024u, extents<int, 32, 32>(), array<int, 2>{1, 32});
-                op_pv.run(pt, vt, acc);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        if (tid < 32u) out[(ulong(q_tile) * 2u + ulong(kvh)) * 32u + tid] = acc[0] / row_l[tid];
-    } else if (p.mode == 3u) {
-        // Exact KV_PAGED=1 interleaved layout [pages, kv=2, K(32,128)|V(128,32)] with lean SLM (no cross_kv)
-        device half *kv_h = (device half *)kv_buf;
-        constexpr auto dqk = matmul2d_descriptor(32, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply);
-        constexpr auto dpv = matmul2d_descriptor(32, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-        matmul2d<dqk, execution_simdgroup> op_qk; matmul2d<dpv, execution_simdgroup> op_pv;
-        auto qt = tensor(&q_smem[0][0], extents<int, 128, 32>(), array<int, 2>{1, 128});
-        auto pt0 = tensor(&p_smem[0][0][0], extents<int, 32, 32>(), array<int, 2>{1, 32});
-        auto vt0 = tensor(kv_h, extents<int, 32, 32>(), array<int, 2>{1, 32});
-        auto acc = op_pv.template get_destination_cooperative_tensor<decltype(pt0), decltype(vt0), float>();
-        for (uint16_t e = 0; e < acc.get_capacity(); ++e) if (acc.is_valid_element(e)) acc[e] = 0.0f;
-        for (uint sb = 0u; sb < steps; ++sb) {
-            uint page_k = sb * 4u + uint(sg);
-            device half *kp = kv_h + (ulong(page_k) * ulong(p.kv) + ulong(kvh)) * 8192u;
-            auto kt = tensor(kp, extents<int, 128, 32>(), array<int, 2>{1, 128});
-            auto sc = op_qk.template get_destination_cooperative_tensor<decltype(qt), decltype(kt), float>();
-            op_qk.run(qt, kt, sc);
-            for (uint r = 0u; r < 4u; ++r) {
-                float ps = 0.0f;
-                for (uint j = 0u; j < 2u; ++j) {
-                    uint e0 = ((r >> 1u) * 16u) + (j * 8u) + ((r & 1u) * 4u);
-                    float4 w = fast::exp2(float4(sc[e0], sc[e0+1], sc[e0+2], sc[e0+3]) * 0.1275f);
-                    ps += (w.x + w.y) + (w.z + w.w);
-                    *reinterpret_cast<threadgroup half4 *>(&p_smem[sg][ly + r*8u][lx + j*16u]) = half4(w);
-                }
-                if (lx == 0u) red[sg][ly + r*8u] = rsum(ps);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid < 32u) row_l[tid] += red[0][tid] + red[1][tid] + red[2][tid] + red[3][tid];
-            #pragma clang loop unroll(disable)
-            for (uint pi = 0u; pi < 4u; ++pi) {
-                uint page_v = sb * 4u + pi;
-                device half *vp = kv_h + (ulong(page_v) * ulong(p.kv) + ulong(kvh)) * 8192u + 4096u + ulong(sg) * 1024u;
-                auto pt = tensor(&p_smem[pi][0][0], extents<int, 32, 32>(), array<int, 2>{1, 32});
-                auto vt = tensor(vp, extents<int, 32, 32>(), array<int, 2>{1, 32});
-                op_pv.run(pt, vt, acc);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        #pragma unroll
-        for (uint16_t e = 0u; e < acc.get_capacity(); ++e) {
-            if (!acc.is_valid_element(e)) continue;
-            auto c = acc.get_multidimensional_index(e);
-            uint row = uint(c[1]);
-            uint tok = q_tile * 2u + (row >> 4u);
-            uint qh = kvh * 16u + (row & 15u);
-            uint d = uint(sg) * 32u + uint(c[0]);
-            out[(ulong(tok) * 32u + ulong(qh)) * 128u + ulong(d)] = acc[e] / row_l[row];
-        }
-    } else if (p.mode == 4u) {
-        // Exact KV_PAGED=1 interleaved layout WITH +8 KiB SLM (compiled separately below)
-        #ifdef ADD_DUMMY_SLM
-        threadgroup half dummy_slm[32][128];
-        if (tid < 128u) dummy_slm[0][tid] = half(0.0h);
-        #endif
-        device half *kv_h = (device half *)kv_buf;
-        constexpr auto dqk = matmul2d_descriptor(32, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply);
-        constexpr auto dpv = matmul2d_descriptor(32, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-        matmul2d<dqk, execution_simdgroup> op_qk; matmul2d<dpv, execution_simdgroup> op_pv;
-        auto qt = tensor(&q_smem[0][0], extents<int, 128, 32>(), array<int, 2>{1, 128});
-        auto pt0 = tensor(&p_smem[0][0][0], extents<int, 32, 32>(), array<int, 2>{1, 32});
-        auto vt0 = tensor(kv_h, extents<int, 32, 32>(), array<int, 2>{1, 32});
-        auto acc = op_pv.template get_destination_cooperative_tensor<decltype(pt0), decltype(vt0), float>();
-        for (uint16_t e = 0; e < acc.get_capacity(); ++e) if (acc.is_valid_element(e)) acc[e] = 0.0f;
-        for (uint sb = 0u; sb < steps; ++sb) {
-            uint page_k = sb * 4u + uint(sg);
-            device half *kp = kv_h + (ulong(page_k) * ulong(p.kv) + ulong(kvh)) * 8192u;
-            auto kt = tensor(kp, extents<int, 128, 32>(), array<int, 2>{1, 128});
-            auto sc = op_qk.template get_destination_cooperative_tensor<decltype(qt), decltype(kt), float>();
-            op_qk.run(qt, kt, sc);
-            for (uint r = 0u; r < 4u; ++r) {
-                float ps = 0.0f;
-                for (uint j = 0u; j < 2u; ++j) {
-                    uint e0 = ((r >> 1u) * 16u) + (j * 8u) + ((r & 1u) * 4u);
-                    float4 w = fast::exp2(float4(sc[e0], sc[e0+1], sc[e0+2], sc[e0+3]) * 0.1275f);
-                    ps += (w.x + w.y) + (w.z + w.w);
-                    *reinterpret_cast<threadgroup half4 *>(&p_smem[sg][ly + r*8u][lx + j*16u]) = half4(w);
-                }
-                if (lx == 0u) red[sg][ly + r*8u] = rsum(ps);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid < 32u) row_l[tid] += red[0][tid] + red[1][tid] + red[2][tid] + red[3][tid];
-            #pragma clang loop unroll(disable)
-            for (uint pi = 0u; pi < 4u; ++pi) {
-                uint page_v = sb * 4u + pi;
-                device half *vp = kv_h + (ulong(page_v) * ulong(p.kv) + ulong(kvh)) * 8192u + 4096u + ulong(sg) * 1024u;
-                auto pt = tensor(&p_smem[pi][0][0], extents<int, 32, 32>(), array<int, 2>{1, 32});
-                auto vt = tensor(vp, extents<int, 32, 32>(), array<int, 2>{1, 32});
-                op_pv.run(pt, vt, acc);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        #ifdef ADD_DUMMY_SLM
-        if (tid < 32u) out[(ulong(q_tile) * 2u + ulong(kvh)) * 32u + tid] = (acc[0] + float(dummy_slm[0][tid])) / row_l[tid];
-        #else
-        if (tid < 32u) out[(ulong(q_tile) * 2u + ulong(kvh)) * 32u + tid] = acc[0] / row_l[tid];
-        #endif
-    } else {
-        // Contiguous INT8 Q x INT8 K + transposed INT8 V (dequantized via half*int8? Test int8 QK + int8->half V)
-        device int8_t *k_base = (device int8_t *)kv_buf + ulong(kvh) * ulong(p.pos) * 128u;
-        device int8_t *v_base = (device int8_t *)kv_buf + ulong(p.kv + kvh) * ulong(p.pos) * 128u;
-        constexpr auto dqk = matmul2d_descriptor(32, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply);
-        constexpr auto dpv = matmul2d_descriptor(32, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-        matmul2d<dqk, execution_simdgroup> op_qk; matmul2d<dpv, execution_simdgroup> op_pv;
-        auto qt = tensor(&q_i8[0][0], extents<int, 128, 32>(), array<int, 2>{1, 128});
-        auto pt0 = tensor(&p_smem[0][0][0], extents<int, 32, 32>(), array<int, 2>{1, 32});
-        auto vt0 = tensor(v_base, extents<int, 32, 32>(), array<int, 2>{1, 32});
-        auto acc = op_pv.template get_destination_cooperative_tensor<decltype(pt0), decltype(vt0), float>();
-        for (uint16_t e = 0; e < acc.get_capacity(); ++e) if (acc.is_valid_element(e)) acc[e] = 0.0f;
-        for (uint sb = 0u; sb < steps; ++sb) {
-            uint j0 = sb * 128u;
-            auto kt = tensor(k_base + ulong(j0 + uint(sg)*32u) * 128u, extents<int, 128, 32>(), array<int, 2>{1, 128});
-            auto sc = op_qk.template get_destination_cooperative_tensor<decltype(qt), decltype(kt), int>();
-            op_qk.run(qt, kt, sc);
-            for (uint r = 0u; r < 4u; ++r) {
-                float ps = 0.0f;
-                for (uint j = 0u; j < 2u; ++j) {
-                    uint e0 = ((r >> 1u) * 16u) + (j * 8u) + ((r & 1u) * 4u);
-                    float4 w = fast::exp2(float4(sc[e0], sc[e0+1], sc[e0+2], sc[e0+3]) * 0.001f);
-                    ps += (w.x + w.y) + (w.z + w.w);
-                    *reinterpret_cast<threadgroup half4 *>(&p_smem[sg][ly + r*8u][lx + j*16u]) = half4(w);
-                }
-                if (lx == 0u) red[sg][ly + r*8u] = rsum(ps);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid < 32u) row_l[tid] += red[0][tid] + red[1][tid] + red[2][tid] + red[3][tid];
-            #pragma clang loop unroll(disable)
-            for (uint pi = 0u; pi < 4u; ++pi) {
-                auto pt = tensor(&p_smem[pi][0][0], extents<int, 32, 32>(), array<int, 2>{1, 32});
-                auto vt = tensor(v_base + ulong(sb*4u + pi)*4096u + ulong(sg)*1024u, extents<int, 32, 32>(), array<int, 2>{1, 32});
-                op_pv.run(pt, vt, acc);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        if (tid == 0u && q_tile == 0u && kvh == 0u) out[0] = acc[0] / row_l[0];
-    }
-}
-"#;
-    let pipe = gpu.native_pipe(bench_src, &[&q, &cache, &out], 32, 128)?;
-    let bench_src_slm = format!("#define ADD_DUMMY_SLM 1\n{bench_src}");
-    let pipe_slm = gpu.native_pipe(&bench_src_slm, &[&q, &cache, &out], 32, 128)?;
-    for (mode, use_slm, label) in [
-        (0u32, false, "2. Contiguous FP16 (stride=128)         "),
-        (1u32, false, "3. Contiguous FP16 + Transposed V       "),
-        (3u32, false, "3b. KV_PAGED=1 interleaved (lean SLM)   "),
-        (4u32, true,  "3c. KV_PAGED=1 interleaved (+8KiB SLM)  "),
-        (2u32, false, "4. Contiguous INT8 QxK + Transposed V   "),
-    ] {
-        let p = if use_slm { &pipe_slm } else { &pipe };
-        let bp = [heads, kv, pos, n, mode, 0, 0, 0];
-        let rec = gpu.record_items(&[Item::Dispatch2(p, bytemuck::cast_slice(&bp), n / 2, kv, true)])?;
-        for _ in 0..2 { gpu.submit_recorded(&rec)?; }
-        let mut ts = [0f64; 5];
-        for t in &mut ts { let s = Instant::now(); gpu.submit_recorded(&rec)?; *t = s.elapsed().as_secs_f64(); }
-        ts.sort_by(f64::total_cmp);
-        eprintln!("{label}: {:6.2} ms/L  -> 12L = {:6.1} ms", ts[2] * 1e3, ts[2] * 12e3);
     }
     Ok(())
 }

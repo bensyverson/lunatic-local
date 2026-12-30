@@ -6311,12 +6311,16 @@ pub fn drain_generation_queue(
                     false
                 }
             };
-            // Prompts exceeding the multi-slot per-slot cap run on the c=1 slot 0 fast path (full ctx).
+            // Requests whose prompt + generation budget exceed `slot_ctx_cap` run on the c=1 slot 0 fast path (full ctx).
             let exceeds_cap = {
                 #[cfg(all(feature = "vulkan", target_os = "macos"))]
                 {
                     if let Backend::Vulkan { graph: ModelGraph::Glimmer(gl), .. } = &eng.backend {
-                        gl.num_slots() > 1 && q.front().is_some_and(|r| r.ids.len() >= gl.slot_ctx_cap())
+                        let cap = gl.slot_ctx_cap();
+                        gl.num_slots() > 1
+                            && q.front().is_some_and(|r| {
+                                r.ids.len() >= cap || r.ids.len().saturating_add(r.max_new) > cap
+                            })
                     } else {
                         false
                     }
@@ -6655,9 +6659,12 @@ pub fn drain_generation_queue(
                             if q.front().is_some_and(|r| r.mm.is_some()) {
                                 break;
                             }
-                            // Leave prompts exceeding `slot_ctx_cap` queued so they run on `c = 1`
-                            // slot 0 (which retains full `ctx`) once this batched wave drains.
-                            if q.front().is_some_and(|r| r.ids.len() >= slot_ctx_cap) {
+                            // Leave requests exceeding `slot_ctx_cap` (prompt + max_new) queued so they run
+                            // on `c = 1` slot 0 (which retains full `ctx`) once this batched wave drains.
+                            if q.front().is_some_and(|r| {
+                                r.ids.len() >= slot_ctx_cap
+                                    || r.ids.len().saturating_add(r.max_new) > slot_ctx_cap
+                            }) {
                                 break;
                             }
                             let req = q.pop_front().unwrap();

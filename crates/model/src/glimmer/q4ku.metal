@@ -75,6 +75,10 @@ kernel void main0(device const uchar *raw [[buffer(0)]],
 
     half2 dm = *reinterpret_cast<device const half2 *>(blk);
     half2 sz = half2(half(float(dm.x) * float(sc0)), half(-float(dm.y) * float(mn0)));
+    if ((isfinite(dm.x) && !isfinite(sz.x)) || (isfinite(dm.y) && !isfinite(sz.y))) {
+        atomic_store_explicit(non_uniform, 1u, memory_order_relaxed);
+        return;
+    }
     ulong meta_off = (ulong(m_total) * ulong(p.k)) >> 1u;
     device half2 *meta = reinterpret_cast<device half2 *>(dst + meta_off);
     ulong tile_m = ulong(row >> 6u);
@@ -363,10 +367,16 @@ kernel void main0(device const uchar *w_all [[buffer(0)]],
 
 #if Q4KU_SPLITS == 1
     uint col0 = tg.x * 64u + uint(sg) * 32u;
+#if Q4KU_SPLIT_QKV
+    const uint k_act = p.k;
+#else
+    const uint m_out = ((p.m_src & 0xFFFFu) != 0u) ? (p.m_src & 0xFFFFu) : p.m;
+    const uint k_act = ((p.m_src >> 16u) != 0u) ? ((p.m_src >> 16u) << 6u) : p.k;
+#endif
     float sums[FRAGS][16];
     q4ku_group_sums<FRAGS>(
-        w_all, codes, scales, p.k, p.k, p.m, p.storage_rows, n_eff - 1u,
-        col0, row0, 0u, p.k >> 6u, 1u, lane, sums);
+        w_all, codes, scales, p.k, k_act, p.m, p.storage_rows, n_eff - 1u,
+        col0, row0, 0u, k_act >> 6u, 1u, lane, sums);
     const ushort2 coord = Q4kuLaneQuads::at(lane);
     const uint m_base = row0 + coord.y;
 #if Q4KU_SPLIT_QKV
@@ -396,7 +406,6 @@ kernel void main0(device const uchar *w_all [[buffer(0)]],
     }
 #else
     const uint n_run = col0 + coord.x;
-    const uint m_out = (p.m_src != 0u) ? p.m_src : p.m;
     #pragma unroll
     for (ushort fr = 0u; fr < FRAGS; ++fr) {
         #pragma unroll
@@ -411,10 +420,16 @@ kernel void main0(device const uchar *w_all [[buffer(0)]],
 #endif
 #else
     uint col0 = tg.x * 32u;
+#if Q4KU_SPLIT_QKV
+    const uint k_act = p.k;
+#else
+    const uint m_out = ((p.m_src & 0xFFFFu) != 0u) ? (p.m_src & 0xFFFFu) : p.m;
+    const uint k_act = ((p.m_src >> 16u) != 0u) ? ((p.m_src >> 16u) << 6u) : p.k;
+#endif
     float sums[FRAGS][16];
     q4ku_group_sums<FRAGS>(
-        w_all, codes, scales, p.k, p.k, p.m, p.storage_rows, n_eff - 1u,
-        col0, row0, uint(sg), p.k >> 6u, Q4KU_SPLITS, lane, sums);
+        w_all, codes, scales, p.k, k_act, p.m, p.storage_rows, n_eff - 1u,
+        col0, row0, uint(sg), k_act >> 6u, Q4KU_SPLITS, lane, sums);
 
     threadgroup float shared[Q4KU_SPLITS][16][32];
     const ushort2 coord = Q4kuLaneQuads::at(lane);
@@ -452,7 +467,7 @@ kernel void main0(device const uchar *w_all [[buffer(0)]],
 #if Q4KU_SPLIT_QKV
             dst_out[ulong(row) * ulong(dst_m) + ulong(dst_c + lane)] = total;
 #else
-            ulong o = ulong(row) * ulong(p.m) + ulong(col0 + lane);
+            ulong o = ulong(row) * ulong(m_out) + ulong(col0 + lane);
             out[o] = q4ku_apply_ep(total, aux, o, p);
 #endif
         }
@@ -582,7 +597,7 @@ kernel void main0(device bfloat *w [[buffer(0)]],
     using namespace mpp::tensor_ops;
     constexpr ushort FRAGS = Q4KU_FRAGS;
     constexpr uint GROUP_ROWS = FRAGS * 16u;
-    uint x_off = p.x_off;
+    uint x_off = (p.x_off == 0xFFFFFFFFu) ? (f.n > 0u ? f.n - 1u : 0u) : p.x_off;
     uint n_eff = (p.n_fixed != 0u) ? p.n_fixed : (f.n > x_off ? f.n - x_off : 0u);
     uint row0 = tg.y * GROUP_ROWS;
     if (n_eff == 0u || row0 >= n_eff) return;

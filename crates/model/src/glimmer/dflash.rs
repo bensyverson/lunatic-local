@@ -256,7 +256,6 @@ struct DraftShortlist {
     row_bytes: u64,
     is_q4ku: bool,
     copy_pipe: Option<Pipe>,
-    narrow_cap: usize,
     dyn_base: usize,
     dyn_cap: usize,
     dyn_cursor: usize,
@@ -265,7 +264,7 @@ struct DraftShortlist {
     init_dyn_ids: Vec<u32>,
     dirty_slots: Vec<bool>,
     needs_reset: bool,
-    // Resident BF16 Markov selector cache for shortlist slots `0..sel_cache_cap` (32 MiB anonymous RAM),
+    // Resident BF16 Markov selector cache for shortlist slots `0..sel_cache_cap` (64–96 MiB anonymous RAM),
     // immune to macOS file-cache eviction of the 207 MiB mmap under 36K UMA pressure.
     sel_cache_cap: usize,
     sel_prev: Vec<u16>,
@@ -286,26 +285,20 @@ pub(super) struct Draft {
     layers: Vec<Vec<Step>>,
     output: Vec<Step>,
     propose_head: Vec<Step>,
-    propose_head_narrow: Vec<Step>,
     propose_head_batch: Vec<Step>,
-    propose_head_batch_narrow: Vec<Step>,
     verify: Vec<Step>,
     verify_sampled: Vec<Step>,
     verify_sampled_decode: Vec<Step>,
     gate: usize,
     shortlist_step: Step,
-    shortlist_step_narrow: Option<Step>,
     shortlist_step_batch: Option<Step>,
-    shortlist_step_batch_narrow: Option<Step>,
     shortlist_vocab: Option<DraftShortlist>,
     pairs_per_row: usize,
-    pairs_per_row_narrow: usize,
     pairs: usize,
     winners: usize,
     top64: usize,
     kv_specs: Vec<(usize, usize)>,
     propose_cmds: Option<[RecordedCmd; 2]>,
-    propose_cmds_narrow: Option<[RecordedCmd; 2]>,
     mapping: Arc<memmap2::Mmap>,
     prev: usize,
     next: usize,
@@ -396,32 +389,7 @@ fn build_markov_shortlist(
     });
 
     let dyn_cap = 512usize.min(short_cap / 16);
-    // Optional narrow prefix tier (`LUNATIC_DFLASH_NARROW=32768`, capped at 65,024 <= 0xFFFF so
-    // `params[5]` never collides with `Q4KU_OP == 3`'s upper-16-bit `k_act` encoding). Off by default
-    // because full 98K shortlist yields +12-17% higher emit/round across code & long-context workloads.
-    let req_narrow: usize = std::env::var("LUNATIC_DFLASH_NARROW")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let narrow_cap = if head_is_q4ku && req_narrow >= 8192 && req_narrow < short_cap {
-        (req_narrow.min(65_024) & !511usize).max(8192)
-    } else {
-        0
-    };
-    let dyn_base = if narrow_cap > dyn_cap {
-        narrow_cap - dyn_cap
-    } else {
-        short_cap - dyn_cap
-    };
-    // Place the `dyn_cap` lowest-ranked initial rows at `dyn_base..dyn_base+dyn_cap` so dynamic
-    // prompt/recent tokens sit inside the narrow tier when enabled while `0..dyn_base` holds top static ranks.
-    if dyn_base + dyn_cap < short_cap {
-        let mut reordered = Vec::with_capacity(short_cap);
-        reordered.extend_from_slice(&s2t[..dyn_base]);
-        reordered.extend_from_slice(&s2t[short_cap - dyn_cap..]);
-        reordered.extend_from_slice(&s2t[dyn_base..short_cap - dyn_cap]);
-        s2t = reordered;
-    }
+    let dyn_base = short_cap - dyn_cap;
     let init_dyn_ids = s2t[dyn_base..dyn_base + dyn_cap].to_vec();
     let mut t2s = vec![u32::MAX; v];
     for (slot, &tid) in s2t.iter().enumerate() {
@@ -497,7 +465,6 @@ fn build_markov_shortlist(
         row_bytes: row_bytes as u64,
         is_q4ku,
         copy_pipe,
-        narrow_cap,
         dyn_base,
         dyn_cap,
         dyn_cursor: 0,
@@ -788,16 +755,11 @@ impl Draft {
             None
         };
 
-        let (prop_head_buf, prop_vocab, prop_is_q4ku, narrow_vocab) = match &shortlist_vocab {
-            Some(sl) => (sl.buf_idx, sl.s2t.len() as u32, sl.is_q4ku, sl.narrow_cap as u32),
-            None => (head, V, head_is_q4ku, 0),
+        let (prop_head_buf, prop_vocab, prop_is_q4ku) = match &shortlist_vocab {
+            Some(sl) => (sl.buf_idx, sl.s2t.len() as u32, sl.is_q4ku),
+            None => (head, V, head_is_q4ku),
         };
         let pairs_per_row = prop_vocab.div_ceil(512) as usize * 16;
-        let pairs_per_row_narrow = if narrow_vocab > 0 {
-            narrow_vocab.div_ceil(512) as usize * 16
-        } else {
-            pairs_per_row
-        };
 
         // Multi-row tiled projection with ring=1 skips anchor row 0 and scores mask rows 1..n.
         if prop_is_q4ku {
@@ -822,24 +784,6 @@ impl Draft {
             )?;
         }
         let propose_head = std::mem::take(&mut p.steps);
-        let propose_head_narrow = if prop_is_q4ku && narrow_vocab > 0 {
-            p.add_quant_act(norm, H, 1, 0, true)?;
-            p.add_q4ku_matmul_narrow(
-                prop_head_buf,
-                logits,
-                logits,
-                H,
-                prop_vocab,
-                narrow_vocab,
-                1,
-                0,
-                q4ku::Epilogue::None,
-                true,
-            )?;
-            std::mem::take(&mut p.steps)
-        } else {
-            Vec::new()
-        };
         let propose_head_batch = if slots > 1 {
             if prop_is_q4ku {
                 p.add_quant_act(norm, H, 0, 0, true)?;
@@ -862,24 +806,6 @@ impl Draft {
                     true,
                 )?;
             }
-            std::mem::take(&mut p.steps)
-        } else {
-            Vec::new()
-        };
-        let propose_head_batch_narrow = if slots > 1 && prop_is_q4ku && narrow_vocab > 0 {
-            p.add_quant_act(norm, H, 0, 0, true)?;
-            p.add_q4ku_matmul_narrow(
-                prop_head_buf,
-                logits,
-                logits,
-                H,
-                prop_vocab,
-                narrow_vocab,
-                0,
-                0,
-                q4ku::Epilogue::None,
-                true,
-            )?;
             std::mem::take(&mut p.steps)
         } else {
             Vec::new()
@@ -955,20 +881,8 @@ impl Draft {
         let pairs = p.alloc(pairs_rows * pairs_per_row as u32 * 2)?;
         p.add(13, &[logits, pairs], [prop_vocab, 0, 1, 0, 0, 0, 0, 0], true)?;
         let shortlist_step = p.steps.pop().unwrap();
-        let shortlist_step_narrow = if narrow_vocab > 0 {
-            p.add(13, &[logits, pairs], [narrow_vocab, 0, 1, 0, 0, 0, 0, 0], true)?;
-            Some(p.steps.pop().unwrap())
-        } else {
-            None
-        };
         let shortlist_step_batch = if slots > 1 {
             p.add(13, &[logits, pairs], [prop_vocab, 0, 1, 1, 0, 0, 0, 0], true)?;
-            Some(p.steps.pop().unwrap())
-        } else {
-            None
-        };
-        let shortlist_step_batch_narrow = if slots > 1 && narrow_vocab > 0 {
-            p.add(13, &[logits, pairs], [narrow_vocab, 0, 1, 1, 0, 0, 0, 0], true)?;
             Some(p.steps.pop().unwrap())
         } else {
             None
@@ -978,26 +892,20 @@ impl Draft {
             layers,
             output,
             propose_head,
-            propose_head_narrow,
             propose_head_batch,
-            propose_head_batch_narrow,
             verify,
             verify_sampled,
             verify_sampled_decode,
             gate,
             shortlist_step,
-            shortlist_step_narrow,
             shortlist_step_batch,
-            shortlist_step_batch_narrow,
             shortlist_vocab,
             pairs_per_row,
-            pairs_per_row_narrow,
             pairs,
             winners,
             top64,
             kv_specs,
             propose_cmds: None,
-            propose_cmds_narrow: None,
             mapping: g.primary_mapping().0,
             prev,
             next,
@@ -1017,42 +925,14 @@ impl Draft {
     pub(super) fn output_slice(&self) -> &[Step] {
         &self.output
     }
-    pub(super) fn use_narrow_for(&self, anchors: &[u32]) -> bool {
-        if self.propose_head_narrow.is_empty() {
-            return false;
-        }
-        let Some(ref sl) = self.shortlist_vocab else {
-            return false;
-        };
-        if sl.narrow_cap == 0 {
-            return false;
-        }
-        anchors.iter().all(|&tok| {
-            let t = tok as usize;
-            t < sl.t2s.len() && (sl.t2s[t] as usize) < sl.narrow_cap
-        })
+    pub(super) fn propose_head_batch_slice(&self) -> &[Step] {
+        &self.propose_head_batch
     }
-    pub(super) fn propose_head_batch_slice(&self, narrow: bool) -> &[Step] {
-        if narrow && !self.propose_head_batch_narrow.is_empty() {
-            &self.propose_head_batch_narrow
-        } else {
-            &self.propose_head_batch
-        }
-    }
-    pub(super) fn shortlist_step_batch_ref(&self, narrow: bool) -> &Step {
-        if narrow {
-            if let Some(ref s) = self.shortlist_step_batch_narrow {
-                return s;
-            }
-        }
+    pub(super) fn shortlist_step_batch_ref(&self) -> &Step {
         self.shortlist_step_batch.as_ref().expect("multi-slot shortlist_step_batch")
     }
-    pub(super) fn pairs_per_row_for(&self, narrow: bool) -> usize {
-        if narrow && !self.propose_head_narrow.is_empty() {
-            self.pairs_per_row_narrow
-        } else {
-            self.pairs_per_row
-        }
+    pub(super) fn pairs_per_row(&self) -> usize {
+        self.pairs_per_row
     }
     pub(super) fn verify_head_slice(&self, mode: VerifyMode) -> &[Step] {
         match mode {
@@ -1258,25 +1138,17 @@ impl Draft {
     }
 
     pub(super) fn record_propose(&mut self, gpu: &Gpu) -> Result<()> {
-        let rec = |n: u32, narrow: bool| -> Result<RecordedCmd> {
+        let rec = |n: u32| -> Result<RecordedCmd> {
             let mut items = Vec::with_capacity(128);
             for layer in &self.layers {
                 push_draft_steps(layer, n, &mut items);
             }
             push_draft_steps(&self.output, n, &mut items);
-            if narrow {
-                push_draft_steps(&self.propose_head_narrow, n, &mut items);
-                items.push(self.shortlist_step_narrow.as_ref().unwrap().item(n));
-            } else {
-                push_draft_steps(&self.propose_head, n, &mut items);
-                items.push(self.shortlist_step.item(n));
-            }
+            push_draft_steps(&self.propose_head, n, &mut items);
+            items.push(self.shortlist_step.item(n));
             gpu.record_items(&items)
         };
-        self.propose_cmds = Some([rec(8, false)?, rec(16, false)?]);
-        if !self.propose_head_narrow.is_empty() && self.shortlist_step_narrow.is_some() {
-            self.propose_cmds_narrow = Some([rec(8, true)?, rec(16, true)?]);
-        }
+        self.propose_cmds = Some([rec(8)?, rec(16)?]);
         Ok(())
     }
 
@@ -2626,7 +2498,6 @@ impl Glimmer {
             n.to_string()
         };
         let sl_note = match model.draft.as_ref().and_then(|d| d.shortlist_vocab.as_ref()) {
-            Some(sl) if sl.narrow_cap > 0 => format!("shortlist={}/{}", sl.narrow_cap, sl.s2t.len()),
             Some(sl) => format!("shortlist={}", sl.s2t.len()),
             None => format!("vocab={V}"),
         };
@@ -2673,7 +2544,6 @@ impl Glimmer {
             d.flush_shortlist_reset(gpu, &self.buffers, self.head_buf)?;
         }
         let d = self.draft.as_ref().unwrap();
-        let use_narrow = d.use_narrow_for(&[anchor]);
         let mut block = vec![MASK; n];
         block[0] = anchor;
         let mut inputs = vec![0.; self.hidden * n];
@@ -2699,12 +2569,7 @@ impl Glimmer {
         gpu.write_buf(&self.buffers[1], bytemuck::cast_slice(&inputs))?;
         let resident = self.decode.len() == 1;
         if let (true, true) = (resident, n == 8 || n == 16) {
-            let cmds_opt = if use_narrow {
-                d.propose_cmds_narrow.as_ref()
-            } else {
-                d.propose_cmds.as_ref()
-            };
-            if let Some(cmds) = cmds_opt {
+            if let Some(cmds) = d.propose_cmds.as_ref() {
                 gpu.submit_recorded(&cmds[usize::from(n == 16)])?;
             } else {
                 let mut items = Vec::with_capacity(128);
@@ -2712,13 +2577,8 @@ impl Glimmer {
                     push_draft_steps(layer, n as u32, &mut items);
                 }
                 push_draft_steps(&d.output, n as u32, &mut items);
-                if use_narrow {
-                    push_draft_steps(&d.propose_head_narrow, n as u32, &mut items);
-                    items.push(d.shortlist_step_narrow.as_ref().unwrap().item(n as u32));
-                } else {
-                    push_draft_steps(&d.propose_head, n as u32, &mut items);
-                    items.push(d.shortlist_step.item(n as u32));
-                }
+                push_draft_steps(&d.propose_head, n as u32, &mut items);
+                items.push(d.shortlist_step.item(n as u32));
                 gpu.run_items(&items, 1)?;
             }
         } else {
@@ -2734,13 +2594,8 @@ impl Glimmer {
                 push_draft_steps(layer, n as u32, &mut items);
             }
             push_draft_steps(&d.output, n as u32, &mut items);
-            if use_narrow {
-                push_draft_steps(&d.propose_head_narrow, n as u32, &mut items);
-                items.push(d.shortlist_step_narrow.as_ref().unwrap().item(n as u32));
-            } else {
-                push_draft_steps(&d.propose_head, n as u32, &mut items);
-                items.push(d.shortlist_step.item(n as u32));
-            }
+            push_draft_steps(&d.propose_head, n as u32, &mut items);
+            items.push(d.shortlist_step.item(n as u32));
             gpu.run_items(&items, 1)?;
         }
         // Draft layers write `n` noise KV rows into Draft SWA rings at [pos..pos+n);
@@ -2748,7 +2603,7 @@ impl Glimmer {
         self.oldest = self
             .oldest
             .max((pos + n).saturating_sub(self.swa_ring as usize));
-        let ppr = d.pairs_per_row_for(use_narrow);
+        let ppr = d.pairs_per_row;
         let mut gates = vec![0f32; n * RANK];
         gpu.read_buf(&self.buffers[d.gate], bytemuck::cast_slice_mut(&mut gates))?;
         let mut pairs = vec![[0f32; 2]; (n - 1) * ppr];
@@ -3229,21 +3084,6 @@ impl Draft {
             *t = t0.elapsed().as_secs_f64() * 1e3;
         }
         tts.sort_by(f64::total_cmp);
-        if !self.propose_head_narrow.is_empty() && self.shortlist_step_narrow.is_some() {
-            let mut hn_items = Vec::new();
-            push_draft_steps(&self.propose_head_narrow, n as u32, &mut hn_items);
-            let sn_items = [self.shortlist_step_narrow.as_ref().unwrap().item(n as u32)];
-            let mut all_n = Vec::with_capacity(160);
-            for layer in &self.layers {
-                push_draft_steps(layer, n as u32, &mut all_n);
-            }
-            push_draft_steps(&self.output, n as u32, &mut all_n);
-            push_draft_steps(&self.propose_head_narrow, n as u32, &mut all_n);
-            all_n.push(self.shortlist_step_narrow.as_ref().unwrap().item(n as u32));
-            let _ = bench("propose_head_narrow", &hn_items)?;
-            let _ = bench("shortlist_op13_nar", &sn_items)?;
-            let _ = bench("FULL_GPU_NARROW", &all_n)?;
-        }
         eprintln!(
             "  draft N={n:2} readback={:.3}ms viterbi_dp={:.3}ms tree_select={:.3}ms sum_parts={:.3}ms full_gpu={:.3}ms",
             rts[3],

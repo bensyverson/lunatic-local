@@ -979,55 +979,6 @@ impl Plan<'_> {
         let scales = self.q8_scales.expect("q8_scales allocated");
         self.add_q4ku_matmul_from(w, codes, scales, y, aux, k, m, x_off, n_fixed, ep, barrier)
     }
-    #[allow(clippy::too_many_arguments)]
-    fn add_q4ku_matmul_narrow(
-        &mut self,
-        w: usize,
-        y: usize,
-        aux: usize,
-        k: u32,
-        m_weight: u32,
-        m_out: u32,
-        x_off: u32,
-        n_fixed: u32,
-        ep: q4ku::Epilogue,
-        barrier: bool,
-    ) -> Result<()> {
-        let codes = self.q8_codes.expect("q8_codes allocated");
-        let scales = self.q8_scales.expect("q8_scales allocated");
-        let pipes = q4ku::bind_matmul(
-            self.gpu,
-            &self.buffers[w],
-            &self.buffers[codes],
-            &self.buffers[scales],
-            &self.buffers[y],
-            &self.buffers[aux],
-            &self.buffers[0],
-            k,
-            m_weight,
-            ep,
-        )?;
-        let dummy = q4ku::bind_quant_act(
-            self.gpu,
-            &self.buffers[y],
-            &self.buffers[codes],
-            &self.buffers[scales],
-            &self.buffers[0],
-        )?;
-        self.steps.push(Step {
-            pipe: dummy,
-            batch_pipe: None,
-            tiled: None,
-            q4ku: Some(pipes),
-            bf16_nax: None,
-            fused_ffn_prefill: None,
-            attn_fast: None,
-            params: q4ku::matmul_params_narrow(k, m_weight, m_out, x_off, n_fixed, self.storage_rows, ep),
-            op: 21,
-            barrier,
-        });
-        Ok(())
-    }
     fn add_fused_ffn_gate_up_quant(
         &mut self,
         w_gate: usize,
@@ -1650,7 +1601,7 @@ pub struct Glimmer {
     batch_head: Option<BatchHead>,
     batch_lm_head: Option<Vec<Step>>,
     batch_meta_buf: Option<usize>,
-    batch_draft_cmds: std::collections::HashMap<(u32, u32, bool), RecordedCmd>,
+    batch_draft_cmds: std::collections::HashMap<(u32, u32), RecordedCmd>,
     batch_verify_cmds: std::collections::HashMap<(u32, u32, u8), RecordedCmd>,
     batch_compact_cmds: [Option<RecordedCmd>; 4],
     n_slots: usize,
@@ -1792,6 +1743,8 @@ impl Glimmer {
         let batch_ctx = batch::choose_batch_ctx(g, gpu, ctx, chunk, draft_bytes, kv_q8, target_q4ku_hint, slots)?;
         let swa_ring = ctx.min(window + chunk);
         let kv_paged = !kv_q8
+            && attn_nax::attn_nax_enabled(gpu)
+            && heads / kv == 16
             && ctx.is_multiple_of(32)
             && swa_ring.is_multiple_of(32)
             && batch_ctx.is_multiple_of(32);

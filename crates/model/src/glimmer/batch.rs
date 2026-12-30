@@ -769,9 +769,8 @@ impl Glimmer {
         gpu.write_buf(&self.buffers[1], bytemuck::cast_slice(&draft_inputs))?;
 
         let (ppr, gate_buf, pairs_buf) = {
-            let use_narrow = self.draft.as_ref().unwrap().use_narrow_for(toks);
             let d_num_tiles = d_tiles.len() as u32;
-            let d_key = (total_draft_rows as u32, d_num_tiles, use_narrow);
+            let d_key = (total_draft_rows as u32, d_num_tiles);
             if !self.batch_draft_cmds.contains_key(&d_key) {
                 let d = self.draft.as_ref().unwrap();
                 let d_proj = Projection::for_rows(total_draft_rows as u32);
@@ -789,11 +788,11 @@ impl Glimmer {
                 for s in d.output_slice() {
                     items.push(s.item_with_projection(total_draft_rows as u32, d_proj));
                 }
-                for s in d.propose_head_batch_slice(use_narrow) {
+                for s in d.propose_head_batch_slice() {
                     items.push(s.item_with_projection(total_draft_rows as u32, d_proj));
                 }
                 items.push(
-                    d.shortlist_step_batch_ref(use_narrow)
+                    d.shortlist_step_batch_ref()
                         .item_with_projection(total_draft_rows as u32, d_proj),
                 );
                 let rec = gpu.record_items(&items)?;
@@ -801,7 +800,7 @@ impl Glimmer {
             }
             gpu.submit_recorded(self.batch_draft_cmds.get(&d_key).unwrap())?;
             let d = self.draft.as_ref().unwrap();
-            (d.pairs_per_row_for(use_narrow), d.gate_buf(), d.pairs_buf())
+            (d.pairs_per_row(), d.gate_buf(), d.pairs_buf())
         };
 
         let mut all_gates = vec![0f32; total_draft_rows * RANK];
@@ -834,7 +833,7 @@ impl Glimmer {
             ensure!(tr.tokens.len() == tree_size, "unexpected batch tree size {}", tr.tokens.len());
         }
 
-        // 3. Single batched Target tree verify + verify head + batched Draft KV encode (`B * tree_size <= 32`).
+        // 3. Single batched Target tree verify + verify head + batched Draft KV encode (`B * tree_size <= 48`).
         let mut all_ver_toks = Vec::with_capacity(total_ver_rows);
         let mut v_rows = Vec::with_capacity(total_ver_rows);
         let mut v_ancs = Vec::with_capacity(total_ver_rows);

@@ -137,11 +137,8 @@ pub fn check_available() -> Result<()> {
 pub struct AneSurface {
     raw_surface: *mut c_void,
     pub buf: Buf,
-    pub rows: u32,
-    pub width: u32,
     pub element: Element,
     pub stride_bytes: u32,
-    pub alloc_bytes: u64,
 }
 
 unsafe impl Send for AneSurface {}
@@ -185,11 +182,8 @@ impl AneSurface {
         Ok(Self {
             raw_surface,
             buf,
-            rows,
-            width,
             element,
             stride_bytes,
-            alloc_bytes,
         })
     }
 

@@ -1,7 +1,7 @@
 //! Apple Neural Engine (ANE) FFN channel split for Muse Glimmer 1.5 prefill on Apple Silicon.
 //!
 //! Splits Glimmer's `19,968`-channel SwiGLU FFN (`hidden = 6,656`) into GPU (`0..gpu_channels`)
-//! and ANE (`gpu_channels..19,968`, default `5,632 = 11 × 512` = `28.2%`) during `N = 1024`
+//! and ANE (`gpu_channels..19,968`, default `6,144 = 12 × 512` = `30.8%`) during `N = 1024`
 //! prefill chunks, overlapping ANE execution with GPU FFN + next-layer weight staging via
 //! `MTLSharedEvent` and zero-copy `IOSurface` buffers.
 //!

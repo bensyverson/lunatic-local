@@ -270,6 +270,8 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                     );
                     let slots_ok = if is_cuda_hw {
                         (1..=64).contains(&opts.slots)
+                    } else if target_id == "apple-silicon" {
+                        (1..=4).contains(&opts.slots)
                     } else {
                         opts.slots == 1
                     };
@@ -500,7 +502,7 @@ fn build_hint(
     }
     if model.arch == "muse-glimmer" {
         if target_id == "apple-silicon" && model.supports_vision_on(target_id) {
-            parts.push("single slot; Metal mmproj vision (50L ViT, lazy ~1.6 GiB Q8_0 + ~1.45 GiB scratch on first image); excludes optional DFlash-2 (~1.88 GiB)".into());
+            parts.push("1..4 slots (M5+ NAX); Metal mmproj vision (50L ViT, lazy ~1.6 GiB Q8_0 + ~1.45 GiB scratch on first image); excludes optional DFlash-2 (~1.88 GiB)".into());
         } else if target_id == "intel-arc" && model.supports_vision_on(target_id) {
             parts.push("single slot; Vulkan mmproj vision on Intel Arc XMX (50L ViT, ~1.6 GiB Q8_0 resident from startup, XMX coopmat windowed attention, ~1.3 s ViT encode per 640x488 image; trunk stays K-quant GGUF); excludes optional DFlash-2 (~1.88 GiB)".into());
         } else if model.supports_vision_on(target_id) && tp == 1 && !target_id.starts_with("amd-rdna") {
@@ -2086,11 +2088,13 @@ mod tests {
                 .status
                 .runnable()
         );
-        // Slots > 64 and non-CUDA multi-slot (Apple Silicon Metal) remain rejected:
+        // Slots > 64 on CUDA and slots > 4 on Apple Silicon Metal are rejected (1..=4 allowed on Metal):
         let over_slots = ProbeOptions { slots: 65, ..opts };
         assert!(!evaluate_fit(&host, &over_slots).iter().any(|e| e.model.arch == "muse-glimmer"));
         let mac = mock_mac(128.0, 107.5);
-        assert!(!evaluate_fit(&mac, &multi_slot).iter().any(|e| e.model.arch == "muse-glimmer"));
+        assert!(evaluate_fit(&mac, &multi_slot).iter().any(|e| e.model.arch == "muse-glimmer"));
+        let mac_over = ProbeOptions { slots: 5, ..opts };
+        assert!(!evaluate_fit(&mac, &mac_over).iter().any(|e| e.model.arch == "muse-glimmer"));
 
         // Qwen4-35B-A3B Q8_0 (~36.2 GiB trunk) fits on 2x RTX 3090 (TP=2) and scales to 4x RTX 3090 (--tp 4)
         // or fits directly at TP=4 on 4x 16 GiB cards.

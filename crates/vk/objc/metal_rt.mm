@@ -1622,6 +1622,10 @@ static int execute_step_spans_locked(
             [cb useResidencySet:dev->residency_set];
         }
     }
+    if (dev->pending_io_event && dev->pending_io_ticket > 0) {
+        [cb encodeWaitForEvent:dev->pending_io_event value:dev->pending_io_ticket];
+        dev->pending_io_ticket = 0;
+    }
     encode_mtl3_spans_locked(dev, cb, spans, n_spans);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     double t0 = now_secs();

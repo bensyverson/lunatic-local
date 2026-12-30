@@ -157,6 +157,11 @@ pub(super) fn bf16_matmul_item<'a>(
     m: u32,
     barrier: bool,
 ) -> Item<'a> {
+    assert!(
+        m.is_multiple_of(32) && params[0].is_multiple_of(32),
+        "bf16_matmul_item requires 32-aligned M ({m}) and K ({})",
+        params[0]
+    );
     let gx = m / 32;
     if n_rows <= 16 {
         Item::Dispatch2(pipe16, bytemuck::cast_slice(params), gx, n_rows.div_ceil(16), barrier)
@@ -329,26 +334,6 @@ pub(super) fn matmul_params(
     [k, m, x_off, n_fixed, storage_rows, 0, sc, cp]
 }
 
-pub(super) fn matmul_params_narrow(
-    k: u32,
-    m_weight: u32,
-    m_out: u32,
-    x_off: u32,
-    n_fixed: u32,
-    storage_rows: u32,
-    ep: Epilogue,
-) -> [u32; 8] {
-    debug_assert!(
-        m_out.is_multiple_of(64)
-            && m_out <= m_weight
-            && (m_out == m_weight || m_out <= 0xFFFF)
-            && use_unsplit_decode(k, m_weight)
-    );
-    let (sc, cp) = ep.scale_cap();
-    let m_src = if m_out == m_weight { 0 } else { m_out };
-    [k, m_weight, x_off, n_fixed, storage_rows, m_src, sc, cp]
-}
-
 #[cfg(target_os = "macos")]
 pub(super) fn matmul_params_sliced(
     k_weight: u32,
@@ -454,21 +439,15 @@ pub(super) fn matmul_item<'a>(
 ) -> Item<'a> {
     // `params[5]` encoding contract:
     // - `0`: standard full `m` output (`matmul_params`).
-    // - `params[5] <= 0xFFFF`: narrow output row count (`matmul_params_narrow`, high 16 bits == 0).
     // - `params[5] >> 16 != 0`: either sliced `k_act` (`matmul_params_sliced`, `m_out` passed separately)
     //   or fused QKV+Gate `(kd << 16) | qd` (`qkvg_params`, where `kd >= 64` guarantees high bits != 0).
-    let m_out = if params[5] != 0 && (params[5] >> 16) == 0 {
-        params[5]
-    } else {
-        m
-    };
-    let gx_dec = if use_unsplit_decode(k, m) { m_out / 64 } else { m_out / 32 };
+    let gx_dec = if use_unsplit_decode(k, m) { m / 64 } else { m / 32 };
     if n_rows <= 16 {
         Item::Dispatch2(&pipes[0], bytemuck::cast_slice(params), gx_dec, n_rows.div_ceil(16), barrier)
     } else if n_rows <= 32 || force_op2 {
         Item::Dispatch2(&pipes[1], bytemuck::cast_slice(params), gx_dec, n_rows.div_ceil(32), barrier)
     } else {
-        Item::Dispatch2(&pipes[2], bytemuck::cast_slice(params), m_out / 64, n_rows.div_ceil(64), barrier)
+        Item::Dispatch2(&pipes[2], bytemuck::cast_slice(params), m / 64, n_rows.div_ceil(64), barrier)
     }
 }
 
@@ -516,6 +495,13 @@ pub(super) fn block_is_uniform(blk: &[u8]) -> bool {
         if s != sc0 || m != mn0 {
             return false;
         }
+    }
+    let d = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+    let dmin = half::f16::from_le_bytes([blk[2], blk[3]]).to_f32();
+    if (d.is_finite() && !half::f16::from_f32(d * sc0 as f32).is_finite())
+        || (dmin.is_finite() && !half::f16::from_f32(-dmin * mn0 as f32).is_finite())
+    {
+        return false;
     }
     true
 }

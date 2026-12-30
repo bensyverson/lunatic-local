@@ -917,12 +917,7 @@ kernel void main0(
         kv_end = slot_pos + tg_tok_end;
     }
 
-#if KV_PAGED
-    uint kv_begin_loop = kv_begin & ~31u;
-#else
-    uint kv_begin_loop = kv_begin;
-#endif
-    uint total_hist = (kv_end > kv_begin_loop) ? (kv_end - kv_begin_loop) : 0u;
+    uint total_hist = (kv_end > kv_begin) ? (kv_end - kv_begin) : 0u;
     uint total_blocks = (total_hist + 31u) >> 5u;
     uint blocks_per_split = (total_blocks + ATTN_SPLITS - 1u) / ATTN_SPLITS;
     uint b_start = split * blocks_per_split;
@@ -1693,13 +1688,9 @@ kernel void main0(
 
     uint pos0 = is_tree ? row_pos_at(tg_tok0) : (slot_pos + tg_tok0);
     uint pos1 = (tile_n > 1u) ? (is_tree ? row_pos_at(tg_tok0 + 1u) : (slot_pos + tg_tok0 + 1u)) : pos0;
-#if ATTN_LOCAL
-    uint begin0 = attn_window_begin(pos0, p.window);
-    uint begin1 = (tile_n > 1u) ? attn_window_begin(pos1, p.window) : begin0;
-#else
+    // ATTN_OP == 3 is only compiled for Global (non-local) paged FP16 layers.
     const uint begin0 = 0u;
     const uint begin1 = 0u;
-#endif
     uint anc0 = is_tree ? row_anc_at(tg_tok0) : 0u;
     uint anc1 = (is_tree && tile_n > 1u) ? row_anc_at(tg_tok0 + 1u) : 0u;
 
@@ -1738,7 +1729,6 @@ kernel void main0(
     uint plain_begin = max(full_page_begin, (max_begin + 31u) >> 5u);
     uint min_end_excl = is_tree ? slot_pos : (slot_pos + tg_tok0 + 1u);
     uint plain_end = min(full_page_end, min_end_excl >> 5u);
-    uint ring_pages = p.ring >> 5u;
     uint kv_base_pages = kv_base >> 5u;
 
     threadgroup half q_smem[32][128];
@@ -1782,11 +1772,7 @@ kernel void main0(
 
     auto q_tile_t = tensor(&q_smem[0][0], extents<int, 128, 32>(), array<int, 2>{1, 128});
     auto phys_page = [&](uint pg) __attribute__((always_inline)) {
-#if ATTN_LOCAL
-        return kv_base_pages + ((p.window != 0u) ? (pg % ring_pages) : pg);
-#else
         return kv_base_pages + pg;
-#endif
     };
     auto make_k_dev = [&](uint ppage) __attribute__((always_inline)) {
         device half *kp = cache_h + (ulong(ppage) * ulong(kv_heads) + ulong(kvh)) * 8192u;
@@ -1815,20 +1801,13 @@ kernel void main0(
     bool raise = true;
     bool can_retry = true;
     for (uint first = sp_first; first < sp_end; ) {
-        if (!raise && can_retry && first >= plain_begin && sp_plain_end >= first + 4u && (!ATTN_LOCAL || ring_pages >= 4u)) {
-#if ATTN_LOCAL
-            uint pp0 = (p.window != 0u) ? (first % ring_pages) : first;
-#else
+        if (!raise && can_retry && first >= plain_begin && sp_plain_end >= first + 4u) {
             uint pp0 = first;
-#endif
             float m_reg[4];
             #pragma unroll
             for (uint r = 0u; r < 4u; ++r) m_reg[r] = row_m[lane_y + r * 8u];
             do {
                 uint pg_k = pp0 + uint(sg);
-#if ATTN_LOCAL
-                if (p.window != 0u && pg_k >= ring_pages) pg_k -= ring_pages;
-#endif
                 auto k_dev = make_k_dev(kv_base_pages + pg_k);
                 {
                     auto scores = op_qk.template get_destination_cooperative_tensor<decltype(q_tile_t), KDev, float>();
@@ -1866,9 +1845,6 @@ kernel void main0(
                 #pragma clang loop unroll(disable)
                 for (uint pi = 0u; pi < 4u; ++pi) {
                     uint pg_v = pp0 + pi;
-#if ATTN_LOCAL
-                    if (p.window != 0u && pg_v >= ring_pages) pg_v -= ring_pages;
-#endif
                     auto pt = make_p_tile(pi);
                     auto vd = make_v_dev(kv_base_pages + pg_v);
                     op_pv.run(pt, vd, acc);
@@ -1876,9 +1852,6 @@ kernel void main0(
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 first += 4u;
                 pp0 += 4u;
-#if ATTN_LOCAL
-                if (p.window != 0u && pp0 >= ring_pages) pp0 -= ring_pages;
-#endif
             } while (sp_plain_end >= first + 4u);
             continue;
         }

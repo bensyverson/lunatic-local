@@ -702,6 +702,7 @@ extern "C" int lane_handoff_enqueue(
     }
     auto st = h->state;
     uint64_t job_id = 0;
+    LmtlEvent* ev = nullptr;
     {
         std::lock_guard<std::mutex> lk(st->mu);
         st->next_val = std::max(st->next_val, std::max(wait_val, signal_val));
@@ -711,6 +712,7 @@ extern "C" int lane_handoff_enqueue(
             set_err(err_out, err_cap, st->reason.c_str());
             return -1;
         }
+        ev = st->event;
         st->jobs.emplace(job_id, HandoffJob{HandoffPhase::Queued});
         st->outstanding.insert(job_id);
     }
@@ -719,7 +721,7 @@ extern "C" int lane_handoff_enqueue(
     @autoreleasepool {
         try {
             @try {
-                id native_ev = (__bridge id)lmtl_event_native(st->event);
+                id native_ev = (__bridge id)lmtl_event_native(ev);
                 if (!native_ev || ![native_ev respondsToSelector:NSSelectorFromString(@"eventPort")]) {
                     throw std::runtime_error("MTLSharedEvent lacks eventPort (Metal validation layer active?)");
                 }
