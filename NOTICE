@@ -107,6 +107,17 @@ Engine (ANE) Hadamard-rotated FFN channel-split, MIL program generation, and
   runtime/metal/AneProgram.mm
   runtime/metal/AneHandoff.mm
 
+crates/vk/{objc/metal_rt.{h,mm},src/metal.rs}, crates/model/src/spec_gpu.{rs,metal},
+crates/model/src/qwen4_decode_ahead.{rs,metal}, and the `DecodeAhead` speculative
+pipelines in crates/model/src/{glimmer/{dflash,batch}.rs,qwen4_{gpu,lanes}.rs}
+adapt multi-ticket chained async command submission (`submitCommandPartsAsync`),
+device-side Gumbel-Max tree verification, and chained `DecodeAhead` speculative
+tail execution (`encodeVerifyCommit`, `encodeDraftAhead`, `continuesDraftAhead`)
+from Splash 1.9.3 (Apache-2.0). Source files:
+  runtime/metal/MetalBackend.mm
+  runtime/metal/kernels/decode/sampling.metal
+  runtime/model/Runtime.cpp
+
 --------------------------------------------------------------------------------
 llama.cpp / ggml (https://github.com/ggml-org/llama.cpp)
 
