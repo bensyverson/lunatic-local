@@ -92,7 +92,7 @@ inline float4 ane_q4ku_load4(device const uchar *w_all, uint k_total, uint m_tot
 // ============================================================================
 // ANE_OP == 0: Rotate FP32 activations [rows, hidden] (128-elem Hadamard) -> int8 codes + half token_scale.
 // Grid: (rows, 1), threads = simd_groups * 32 (for hidden=6656: 13 SGs = 416 threads, 4 blocks/SG).
-// Params: u0 = hidden.
+// Params: u0 = hidden, u1 = row_offset (0 for step 0, step_rows for step 1 in 2-step chunk=2048).
 // ============================================================================
 #if ANE_OP == 0
 kernel void main0(device const float *input [[buffer(0)]],
@@ -106,12 +106,13 @@ kernel void main0(device const float *input [[buffer(0)]],
                   uint n_sg [[simdgroups_per_threadgroup]]) {
     threadgroup float peaks[32];
     uint hidden = p.u0;
+    uint row_off = p.u1;
     uint blocks = hidden / ANE_ROT_UNIT / n_sg;
     float val[8][1][4];
     float peak = 0.0f;
     for (uint b = 0u; b < blocks; ++b) {
-        ulong origin = ulong(row) * ulong(hidden) + ulong((sg * blocks + b) * ANE_ROT_UNIT + lane * 4u);
-        float4 v = *reinterpret_cast<device const float4 *>(input + origin);
+        ulong src_origin = ulong(row_off + row) * ulong(hidden) + ulong((sg * blocks + b) * ANE_ROT_UNIT + lane * 4u);
+        float4 v = *reinterpret_cast<device const float4 *>(input + src_origin);
         val[b][0][0] = v.x; val[b][0][1] = v.y; val[b][0][2] = v.z; val[b][0][3] = v.w;
         ane_rotate_block<1>(val[b], lane, sign);
         peak = max(peak, max(max(fabs(val[b][0][0]), fabs(val[b][0][1])),
@@ -267,7 +268,7 @@ kernel void main0(device const uchar *w_all [[buffer(0)]],
 // ANE_OP == 4: Join ANE partial [hidden+1, stride] FP16 into GPU FP32 output [rows, hidden].
 // Checks exponent bits of every half for Inf/NaN -> sets atomic status=1 on non-finite.
 // Grid: (ceil(rows/32), hidden/32), threads = 256 (32 x 8).
-// Params: u0 = hidden, u1 = stride_halves, u2 = rows.
+// Params: u0 = hidden, u1 = stride_halves, u2 = rows, u3 = row_offset.
 // ============================================================================
 #elif ANE_OP == 4
 inline bool ane_not_finite(half v) { return (as_type<ushort>(v) & 0x7c00u) == 0x7c00u; }
@@ -288,6 +289,7 @@ kernel void main0(device float *output [[buffer(0)]],
     uint hidden = p.u0;
     uint stride = p.u1;
     uint rows = p.u2;
+    uint row_off = p.u3;
     uint token = row0 + px;
     bool in_rows = (token < rows);
     bool finite = true;
@@ -309,7 +311,7 @@ kernel void main0(device float *output [[buffer(0)]],
     for (uint j = py; j < ANE_TILE; j += ANE_TILE_ROWS) {
         uint r = row0 + j;
         if (r >= rows) continue;
-        ulong idx = ulong(r) * ulong(hidden) + ulong(ch0 + px);
+        ulong idx = ulong(row_off + r) * ulong(hidden) + ulong(ch0 + px);
         output[idx] += staged[px][j] * scale[j];
     }
 }

@@ -202,6 +202,77 @@ pub fn target_distribution_from_sorted_top(
     finalize_top_k(&sorted_top[..valid_end], cfg)
 }
 
+/// Deterministic per-(key, token) Exp(1) draw using SplitMix64 mixing (matches Splash's
+/// `noise_exponential` design: full 64-bit avalanche, strictly positive in `(0, 1]`).
+#[inline]
+pub fn gumbel_exp(key: u64, token: u32) -> f64 {
+    let mut z = key ^ u64::from(token).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let u = (((z >> 11) as f64) + 0.5) / ((1u64 << 53) as f64);
+    -u.ln()
+}
+
+/// Exact Gumbel-Max categorical draw from `(ids, probs)` with deterministic per-token key:
+/// `argmax_i (probs[i] / gumbel_exp(key, ids[i]))`, breaking ties by lowest token id.
+#[inline]
+fn draw_gumbel_from_probs(ids: &[u32], probs: &[f32], key: u64) -> u32 {
+    let mut best_score = f64::NEG_INFINITY;
+    let mut best_id = ids[0];
+    for (&id, &p) in ids.iter().zip(probs) {
+        if !(p > 0.0) {
+            continue;
+        }
+        let sc = f64::from(p) / gumbel_exp(key, id);
+        if sc > best_score || (sc == best_score && id < best_id) {
+            best_score = sc;
+            best_id = id;
+        }
+    }
+    best_id
+}
+
+/// Exact Gumbel-Max sample from pre-sorted top-K `(logit, token_id)` pairs using `key`.
+/// Bit-for-bit identical to `sample_gumbel` when `sorted_top` holds at least `min(top_k, MAX_K)`
+/// top entries, and couples cleanly with Gumbel-perturbed speculative draft trees.
+pub fn sample_gumbel_with_key(sorted_top: &[(f32, u32)], cfg: &SampleCfg, key: u64) -> u32 {
+    if cfg.temp <= 0.0 {
+        return sorted_top
+            .first()
+            .filter(|&&(v, id)| v.is_finite() && id != u32::MAX)
+            .map_or(0, |&(_, id)| id);
+    }
+    let (ids, probs) = target_distribution_from_sorted_top(sorted_top, cfg);
+    if ids.is_empty() {
+        return 0;
+    }
+    draw_gumbel_from_probs(&ids, &probs, key)
+}
+
+/// Exact Gumbel-Max sample from pre-sorted top-K `(logit, token_id)` pairs, advancing `rng` once.
+pub fn sample_gumbel_from_top_k(sorted_top: &[(f32, u32)], cfg: &SampleCfg, rng: &mut Rng) -> u32 {
+    if cfg.temp <= 0.0 {
+        return sample_gumbel_with_key(sorted_top, cfg, 0);
+    }
+    let key = rng.next_u64();
+    sample_gumbel_with_key(sorted_top, cfg, key)
+}
+
+/// Exact Gumbel-Max sample from full vocabulary `logits`, advancing `rng` once.
+/// Bit-for-bit identical to `sample_gumbel_from_top_k` on the exact same distribution.
+pub fn sample_gumbel(logits: &[f32], cfg: &SampleCfg, rng: &mut Rng) -> u32 {
+    if cfg.temp <= 0.0 {
+        return argmax(logits);
+    }
+    let (ids, probs) = target_distribution(logits, cfg);
+    if ids.is_empty() {
+        return 0;
+    }
+    let key = rng.next_u64();
+    draw_gumbel_from_probs(&ids, &probs, key)
+}
+
 /// Sample one token from pre-sorted top-K `(logit, token_id)` pairs (e.g. extracted on GPU).
 /// Bit-for-bit and RNG-for-RNG identical to `sample()`.
 pub fn sample_from_top_k(sorted_top: &[(f32, u32)], cfg: &SampleCfg, rng: &mut Rng) -> u32 {
@@ -2742,5 +2813,64 @@ mod tests {
         pp.record(t1);
         let t2 = sample_penalized(&logits, &cfg, &mut rng, &pp);
         assert_eq!(t2, 1);
+    }
+
+    #[test]
+    fn sample_gumbel_matches_distribution_and_top_k_exact() {
+        let mut logits = vec![-10.0f32; 256];
+        for (i, v) in logits.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.27).sin() * 3.5;
+        }
+        logits[5] = 4.2;
+        logits[19] = 4.2;
+        logits[77] = f32::NAN;
+
+        let mut sorted: Vec<(f32, u32)> = logits
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.is_finite())
+            .map(|(i, &v)| (v, i as u32))
+            .collect();
+        sorted.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        sorted.truncate(MAX_K);
+
+        let cfgs = [
+            SampleCfg { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 },
+            SampleCfg { temp: 1.0, top_k: 64, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 },
+            SampleCfg { temp: 0.7, top_k: 16, top_p: 0.85, min_p: 0.05, presence_penalty: 0.0 },
+        ];
+        for cfg in &cfgs {
+            let mut rng_a = Rng::new(0xCAFE_BABE);
+            let mut rng_b = Rng::new(0xCAFE_BABE);
+            for _ in 0..64 {
+                let ta = sample_gumbel(&logits, cfg, &mut rng_a);
+                let tb = sample_gumbel_from_top_k(&sorted, cfg, &mut rng_b);
+                assert_eq!(ta, tb, "gumbel full vs top_k mismatch for cfg={cfg:?}");
+                assert_eq!(rng_a.0, rng_b.0, "gumbel RNG drift for cfg={cfg:?}");
+            }
+        }
+
+        // Exact categorical distribution check over 120k trials (total variation < 0.008).
+        let small = [2.4f32, 2.0, 1.4, 0.7, -0.3, -1.2];
+        let cfg = SampleCfg { temp: 1.0, top_k: 64, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 };
+        let (ids, probs) = target_distribution(&small, &cfg);
+        let mut counts = vec![0usize; small.len()];
+        let trials = 120_000usize;
+        let mut rng = Rng::new(1234567);
+        for _ in 0..trials {
+            let t = sample_gumbel(&small, &cfg, &mut rng) as usize;
+            counts[t] += 1;
+        }
+        let mut expected = vec![0.0f64; small.len()];
+        for (&id, &p) in ids.iter().zip(&probs) {
+            expected[id as usize] = f64::from(p);
+        }
+        let tv: f64 = counts
+            .iter()
+            .zip(&expected)
+            .map(|(&c, &e)| ((c as f64 / trials as f64) - e).abs())
+            .sum::<f64>()
+            * 0.5;
+        assert!(tv < 0.008, "Gumbel-Max TV distance {tv:.5} exceeded 0.008 (counts={counts:?}, expected={expected:?})");
     }
 }

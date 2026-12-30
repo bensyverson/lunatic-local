@@ -67,9 +67,16 @@ pub fn kv_q8_enabled() -> bool {
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
-fn kv_bytes_for(ctx: u32, chunk: u32, kv_q8: bool) -> u64 {
-    let per_head = if kv_q8 { 272u64 } else { 512u64 };
-    (13 * u64::from(ctx) + 39 * u64::from(ctx.min(WINDOW + chunk))) * 2 * per_head
+pub(super) fn kv_row_bytes(kv_q8: bool, kv_paged: bool) -> u64 {
+    if kv_q8 {
+        if kv_paged { 2 * 65 * 4 } else { 2 * 68 * 4 }
+    } else {
+        2 * 128 * 4
+    }
+}
+
+fn kv_bytes_for(ctx: u32, chunk: u32, kv_q8: bool, kv_paged: bool) -> u64 {
+    (13 * u64::from(ctx) + 39 * u64::from(ctx.min(WINDOW + chunk))) * kv_row_bytes(kv_q8, kv_paged)
 }
 
 fn clamp_chunk_override(parsed: u32, ctx: u32, slots: usize) -> Option<u32> {
@@ -148,14 +155,17 @@ fn choose_chunk(
     } else {
         g.primary_mapping().0.len() as u64 + draft_bytes
     };
-    let row_b: u64 = if kv_q8 { 2 * 68 * 4 } else { 2 * 128 * 4 };
+    let nax_ok = attn_nax::attn_nax_enabled(gpu);
     let candidates: &[u32] = if q4ku { &[1024, 512, 256, CHUNK] } else { &[MAX_CHUNK, CHUNK] };
     for &c in candidates {
         if c > ctx && c > CHUNK {
             continue;
         }
-        let swa_ring = u64::from(ctx.min(WINDOW + c));
-        let mut kv = kv_bytes_for(ctx, c, kv_q8);
+        let swa_ring = ctx.min(WINDOW + c);
+        let paged = (!kv_q8 || nax_ok) && ctx.is_multiple_of(32) && swa_ring.is_multiple_of(32);
+        let row_b = kv_row_bytes(kv_q8, paged);
+        let swa_ring = u64::from(swa_ring);
+        let mut kv = kv_bytes_for(ctx, c, kv_q8, paged);
         if slots > 1 {
             let extra = (slots - 1) as u64;
             let min_extra_glob = u64::from(ctx.min(4096));
@@ -227,7 +237,7 @@ pub fn device(g: &Gguf, ctx: u32) -> Result<Gpu> {
 fn device_for(g: &Gguf, ctx: u32, draft_bytes: u64) -> Result<Gpu> {
     let gpu = Gpu::new()?;
     let budget = gpu.device_local_heap_bytes();
-    let kv = kv_bytes_for(ctx, CHUNK, kv_q8_enabled());
+    let kv = kv_bytes_for(ctx, CHUNK, kv_q8_enabled(), false);
     let weights = g.primary_mapping().0.len() as u64 + draft_bytes;
     if weights + kv + (128 << 20) <= budget || std::env::var("LUNATIC_METAL4").as_deref() == Ok("1")
     {
@@ -693,7 +703,7 @@ fn pipeline_with_kv_opts(
         ""
     };
     let q8 = u32::from(kv_q8);
-    let pg = u32::from(kv_paged && !kv_q8);
+    let pg = u32::from(kv_paged);
     let threads = [
         if matches!(ty, 8 | 11 | 12 | 16..=18 | 21..=22) {
             64
@@ -1596,6 +1606,25 @@ enum BatchHead {
     Q4ku(Pipe, [Pipe; 3], Buf),
 }
 
+#[cfg(target_os = "macos")]
+struct TwoChunkLayerPipes {
+    rope_kv_b: Pipe,
+    attn_b: Pipe,
+    post_attn_b: Pipe,
+    ffn_down_a: Pipe,
+    ffn_down_b: Pipe,
+    post_ffn_a: Pipe,
+    post_ffn_b: Pipe,
+}
+
+#[cfg(target_os = "macos")]
+struct TwoChunkPipes {
+    pre_norm_b: Pipe,
+    layers: Vec<TwoChunkLayerPipes>,
+    taps_idx: Option<usize>,
+    taps_b: Option<Buf>,
+}
+
 pub struct Glimmer {
     decode: Vec<RecordedCmd>,
     decode_long: Option<RecordedCmd>,
@@ -1604,6 +1633,8 @@ pub struct Glimmer {
     prefill_chunk_nodraft: Option<RecordedCmd>,
     #[cfg(target_os = "macos")]
     ane_ffn: Option<ane_ffn::AneFfnSplit>,
+    #[cfg(target_os = "macos")]
+    two_chunk: Option<TwoChunkPipes>,
     verify_cmds: Option<[RecordedCmd; 4]>,
     verify_cmds_32: Option<[RecordedCmd; 2]>,
     burst_verify: Option<(Vec<Step>, Step, usize)>,
@@ -1645,6 +1676,9 @@ pub struct Glimmer {
     batch_ctx: u32,
     target_kv_specs: Vec<(usize, bool, usize)>, // (buf_idx, is_local_swa, row_bytes)
     compact_kv_pipes: Vec<(Pipe, [u32; 8], u32, bool)>, // (OP 19 pipe, params, gx, is_local) for all target+draft KV rings
+    compact_frame_buf: Option<Buf>,
+    compact_kv_cmd: Option<RecordedCmd>,
+    mask_emb_row: Vec<f32>,
     cached_plain: Option<(usize, bool, bool, std::time::Duration)>, // (pos, sampled, split_kv, duration)
     history: Vec<u32>,
     // Earliest live local KV entry. A rewind cannot resurrect evicted keys.
@@ -1653,6 +1687,8 @@ pub struct Glimmer {
     bank_cache: GlimmerHistoryCache,
     active_bank: Option<usize>,
     governor: SpecGovernor,
+    verify_budget: crate::qwen4_spec::VerifyBudget,
+    lookup_acceptance: crate::qwen4_spec::LookupAcceptance,
 }
 
 impl Glimmer {
@@ -1790,8 +1826,7 @@ impl Glimmer {
         )?;
         let batch_ctx = batch::choose_batch_ctx(g, gpu, ctx, chunk, draft_bytes, kv_q8, target_q4ku_hint, slots)?;
         let swa_ring = ctx.min(window + chunk);
-        let kv_paged = !kv_q8
-            && attn_nax::attn_nax_enabled(gpu)
+        let kv_paged = attn_nax::attn_nax_enabled(gpu)
             && heads / kv == 16
             && ctx.is_multiple_of(32)
             && swa_ring.is_multiple_of(32)
@@ -1953,6 +1988,7 @@ impl Glimmer {
             (Some(p.alloc(ff * chunk)?), Some(p.alloc(ff * chunk)?))
         };
         let mut target_kv_specs = Vec::with_capacity(layers as usize);
+        let blk0_attn_norm_id = p.weight("blk.0.attn_norm.weight", &[h as u64])?.0;
         p.norm("blk.0.attn_norm.weight", x, norm, h, eps, false)?;
         if all_trunk_q4ku {
             p.add_quant_act(norm, h, 0, 0, true)?;
@@ -1960,6 +1996,11 @@ impl Glimmer {
         let pre_step = std::mem::take(&mut p.steps);
         let pre_steps = pre_step.len();
         let mut ffn_weight_ids: Vec<(usize, (usize, usize, usize))> = Vec::with_capacity(layers as usize);
+        // Per-layer buffer IDs for zero-copy 2-chunk interleaved ANE prefill:
+        // (cache, local, qw, kw, w_post_attn, w_ffn_norm, w_post_ffn, w_next_or_out_norm).
+        #[cfg(target_os = "macos")]
+        let mut tc_layer_ids: Vec<(usize, bool, usize, usize, usize, usize, usize, usize)> =
+            Vec::with_capacity(layers as usize);
         let mut blocks = Vec::with_capacity(layers as usize);
         for lw in &loaded_layers {
             let i = lw.i;
@@ -1968,7 +2009,11 @@ impl Glimmer {
             let win = if local { window } else { 0 };
             // Preserve the oldest key needed by the first query while writing a whole chunk.
             let ring = if local { ctx.min(window + chunk) } else { ctx };
-            let cache_words = if kv_q8 { kv * 68 } else { kv * 128 };
+            let cache_words = if kv_q8 {
+                if kv_paged { kv * 65 } else { kv * 68 }
+            } else {
+                kv * 128
+            };
             let alloc_rows = if local {
                 ring * slots as u32
             } else {
@@ -2013,6 +2058,19 @@ impl Glimmer {
                     true,
                 )?;
                 let tap = taps.zip(dflash::TAPS.iter().position(|&l| l == i + 1));
+                #[cfg(target_os = "macos")]
+                {
+                    let w_pa = p.weight(&name("post_attention_norm"), &[h as u64])?.0;
+                    let w_fn = p.weight(&name("ffn_norm"), &[h as u64])?.0;
+                    let w_pf = p.weight(&name("post_ffw_norm"), &[h as u64])?.0;
+                    let next_name = if i + 1 < layers as usize {
+                        format!("blk.{}.attn_norm.weight", i + 1)
+                    } else {
+                        "output_norm.weight".to_owned()
+                    };
+                    let w_nx = p.weight(&next_name, &[h as u64])?.0;
+                    tc_layer_ids.push((cache, local, lw.qw, lw.kw, w_pa, w_fn, w_pf, w_nx));
+                }
                 if i + 1 < layers as usize {
                     let next_norm = format!("blk.{}.attn_norm.weight", i + 1);
                     p.fused_norm_quant(
@@ -2278,6 +2336,183 @@ impl Glimmer {
         } else {
             None
         };
+        #[cfg(target_os = "macos")]
+        let two_chunk = if let Some(ref ane) = ane_ffn {
+            if attn_nax::attn_nax_enabled(gpu) && tc_layer_ids.len() == layers as usize {
+                let q8_c = p.q8_codes.unwrap();
+                let q8_s = p.q8_scales.unwrap();
+                let ffn_c = p.ffn_q8_codes.unwrap();
+                let ffn_s = p.ffn_q8_scales.unwrap();
+                let taps_b = if let Some(ti) = taps {
+                    Some(gpu.alloc(p.buffers[ti].size)?)
+                } else {
+                    None
+                };
+                let pre_norm_b = pipeline(
+                    gpu,
+                    1,
+                    0,
+                    &[&ane.x_save_b, &p.buffers[blk0_attn_norm_id], &p.buffers[norm], &ane.frame_b],
+                )?;
+                let mut tc_layers = Vec::with_capacity(layers as usize);
+                for (l_idx, &(cache, local, qw, kw, w_pa, w_fn, w_pf, w_nx)) in tc_layer_ids.iter().enumerate() {
+                    let (_, (_, _, wd)) = ffn_weight_ids[l_idx];
+                    let rope_kv_b = pipeline_with_kv_opts(
+                        gpu,
+                        2,
+                        0,
+                        &[
+                            &p.buffers[q],
+                            &p.buffers[k],
+                            &p.buffers[v],
+                            &p.buffers[qw],
+                            &p.buffers[kw],
+                            &p.buffers[cache],
+                            &p.buffers[rope_inv],
+                            &ane.frame_b,
+                        ],
+                        kv_q8,
+                        false,
+                        kv_paged,
+                    )?;
+                    let attn_b = attn_nax::TargetAttnNax::bind_prefill_fast(
+                        gpu,
+                        &p.buffers[q],
+                        &p.buffers[cache],
+                        &p.buffers[gate],
+                        &p.buffers[att],
+                        &ane.frame_b,
+                        kv_q8,
+                        kv_paged,
+                        local,
+                    )?;
+                    let post_attn_b = pipeline(
+                        gpu,
+                        24,
+                        0,
+                        &[
+                            &p.buffers[proj],
+                            &p.buffers[w_pa],
+                            &ane.x_save_b,
+                            &p.buffers[w_fn],
+                            &p.buffers[norm],
+                            &ane.x_save_b,
+                            &p.buffers[q8_c],
+                            &p.buffers[q8_s],
+                            &ane.frame_b,
+                        ],
+                    )?;
+                    let ffn_down_a = q4ku::bind_matmul_prefill_only(
+                        gpu,
+                        &p.buffers[wd],
+                        &p.buffers[ffn_c],
+                        &p.buffers[ffn_s],
+                        &ane.y_save_a,
+                        &ane.y_save_a,
+                        &p.buffers[0],
+                        q4ku::Epilogue::None,
+                    )?;
+                    let ffn_down_b = q4ku::bind_matmul_prefill_only(
+                        gpu,
+                        &p.buffers[wd],
+                        &p.buffers[ffn_c],
+                        &p.buffers[ffn_s],
+                        &ane.y_save_b,
+                        &ane.y_save_b,
+                        &ane.frame_b,
+                        q4ku::Epilogue::None,
+                    )?;
+                    let tap_buf_a = taps.map_or(&p.buffers[x], |ti| &p.buffers[ti]);
+                    let tap_buf_b = taps_b.as_ref().unwrap_or(&ane.x_save_b);
+                    let (post_ffn_a, post_ffn_b) = if l_idx + 1 < layers as usize {
+                        (
+                            pipeline(
+                                gpu,
+                                24,
+                                0,
+                                &[
+                                    &ane.y_save_a,
+                                    &p.buffers[w_pf],
+                                    &p.buffers[x],
+                                    &p.buffers[w_nx],
+                                    &p.buffers[norm],
+                                    tap_buf_a,
+                                    &p.buffers[q8_c],
+                                    &p.buffers[q8_s],
+                                    &p.buffers[0],
+                                ],
+                            )?,
+                            pipeline(
+                                gpu,
+                                24,
+                                0,
+                                &[
+                                    &ane.y_save_b,
+                                    &p.buffers[w_pf],
+                                    &ane.x_save_b,
+                                    &p.buffers[w_nx],
+                                    &p.buffers[norm],
+                                    tap_buf_b,
+                                    &p.buffers[q8_c],
+                                    &p.buffers[q8_s],
+                                    &ane.frame_b,
+                                ],
+                            )?,
+                        )
+                    } else {
+                        (
+                            pipeline(
+                                gpu,
+                                14,
+                                0,
+                                &[
+                                    &ane.y_save_a,
+                                    &p.buffers[w_pf],
+                                    &p.buffers[x],
+                                    &p.buffers[w_nx],
+                                    &p.buffers[norm],
+                                    &p.buffers[x],
+                                    &p.buffers[0],
+                                ],
+                            )?,
+                            pipeline(
+                                gpu,
+                                14,
+                                0,
+                                &[
+                                    &ane.y_save_b,
+                                    &p.buffers[w_pf],
+                                    &ane.x_save_b,
+                                    &p.buffers[w_nx],
+                                    &p.buffers[norm],
+                                    &ane.x_save_b,
+                                    &ane.frame_b,
+                                ],
+                            )?,
+                        )
+                    };
+                    tc_layers.push(TwoChunkLayerPipes {
+                        rope_kv_b,
+                        attn_b,
+                        post_attn_b,
+                        ffn_down_a,
+                        ffn_down_b,
+                        post_ffn_a,
+                        post_ffn_b,
+                    });
+                }
+                Some(TwoChunkPipes {
+                    pre_norm_b,
+                    layers: tc_layers,
+                    taps_idx: taps,
+                    taps_b,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let decode = p
             .steps
             .chunks(submission_steps)
@@ -2334,14 +2569,15 @@ impl Glimmer {
                     items.extend(d.tail(mode).map(|s| s.item(n)));
                     gpu.record_items(&items)
                 };
+                let sampled_mode = VerifyMode::sampled(kv_q8 && !kv_paged);
                 let cmds = [
                     rec(8, VerifyMode::Greedy)?,
                     rec(16, VerifyMode::Greedy)?,
-                    rec(8, VerifyMode::sampled(kv_q8))?,
-                    rec(16, VerifyMode::sampled(kv_q8))?,
+                    rec(8, sampled_mode)?,
+                    rec(16, sampled_mode)?,
                 ];
                 let cmds_32 = if TreeConfig::from_env().fixed_size == Some(32) && logits_rows >= 32 {
-                    Some([rec(32, VerifyMode::Greedy)?, rec(32, VerifyMode::sampled(kv_q8))?])
+                    Some([rec(32, VerifyMode::Greedy)?, rec(32, sampled_mode)?])
                 } else {
                     None
                 };
@@ -2375,7 +2611,12 @@ impl Glimmer {
             None
         };
         let mut compact_kv_pipes = Vec::new();
-        if draft.is_some() {
+        let compact_frame_buf = if draft.is_some() {
+            Some(gpu.alloc(1024)?)
+        } else {
+            None
+        };
+        if let Some(ref cfb) = compact_frame_buf {
             let draft_specs = draft.as_ref().map(|d| d.kv_specs()).unwrap_or(&[]);
             compact_kv_pipes.reserve(target_kv_specs.len() + draft_specs.len());
             for &(buf_idx, is_local, row_b) in &target_kv_specs {
@@ -2385,8 +2626,8 @@ impl Glimmer {
                     gpu,
                     19,
                     0,
-                    &[&p.buffers[buf_idx], &p.buffers[0]],
-                    false,
+                    &[&p.buffers[buf_idx], cfb],
+                    kv_q8,
                     false,
                     kv_paged,
                 )?;
@@ -2408,7 +2649,7 @@ impl Glimmer {
                     gpu,
                     19,
                     0,
-                    &[&p.buffers[buf_idx], &p.buffers[0]],
+                    &[&p.buffers[buf_idx], cfb],
                     false,
                 )?;
                 compact_kv_pipes.push((
@@ -2419,6 +2660,17 @@ impl Glimmer {
                 ));
             }
         }
+        let compact_kv_cmd = if !compact_kv_pipes.is_empty() {
+            let items: Vec<_> = compact_kv_pipes
+                .iter()
+                .map(|(pipe, params, gx, _)| {
+                    Item::Dispatch2(pipe, bytemuck::cast_slice(params), *gx, 1, false)
+                })
+                .collect();
+            Some(gpu.record_items(&items)?)
+        } else {
+            None
+        };
         if slots > 1 {
             eprintln!(
                 "Glimmer multi-slot: {slots} slots active (slot 0 ctx={ctx}, batched slot_ctx_cap={batch_ctx})"
@@ -2441,6 +2693,17 @@ impl Glimmer {
         } else {
             None
         };
+        let mut mask_emb_row = vec![0.0f32; h as usize];
+        if (dflash::MASK as usize) < (vocab as usize) {
+            let map = g.primary_mapping().0;
+            let src_slice = emb_resident
+                .as_deref()
+                .unwrap_or(&map[emb..]);
+            let off = (dflash::MASK as usize) * emb_row_bytes;
+            if off + emb_row_bytes <= src_slice.len() {
+                quant::dequant_row(emb_type, &src_slice[off..off + emb_row_bytes], &mut mask_emb_row);
+            }
+        }
         Ok(Self {
             draft,
             decode,
@@ -2450,6 +2713,8 @@ impl Glimmer {
             prefill_chunk_nodraft,
             #[cfg(target_os = "macos")]
             ane_ffn,
+            #[cfg(target_os = "macos")]
+            two_chunk,
             verify_cmds,
             verify_cmds_32,
             burst_verify,
@@ -2489,6 +2754,9 @@ impl Glimmer {
             batch_ctx,
             target_kv_specs,
             compact_kv_pipes,
+            compact_frame_buf,
+            compact_kv_cmd,
+            mask_emb_row,
             cached_plain: None,
             history: vec![],
             oldest: 0,
@@ -2496,6 +2764,8 @@ impl Glimmer {
             bank_cache: GlimmerHistoryCache::new(0),
             active_bank: None,
             governor: SpecGovernor::new(),
+            verify_budget: crate::qwen4_spec::VerifyBudget::new(),
+            lookup_acceptance: crate::qwen4_spec::LookupAcceptance::new(),
         })
     }
 
@@ -2622,9 +2892,9 @@ impl Glimmer {
     }
 
     fn run_token(&mut self, gpu: &Gpu, token: u32, sampled: bool) -> Result<()> {
-        // Q8 sampled verification uses the exact OP 3 decode reduction even
-        // past the long-context threshold. Plain sampled Q8 steps must match it bit-for-bit.
-        let exact_q8 = sampled && self.kv_q8;
+        // Unpaged Q8 sampled verification uses the exact OP 3 decode reduction even
+        // past the long-context threshold. Plain sampled unpaged Q8 steps must match it bit-for-bit.
+        let exact_q8 = sampled && self.kv_q8 && !self.kv_paged;
         let split = self.history.len() >= 256 && !exact_q8;
         self.run_projected_inner(gpu, &[token], true, VerifyMode::None, Projection::Decode, split, exact_q8, false, None)
     }
@@ -2681,7 +2951,7 @@ impl Glimmer {
             })
             .collect();
         let mut items = Vec::with_capacity(self.steps.len() + ane.layers * 16 + 64);
-        let mut jobs: Vec<(usize, u64, u64)> = Vec::with_capacity(ane.layers);
+        let mut jobs: Vec<(usize, usize, u64, u64)> = Vec::with_capacity(ane.layers);
         // Overlap layer 0's ANE weight staging with pre_attn_norm + initial quant_act and layer 0 attention.
         ane.push_stage_weights(0, 0, &mut items);
         for s in &self.steps[..self.pre_steps] {
@@ -2701,10 +2971,10 @@ impl Glimmer {
                 1,
                 true,
             ));
-            ane.push_rotate_pack(&mut items);
+            ane.push_rotate_pack(0, &mut items);
             let (ready, done) = ane.next_event_pair();
             items.push(Item::SignalEvent(ev, ready));
-            jobs.push((l & 1, ready, done));
+            jobs.push((l & 1, 0, ready, done));
 
             let (fused_p, down_p) = ane.layer_gpu_params(l);
             items.push(q4ku::fused_ffn_item(
@@ -2727,7 +2997,7 @@ impl Glimmer {
             }
 
             items.push(Item::WaitEvent(ev, done));
-            ane.push_join(&mut items);
+            ane.push_join(0, &mut items);
             self.steps[base + 8].push_items(n, None, AttnMode::Causal, false, &mut items);
         }
         if !skip_draft {
@@ -2753,6 +3023,272 @@ impl Glimmer {
             return Err(err);
         }
         let _ane_ms = ane.finish_and_check(gpu)?;
+        Ok(())
+    }
+
+    /// Two-chunk interleaved ANE FFN prefill (`2 × self.chunk`, e.g. `2 × 1024 = 2048` tokens):
+    /// overlaps Chunk A's ANE FFN with Chunk B's GPU Attention + GPU FFN, and Chunk B's ANE FFN
+    /// with Layer `l+1` Chunk A's GPU Attention + GPU FFN — keeping every GPU FFN 100% SLC-resident
+    /// at `1024` rows while achieving ~100% ANE duty cycle and staging each layer's weights ONCE
+    /// per 2048 tokens!
+    #[cfg(target_os = "macos")]
+    fn run_two_chunks_ane(
+        &mut self,
+        gpu: &Gpu,
+        ids_ab: &[u32],
+        embs_ab: Option<&[f32]>,
+        capture_draft_a: bool,
+        capture_draft_b: bool,
+    ) -> Result<()> {
+        let n = self.chunk;
+        let n_us = n as usize;
+        ensure!(ids_ab.len() == 2 * n_us);
+        let pos_a = self.history.len();
+        let pos_b = pos_a + n_us;
+        let (in_a, in_b) = match embs_ab {
+            Some(e) => {
+                let half = n_us * self.hidden;
+                (e[..half].to_vec(), e[half..].to_vec())
+            }
+            None => (
+                self.embed_tokens(&ids_ab[..n_us])?,
+                self.embed_tokens(&ids_ab[n_us..])?,
+            ),
+        };
+        let ane = self.ane_ffn.as_ref().expect("run_two_chunks_ane called without ane_ffn");
+        let tc = self.two_chunk.as_ref().expect("run_two_chunks_ane called without two_chunk");
+        if let Err(err) = ane.reset_status(gpu) {
+            ane.retire("ANE status reset failed");
+            return Err(err);
+        }
+        gpu.write_buf(&self.buffers[0], bytemuck::cast_slice(&[pos_a as u32, n, 0u32, 0u32]))?;
+        gpu.write_buf(&ane.frame_b, bytemuck::cast_slice(&[pos_b as u32, n, 0u32, 0u32]))?;
+        gpu.write_buf(&self.buffers[1], bytemuck::cast_slice(&in_a))?;
+        gpu.write_buf(&ane.x_save_b, bytemuck::cast_slice(&in_b))?;
+
+        let op24_write_params: Vec<[u32; 8]> = (0..ane.layers)
+            .map(|l| {
+                let mut par = self.steps[self.pre_steps + l * self.layer_steps + 5].params;
+                par[3] |= 1;
+                par
+            })
+            .collect();
+        let op24_notap_params: Vec<[u32; 8]> = (0..ane.layers)
+            .map(|l| {
+                let mut par = self.steps[self.pre_steps + l * self.layer_steps + 8].params;
+                par[1] = 0; // tap_en = 0 (`skip_draft == true` on 2-chunk interior chunks!)
+                par
+            })
+            .collect();
+        let mut items = Vec::with_capacity(self.steps.len() * 2 + ane.layers * 20 + 64);
+        let mut jobs: Vec<(usize, usize, u64, u64)> = Vec::with_capacity(ane.layers * 2);
+
+        // Zero-copy 2-chunk interleaved prefill: ZERO `Item::Copy` calls across all 52 layers!
+        // Stage layer 0 weights once for BOTH Chunk A and Chunk B, and run pre_steps on Chunk A.
+        ane.push_stage_weights(0, 0, &mut items);
+        for s in &self.steps[..self.pre_steps] {
+            items.push(s.item(n));
+        }
+
+        let ev_a = ane.event_for(0);
+        let ev_b = ane.event_for(1);
+        let mut prev_b_done: Option<u64> = None;
+        for l in 0..ane.layers {
+            let base = self.pre_steps + l * self.layer_steps;
+            let tcl = &tc.layers[l];
+            let (fused_p, down_p) = ane.layer_gpu_params(l);
+
+            // --- Phase 1: Chunk A (overlaps with layer l-1 Chunk B ANE!) ---
+            // `buffers[0]` = frame_a, `buffers[1]` = x_a, `q8_codes` = layer l Chunk A input.
+            for s in &self.steps[base..base + 5] {
+                s.push_items(n, None, AttnMode::Causal, false, &mut items);
+            }
+            items.push(Item::Dispatch2(
+                &self.steps[base + 5].pipe,
+                bytemuck::cast_slice(&op24_write_params[l]),
+                n,
+                1,
+                true,
+            ));
+            ane.push_rotate_pack(0, &mut items);
+            let (ready_a, done_a) = ane.next_event_pair_for(0);
+            items.push(Item::SignalEvent(ev_a, ready_a));
+            jobs.push((l & 1, 0, ready_a, done_a));
+            items.push(q4ku::fused_ffn_item(
+                &self.steps[base + 6].pipe,
+                self.steps[base + 6].fused_ffn_prefill.as_ref().unwrap(),
+                fused_p,
+                n,
+                ane.gpu_channels,
+                true,
+            ));
+            // Write Chunk A's GPU FFN directly into `y_save_a` (zero copy!).
+            items.push(q4ku::matmul_prefill_pipe_item(
+                &tcl.ffn_down_a,
+                down_p,
+                n,
+                ane.hidden,
+                true,
+            ));
+
+            // --- Phase 2: Chunk B (overlaps with layer l Chunk A ANE!) ---
+            if let Some(done_prev_b) = prev_b_done {
+                let prev_tcl = &tc.layers[l - 1];
+                let prev_post_b_p = if capture_draft_b {
+                    &self.steps[self.pre_steps + (l - 1) * self.layer_steps + 8].params
+                } else {
+                    &op24_notap_params[l - 1]
+                };
+                items.push(Item::WaitEvent(ev_b, done_prev_b));
+                ane.push_join_saved(1, &mut items);
+                items.push(Item::Dispatch2(
+                    &prev_tcl.post_ffn_b,
+                    bytemuck::cast_slice(prev_post_b_p),
+                    n,
+                    1,
+                    true,
+                ));
+            } else {
+                // Layer 0 Chunk B: blk.0.attn_norm (`x_save_b -> norm`) + quant_act (`norm -> q8_codes`).
+                items.push(Item::Dispatch2(
+                    &tc.pre_norm_b,
+                    bytemuck::cast_slice(&self.steps[0].params),
+                    n,
+                    1,
+                    true,
+                ));
+                for s in &self.steps[1..self.pre_steps] {
+                    items.push(s.item(n));
+                }
+            }
+            // Chunk B attention: qkvg (`q8_codes`), rope_kv_b (`frame_b`), attn_b (`frame_b`), quant_act + wo (`proj`).
+            self.steps[base].push_items(n, None, AttnMode::Causal, false, &mut items);
+            {
+                let s_rope = &self.steps[base + 1];
+                items.push(Item::Dispatch2(
+                    &tcl.rope_kv_b,
+                    bytemuck::cast_slice(&s_rope.params),
+                    s_rope.params[0] + s_rope.params[1],
+                    n,
+                    true,
+                ));
+            }
+            {
+                let s_attn = &self.steps[base + 2];
+                items.push(Item::Dispatch2(
+                    &tcl.attn_b,
+                    bytemuck::cast_slice(&s_attn.params),
+                    n.div_ceil(2),
+                    s_attn.params[1],
+                    true,
+                ));
+            }
+            self.steps[base + 3].push_items(n, None, AttnMode::Causal, false, &mut items);
+            self.steps[base + 4].push_items(n, None, AttnMode::Causal, false, &mut items);
+            // Post-attn OP 24 directly on `x_save_b` (zero copy!).
+            items.push(Item::Dispatch2(
+                &tcl.post_attn_b,
+                bytemuck::cast_slice(&op24_write_params[l]),
+                n,
+                1,
+                true,
+            ));
+            ane.push_rotate_pack(1, &mut items);
+            let (ready_b, done_b) = ane.next_event_pair_for(1);
+            items.push(Item::SignalEvent(ev_b, ready_b));
+            jobs.push((l & 1, 1, ready_b, done_b));
+            items.push(q4ku::fused_ffn_item(
+                &self.steps[base + 6].pipe,
+                self.steps[base + 6].fused_ffn_prefill.as_ref().unwrap(),
+                fused_p,
+                n,
+                ane.gpu_channels,
+                true,
+            ));
+            // Write Chunk B's GPU FFN directly into `y_save_b` (zero copy!).
+            items.push(q4ku::matmul_prefill_pipe_item(
+                &tcl.ffn_down_b,
+                down_p,
+                n,
+                ane.hidden,
+                true,
+            ));
+            prev_b_done = Some(done_b);
+
+            // Stage layer l+1 weights into (l+1)&1 (layer l-1 Chunk B already joined above!).
+            if l + 1 < ane.layers {
+                ane.push_stage_weights(l + 1, (l + 1) & 1, &mut items);
+            }
+            // Join Chunk A directly in `y_save_a` & run post-FFN OP 24 directly on `buffers[1]` (zero copy!).
+            let post_a_p = if capture_draft_a {
+                &self.steps[base + 8].params
+            } else {
+                &op24_notap_params[l]
+            };
+            items.push(Item::WaitEvent(ev_a, done_a));
+            ane.push_join_saved(0, &mut items);
+            items.push(Item::Dispatch2(
+                &tcl.post_ffn_a,
+                bytemuck::cast_slice(post_a_p),
+                n,
+                1,
+                true,
+            ));
+        }
+        // Final layer 51 Chunk B join directly in `y_save_b` + post-FFN directly on `x_save_b`!
+        if let Some(done_last_b) = prev_b_done {
+            let last_idx = ane.layers - 1;
+            items.push(Item::WaitEvent(ev_b, done_last_b));
+            ane.push_join_saved(1, &mut items);
+            items.push(Item::Dispatch2(
+                &tc.layers[last_idx].post_ffn_b,
+                bytemuck::cast_slice(&op24_notap_params[last_idx]),
+                n,
+                1,
+                true,
+            ));
+        }
+
+        let ticket = match gpu.run_items_async(&items) {
+            Ok(t) => t,
+            Err(err) => {
+                ane.retire("Metal async submit failed (2-chunk)");
+                return Err(err);
+            }
+        };
+        let enq_res = ane.enqueue_jobs(&jobs);
+        let gpu_res = gpu.wait_cmd(ticket);
+        if let Err(err) = enq_res {
+            ane.retire("ANE enqueue failed (2-chunk)");
+            return Err(err);
+        }
+        if let Err(err) = gpu_res {
+            ane.retire("Metal wait_cmd failed during 2-chunk ANE");
+            return Err(err);
+        }
+        let _ane_ms = ane.finish_and_check(gpu)?;
+        // Run DFlash context encoder for Chunk A and/or Chunk B when inside the prompt's SWA ring.
+        if let Some(ref d) = self.draft {
+            if capture_draft_a {
+                let enc_items: Vec<_> = d.encode_iter().map(|s| s.item(n)).collect();
+                gpu.run_items(&enc_items, 1)?;
+            }
+            if capture_draft_b {
+                let tc_ref = self.two_chunk.as_ref().unwrap();
+                if let (Some(ti), Some(tb)) = (tc_ref.taps_idx, &tc_ref.taps_b) {
+                    gpu.write_buf(&self.buffers[0], bytemuck::cast_slice(&[pos_b as u32, n, 0u32, 0u32]))?;
+                    let mut enc_items = Vec::with_capacity(16);
+                    enc_items.push(Item::Copy(tb, 0, &self.buffers[ti], 0, tb.size));
+                    enc_items.extend(d.encode_iter().map(|s| s.item(n)));
+                    gpu.run_items(&enc_items, 1)?;
+                }
+            }
+        }
+        self.history.extend_from_slice(ids_ab);
+        self.oldest = self
+            .oldest
+            .max(self.history.len().saturating_sub(self.swa_ring as usize));
+        self.live_saved_logits = None;
         Ok(())
     }
 
@@ -2807,7 +3343,11 @@ impl Glimmer {
             gpu.submit_recorded(&cmds[idx]).map(|_| ())
         } else if resident && !head && !is_verify && n == self.chunk && self.prefill_chunk.is_some() {
             #[cfg(target_os = "macos")]
-            let ane_res = if self.ane_ffn.as_ref().is_some_and(|a| a.is_active()) {
+            let ane_res = if self
+                .ane_ffn
+                .as_ref()
+                .is_some_and(|a| a.is_active() && a.ane_units <= 15)
+            {
                 match self.run_chunk_ane(gpu, skip_draft) {
                     Ok(()) => Some(Ok(())),
                     Err(err) => {
@@ -2949,19 +3489,22 @@ impl Glimmer {
         Ok(())
     }
 
-    fn compact_tree_kv(
-        &mut self,
+    pub(super) fn write_compact_frame(
+        &self,
         gpu: &Gpu,
         start: usize,
         path: &[usize],
         emitted: usize,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let len = emitted.min(path.len());
         if (1..len).all(|r| path[r] == r) {
-            return Ok(());
+            return Ok(false);
         }
         ensure!(len <= MAX_TREE_NODES, "compact_tree_kv len {len} exceeds {MAX_TREE_NODES}");
-        ensure!(!self.compact_kv_pipes.is_empty(), "compact_tree_kv requires OP 19 pipes");
+        let cfb = self
+            .compact_frame_buf
+            .as_ref()
+            .context("compact_tree_kv requires compact_frame_buf")?;
         let mut frame = [0u32; 8 + MAX_TREE_NODES];
         frame[0] = start as u32;
         frame[1] = len as u32;
@@ -2970,7 +3513,25 @@ impl Glimmer {
         for (r, &p) in path[..len].iter().enumerate() {
             frame[8 + r] = p as u32;
         }
-        gpu.write_buf(&self.buffers[0], bytemuck::cast_slice(&frame[..8 + len]))?;
+        gpu.write_buf(cfb, bytemuck::cast_slice(&frame[..8 + len]))?;
+        Ok(true)
+    }
+
+    fn compact_tree_kv(
+        &mut self,
+        gpu: &Gpu,
+        start: usize,
+        path: &[usize],
+        emitted: usize,
+    ) -> Result<()> {
+        if !self.write_compact_frame(gpu, start, path, emitted)? {
+            return Ok(());
+        }
+        if let Some(ref cmd) = self.compact_kv_cmd {
+            gpu.submit_recorded(cmd)?;
+            return Ok(());
+        }
+        ensure!(!self.compact_kv_pipes.is_empty(), "compact_tree_kv requires OP 19 pipes");
         let items: Vec<_> = self
             .compact_kv_pipes
             .iter()
@@ -3513,11 +4074,41 @@ impl Glimmer {
         while self.history.len() < total {
             let pos = self.history.len();
             let remaining = &ids[pos..];
+            let chunk_us = self.chunk as usize;
+            // Two-chunk interleaved ANE FFN (`2 × 1024`) overlaps ANE with BOTH Attention & FFN!
+            // Align to `pos % chunk_us == 0` so any partial prefix hit runs cheaply at short context,
+            // and capture DFlash taps on Chunk A / Chunk B whenever within `swa_ring` of prompt end.
+            #[cfg(target_os = "macos")]
+            if self.decode.len() == 1
+                && pos % chunk_us == 0
+                && remaining.len() > 2 * chunk_us
+                && self.two_chunk.is_some()
+                && self.ane_ffn.as_ref().is_some_and(|a| a.is_active() && a.chunk_rows == self.chunk)
+                && self.prefill_chunk.is_some()
+            {
+                let rows_ab = embs.map(|e| &e[pos * self.hidden..(pos + 2 * chunk_us) * self.hidden]);
+                let capture_a = self.draft.is_some()
+                    && remaining.len().saturating_sub(chunk_us) < self.swa_ring as usize;
+                let capture_b = self.draft.is_some()
+                    && remaining.len().saturating_sub(2 * chunk_us) < self.swa_ring as usize;
+                match self.run_two_chunks_ane(
+                    gpu,
+                    &remaining[..2 * chunk_us],
+                    rows_ab,
+                    capture_a,
+                    capture_b,
+                ) {
+                    Ok(()) => continue,
+                    Err(err) => {
+                        eprintln!("Glimmer: 2-chunk ANE FFN retired ({err}); falling back to GPU-only");
+                    }
+                }
+            }
             let (n, projection) = if self.decode.len() == 1 {
-                prefill_span(pos, total, self.chunk as usize)
+                prefill_span(pos, total, chunk_us)
             } else {
                 // Streaming needs a single pass to avoid a second page-in.
-                let n = remaining.len().min(self.chunk as usize);
+                let n = remaining.len().min(chunk_us);
                 (n, Projection::for_rows(n as u32))
             };
             let rows = embs.map(|e| &e[pos * self.hidden..(pos + n) * self.hidden]);
@@ -3841,7 +4432,13 @@ impl Glimmer {
         let sampled_cfg = sampling.and_then(|(cfg, _)| (!cfg.is_greedy_plain()).then_some(cfg));
         let mut presence = sample::PresencePenalty::from_sample(sampling, self.logits.len());
         let mut cur = if let Some((cfg, _)) = sampling {
-            sample::sample_penalized(&self.logits, cfg, &mut rng, &presence)
+            if presence.is_active() {
+                sample::sample_penalized(&self.logits, cfg, &mut rng, &presence)
+            } else if dflash::coupled_gumbel_enabled() {
+                sample::sample_gumbel(&self.logits, cfg, &mut rng)
+            } else {
+                sample::sample(&self.logits, cfg, &mut rng)
+            }
         } else {
             sample::argmax(&self.logits)
         };
@@ -3890,7 +4487,7 @@ impl Glimmer {
                         gpu.write_buf(&self.buffers[1], bytemuck::cast_slice(&inputs))?;
                         let proj = Projection::for_rows(n as u32);
                         let mode = if sampled_cfg.is_some() {
-                            VerifyMode::sampled(self.kv_q8)
+                            VerifyMode::sampled(self.kv_q8 && !self.kv_paged)
                         } else {
                             VerifyMode::Greedy
                         };
@@ -3957,7 +4554,11 @@ impl Glimmer {
                 } else {
                     self.run_token(gpu, cur, sampled_cfg.is_some())?;
                     if let Some((cfg, _)) = sampling {
-                        sample::sample(&self.logits, cfg, &mut rng)
+                        if dflash::coupled_gumbel_enabled() {
+                            sample::sample_gumbel(&self.logits, cfg, &mut rng)
+                        } else {
+                            sample::sample(&self.logits, cfg, &mut rng)
+                        }
                     } else {
                         sample::argmax(&self.logits)
                     }
@@ -3981,7 +4582,13 @@ impl Glimmer {
             } else {
                 self.run_token(gpu, cur, sampled_cfg.is_some())?;
                 if let Some((cfg, _)) = sampling {
-                    sample::sample_penalized(&self.logits, cfg, &mut rng, &presence)
+                    if presence.is_active() {
+                        sample::sample_penalized(&self.logits, cfg, &mut rng, &presence)
+                    } else if dflash::coupled_gumbel_enabled() {
+                        sample::sample_gumbel(&self.logits, cfg, &mut rng)
+                    } else {
+                        sample::sample(&self.logits, cfg, &mut rng)
+                    }
                 } else {
                     sample::argmax(&self.logits)
                 }

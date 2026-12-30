@@ -58,6 +58,24 @@ inline float4 kv_paged_v(device const half4 *cache, uint phys, uint kv_heads, ui
     ulong base = (ulong(phys >> 5u) * ulong(kv_heads) + ulong(kvh)) * 8192u + 4096u + ulong(i) * 128u + ulong(phys & 31u);
     return float4(float(ch[base]), float(ch[base + 32u]), float(ch[base + 64u]), float(ch[base + 96u]));
 }
+#elif KV_PAGED && KV_Q8
+// 32-token paged INT8 KV layout: [ring/32, kv_heads, K_i8[32][128] (4096B) + V_i8[128][32] (4096B) + K_scale[32] (64B) + V_scale[32] (64B)] = 8320 B/page/head.
+inline float4 kv_paged_q8_k(device const uint *cache, uint phys, uint kv_heads, uint kvh, uint i) {
+    device const int8_t *cb = reinterpret_cast<device const int8_t *>(cache);
+    ulong base = (ulong(phys >> 5u) * ulong(kv_heads) + ulong(kvh)) * 8320u;
+    ulong pt = ulong(phys & 31u);
+    float kd = float(*reinterpret_cast<device const half *>(cb + base + 8192u + pt * 2u));
+    char4 kq = *reinterpret_cast<device const char4 *>(cb + base + pt * 128u + ulong(i) * 4u);
+    return float4(kq) * kd;
+}
+inline float4 kv_paged_q8_v(device const uint *cache, uint phys, uint kv_heads, uint kvh, uint i) {
+    device const int8_t *cb = reinterpret_cast<device const int8_t *>(cache);
+    ulong base = (ulong(phys >> 5u) * ulong(kv_heads) + ulong(kvh)) * 8320u;
+    ulong pt = ulong(phys & 31u);
+    float vd = float(*reinterpret_cast<device const half *>(cb + base + 8256u + pt * 2u));
+    ulong vb = base + 4096u + ulong(i) * 128u + pt;
+    return float4(float(cb[vb]), float(cb[vb + 32u]), float(cb[vb + 64u]), float(cb[vb + 96u])) * vd;
+}
 #endif
 
 // Specialize mixed GGUF layouts at pipeline creation.
@@ -763,7 +781,30 @@ kernel void main0(device float4 *q [[buffer(0)]], device const float4 *k [[buffe
         x.xz=a*cos(angle)-b*sin(angle); x.yw=b*cos(angle)+a*sin(angle);
     }
     if (key) {
-#if KV_Q8
+#if KV_Q8 && KV_PAGED
+        float4 vx = v[idx];
+        float ka = simd_max(max(max(abs(x.x), abs(x.y)), max(abs(x.z), abs(x.w))));
+        float va = simd_max(max(max(abs(vx.x), abs(vx.y)), max(abs(vx.z), abs(vx.w))));
+        half kd_h = half(min(ka / 127.f, 65504.f)), vd_h = half(min(va / 127.f, 65504.f));
+        float k_inv = kd_h > 0.h ? (1.f / float(kd_h)) : 0.f;
+        float v_inv = vd_h > 0.h ? (1.f / float(vd_h)) : 0.f;
+        char4 kq = char4(rint(clamp(x * k_inv, -127.f, 127.f)));
+        char4 vq = char4(rint(clamp(vx * v_inv, -127.f, 127.f)));
+        device int8_t *cb = reinterpret_cast<device int8_t *>(cache);
+        ulong page = ulong(phys_slot >> 5u);
+        ulong pt = ulong(phys_slot & 31u);
+        ulong base = (page * ulong(p.m) + ulong(h)) * 8320u;
+        *reinterpret_cast<device char4 *>(cb + base + pt * 128u + ulong(i) * 4u) = kq;
+        ulong vb = base + 4096u + ulong(i) * 128u + pt;
+        cb[vb] = vq.x;
+        cb[vb + 32u] = vq.y;
+        cb[vb + 64u] = vq.z;
+        cb[vb + 96u] = vq.w;
+        if (i == 0u) {
+            *reinterpret_cast<device half *>(cb + base + 8192u + pt * 2u) = kd_h;
+            *reinterpret_cast<device half *>(cb + base + 8256u + pt * 2u) = vd_h;
+        }
+#elif KV_Q8
         float4 vx = v[idx];
         float ka = max(max(abs(x.x), abs(x.y)), max(abs(x.z), abs(x.w)));
         float va = max(max(abs(vx.x), abs(vx.y)), max(abs(vx.z), abs(vx.w)));
@@ -828,7 +869,13 @@ kernel void main0(device const float4 *q [[buffer(0)]],
     if (f.flags == 2u) {
         uint anc = f_ext[264u + g.y];
         for (uint j=begin+sg;j<f.pos;j+=8u) {
-#if KV_Q8
+#if KV_Q8 && KV_PAGED
+            float4 kk = kv_paged_q8_k(cache, j % p.ring, p.m, kvh, i);
+            float4 vv = kv_paged_q8_v(cache, j % p.ring, p.m, kvh, i);
+            float score=simd_sum(dot(query,kk));
+            float next=max(score,hi), old=exp(hi-next), a=exp(score-next);
+            acc=acc*old+vv*a; sum=sum*old+a; hi=next;
+#elif KV_Q8
             uint slot=((j%p.ring)*p.m+kvh)*68u;
             uint blk=i>>3u;
             float kd=float(reinterpret_cast<device const half *>(cache+slot+32u)[blk]);
@@ -854,7 +901,13 @@ kernel void main0(device const float4 *q [[buffer(0)]],
         for (uint c=sg;c<f.n;c+=8u) {
             if (((anc >> c) & 1u) == 0u || f_ext[8u + c] < begin) continue;
             uint phys = f.pos + c;
-#if KV_Q8
+#if KV_Q8 && KV_PAGED
+            float4 kk = kv_paged_q8_k(cache, phys % p.ring, p.m, kvh, i);
+            float4 vv = kv_paged_q8_v(cache, phys % p.ring, p.m, kvh, i);
+            float score=simd_sum(dot(query,kk));
+            float next=max(score,hi), old=exp(hi-next), a=exp(score-next);
+            acc=acc*old+vv*a; sum=sum*old+a; hi=next;
+#elif KV_Q8
             uint slot=((phys%p.ring)*p.m+kvh)*68u;
             uint blk=i>>3u;
             float kd=float(reinterpret_cast<device const half *>(cache+slot+32u)[blk]);
@@ -882,7 +935,13 @@ kernel void main0(device const float4 *q [[buffer(0)]],
         uint end=p.scale!=0.f ? f.pos+f.n-1 : pos;
         for (uint j=begin+sg;j<=end;j+=8) {
             uint phys = (!f.flags || j < f.pos) ? j : (f.pos + seg0 + (j - f.pos));
-#if KV_Q8
+#if KV_Q8 && KV_PAGED
+            float4 kk = kv_paged_q8_k(cache, phys % p.ring, p.m, kvh, i);
+            float4 vv = kv_paged_q8_v(cache, phys % p.ring, p.m, kvh, i);
+            float score=simd_sum(dot(query,kk));
+            float next=max(score,hi), old=exp(hi-next), a=exp(score-next);
+            acc=acc*old+vv*a; sum=sum*old+a; hi=next;
+#elif KV_Q8
             uint slot=((phys%p.ring)*p.m+kvh)*68u;
             uint blk=i>>3u;
             float kd=float(reinterpret_cast<device const half *>(cache+slot+32u)[blk]);
@@ -955,7 +1014,10 @@ kernel void main0(device const float4 *q [[buffer(0)]],
         sum[hl] = 0.f;
     }
     for (uint j = begin + split * 8u + sg; j <= end; j += SPLITS * 8u) {
-#if KV_Q8
+#if KV_Q8 && KV_PAGED
+        float4 kk = kv_paged_q8_k(cache, j % p.ring, p.m, kvh, i);
+        float4 vv = kv_paged_q8_v(cache, j % p.ring, p.m, kvh, i);
+#elif KV_Q8
         uint slot = ((j % p.ring) * p.m + kvh) * 68u;
         uint blk = i >> 3u;
         float kd = float(reinterpret_cast<device const half *>(cache + slot + 32u)[blk]);
@@ -1063,7 +1125,10 @@ kernel void main0(device const float4 *q [[buffer(0)]],
     if (f.flags == 2u) {
         uint anc = f_ext[264u + g.y];
         for (uint j = begin + sg; j < f.pos; j += 8u) {
-#if KV_Q8
+#if KV_Q8 && KV_PAGED
+            float4 kk = kv_paged_q8_k(cache, j % p.ring, p.m, kvh, i);
+            float4 vv = kv_paged_q8_v(cache, j % p.ring, p.m, kvh, i);
+#elif KV_Q8
             uint slot = ((j % p.ring) * p.m + kvh) * 68u;
             uint blk = i >> 3u;
             float kd = float(reinterpret_cast<device const half *>(cache + slot + 32u)[blk]);
@@ -1090,7 +1155,10 @@ kernel void main0(device const float4 *q [[buffer(0)]],
         for (uint c = sg; c < f.n; c += 8u) {
             if (((anc >> c) & 1u) == 0u || f_ext[8u + c] < begin) continue;
             uint phys = f.pos + c;
-#if KV_Q8
+#if KV_Q8 && KV_PAGED
+            float4 kk = kv_paged_q8_k(cache, phys % p.ring, p.m, kvh, i);
+            float4 vv = kv_paged_q8_v(cache, phys % p.ring, p.m, kvh, i);
+#elif KV_Q8
             uint slot = ((phys % p.ring) * p.m + kvh) * 68u;
             uint blk = i >> 3u;
             float kd = float(reinterpret_cast<device const half *>(cache + slot + 32u)[blk]);
@@ -1117,7 +1185,10 @@ kernel void main0(device const float4 *q [[buffer(0)]],
     } else {
         for (uint j = begin + sg; j <= pos; j += 8u) {
             uint phys = (!f.flags || j < f.pos) ? j : (f.pos + seg0 + (j - f.pos));
-#if KV_Q8
+#if KV_Q8 && KV_PAGED
+            float4 kk = kv_paged_q8_k(cache, phys % p.ring, p.m, kvh, i);
+            float4 vv = kv_paged_q8_v(cache, phys % p.ring, p.m, kvh, i);
+#elif KV_Q8
             uint slot = ((phys % p.ring) * p.m + kvh) * 68u;
             uint blk = i >> 3u;
             float kd = float(reinterpret_cast<device const half *>(cache + slot + 32u)[blk]);
@@ -1204,7 +1275,10 @@ kernel void main0(device const float4 *q [[buffer(0)]],
         s1[hl] = 0.f;
     }
     for (uint j = begin0 + sg; j <= end; j += 8u) {
-#if KV_Q8
+#if KV_Q8 && KV_PAGED
+        float4 kk = kv_paged_q8_k(cache, j % p.ring, p.m, kvh, i);
+        float4 vv = kv_paged_q8_v(cache, j % p.ring, p.m, kvh, i);
+#elif KV_Q8
         uint slot = ((j % p.ring) * p.m + kvh) * 68u;
         uint blk = i >> 3u;
         float kd = float(reinterpret_cast<device const half *>(cache + slot + 32u)[blk]);
@@ -1323,7 +1397,37 @@ kernel void main0(device uint *cache [[buffer(0)]],
         ring = (f_ext[3u] != 0u) ? f_ext[3u] : p.ring;
         path_off = 8u;
     }
-#if KV_PAGED
+#if KV_PAGED && KV_Q8
+    device int8_t *cb = reinterpret_cast<device int8_t *>(cache);
+    uint kv_heads = p.m;
+    bool is_v = col >= 128u;
+    uint d = is_v ? (col - 128u) : col;
+    for (uint r = 1u; r < len; ++r) {
+        uint src = f_ext[path_off + r];
+        if (src == r) continue;
+        ulong src_slot = ulong(kv_base) + ulong((start + src) % ring);
+        ulong dst_slot = ulong(kv_base) + ulong((start + r) % ring);
+        ulong sp = src_slot >> 5u, st = src_slot & 31u;
+        ulong dp = dst_slot >> 5u, dt = dst_slot & 31u;
+        for (uint h = 0u; h < kv_heads; ++h) {
+            ulong s_base = (sp * ulong(kv_heads) + ulong(h)) * 8320u;
+            ulong d_base = (dp * ulong(kv_heads) + ulong(h)) * 8320u;
+            if (!is_v) {
+                cb[d_base + dt * 128u + ulong(d)] = cb[s_base + st * 128u + ulong(d)];
+                if (d == 0u) {
+                    *reinterpret_cast<device half *>(cb + d_base + 8192u + dt * 2u) =
+                        *reinterpret_cast<device half *>(cb + s_base + 8192u + st * 2u);
+                }
+            } else {
+                cb[d_base + 4096u + ulong(d) * 32u + dt] = cb[s_base + 4096u + ulong(d) * 32u + st];
+                if (d == 0u) {
+                    *reinterpret_cast<device half *>(cb + d_base + 8256u + dt * 2u) =
+                        *reinterpret_cast<device half *>(cb + s_base + 8256u + st * 2u);
+                }
+            }
+        }
+    }
+#elif KV_PAGED
     device half *ch = reinterpret_cast<device half *>(cache);
     uint kv_heads = p.m;
     bool is_v = col >= 128u;

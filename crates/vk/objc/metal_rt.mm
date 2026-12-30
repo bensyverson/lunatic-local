@@ -496,7 +496,10 @@ extern "C" LmtlDevice* lmtl_device_create_streaming(uint64_t residency_cap, char
         }
         auto* dev = new LmtlDevice();
         dev->device = mtl;
-        dev->queue3 = [mtl newCommandQueue];
+        dev->queue3 = [mtl newCommandQueueWithMaxCommandBufferCount:256];
+        if (!dev->queue3) {
+            dev->queue3 = [mtl newCommandQueue];
+        }
         if (!dev->queue3) {
             set_err(err_out, err_cap, "newCommandQueue failed");
             delete dev;
@@ -1433,7 +1436,7 @@ static int encode_mtl4_spans_locked(
 }
 #endif
 
-static void encode_mtl3_spans_locked(
+static id<MTLCommandBuffer> encode_mtl3_spans_locked(
     LmtlDevice* dev,
     id<MTLCommandBuffer> cb,
     const StepSpan* spans,
@@ -1459,6 +1462,25 @@ static void encode_mtl3_spans_locked(
                     [enc endEncoding];
                     if (st.kind == LMTL_OP_SIGNAL_EVENT) {
                         [cb encodeSignalEvent:st.event value:st.event_val];
+                        // Commit immediately on SignalEvent so the GPU starts executing and flushes
+                        // the shared-event signal to ANE as soon as this segment completes (rather than
+                        // waiting for all 52 layers to finish encoding into one giant command buffer).
+                        // Also guarantee the signal is delivered if the command buffer errors.
+                        id<MTLSharedEvent> sig_ev = st.event;
+                        uint64_t sig_val = st.event_val;
+                        [cb addCompletedHandler:^(id<MTLCommandBuffer> ended) {
+                            if (ended.status == MTLCommandBufferStatusError) {
+                                sig_ev.signaledValue = sig_val;
+                            }
+                        }];
+                        std::atomic_thread_fence(std::memory_order_seq_cst);
+                        [cb commit];
+                        cb = [dev->queue3 commandBufferWithUnretainedReferences];
+                        if (macos_at_least(15)) {
+                            if (dev->residency_set) {
+                                [cb useResidencySet:dev->residency_set];
+                            }
+                        }
                     } else {
                         [cb encodeWaitForEvent:st.event value:st.event_val];
                     }
@@ -1543,6 +1565,7 @@ static void encode_mtl3_spans_locked(
         }
     }
     [enc endEncoding];
+    return cb;
 }
 
 static int execute_step_spans_locked(
@@ -1626,7 +1649,7 @@ static int execute_step_spans_locked(
         [cb encodeWaitForEvent:dev->pending_io_event value:dev->pending_io_ticket];
         dev->pending_io_ticket = 0;
     }
-    encode_mtl3_spans_locked(dev, cb, spans, n_spans);
+    cb = encode_mtl3_spans_locked(dev, cb, spans, n_spans);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     double t0 = now_secs();
     [cb commit];
@@ -2314,7 +2337,7 @@ extern "C" int lmtl_submit_runs_gated_start(
         if (macos_at_least(15)) {
             if (dev->residency_set) [cb1 useResidencySet:dev->residency_set];
         }
-        encode_mtl3_spans_locked(dev, cb1, pre_spans.data(), pre_spans.size());
+        cb1 = encode_mtl3_spans_locked(dev, cb1, pre_spans.data(), pre_spans.size());
         std::atomic_thread_fence(std::memory_order_seq_cst);
         double t0 = now_secs();
         [cb1 commit];
@@ -2332,7 +2355,7 @@ extern "C" int lmtl_submit_runs_gated_start(
             if (dev->residency_set) [cb2 useResidencySet:dev->residency_set];
         }
         [cb2 encodeWaitForEvent:dev->gate_event value:gate_val];
-        encode_mtl3_spans_locked(dev, cb2, post_spans.data(), post_spans.size());
+        cb2 = encode_mtl3_spans_locked(dev, cb2, post_spans.data(), post_spans.size());
         [cb2 commit];
 
         dev->inflight_cb3_pre = cb1;
