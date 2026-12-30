@@ -89,6 +89,8 @@ pub mod qwen4_gpu;
 pub mod qwen4_spec;
 pub mod safetensors;
 pub mod silero_vad;
+#[cfg(all(feature = "vulkan", target_os = "macos"))]
+pub mod spec_gpu;
 pub mod tinyasr;
 pub mod speaker_embedding;
 pub mod suffix;
