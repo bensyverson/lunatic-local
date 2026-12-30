@@ -6,9 +6,10 @@ use crate::sample::{self, Rng, SampleCfg};
 use vk::{Gpu, Item};
 
 use super::dflash::{
-    verify_tree_greedy, verify_tree_sampled_top64, TopPair, TreeConfig,
-    VerifyMode, MASK, RANK, TOP64,
+    coupled_gumbel_enabled, verify_tree_greedy, verify_tree_gumbel_top64,
+    verify_tree_sampled_top64, TopPair, TreeConfig, VerifyMode, MASK, MAX_STEPS, RANK, TOP64,
 };
+use crate::qwen4_spec::{BudgetLabel, VerifyBudget};
 use super::{Glimmer, Projection, Step, WINDOW};
 
 pub(super) const MAX_METAL_SLOTS: usize = 4;
@@ -67,8 +68,12 @@ pub(super) fn choose_batch_ctx(
     } else {
         g.primary_mapping().0.len() as u64 + draft_bytes
     };
-    let row_b: u64 = if kv_q8 { 2 * 68 * 4 } else { 2 * 128 * 4 };
-    let swa_ring = u64::from(ctx.min(WINDOW + chunk));
+    let swa_ring_u32 = ctx.min(WINDOW + chunk);
+    let paged = (!kv_q8 || super::attn_nax::attn_nax_enabled(gpu))
+        && ctx.is_multiple_of(32)
+        && swa_ring_u32.is_multiple_of(32);
+    let row_b = super::kv_row_bytes(kv_q8, paged);
+    let swa_ring = u64::from(swa_ring_u32);
     let slot0_glob = 13u64 * u64::from(ctx) * row_b;
     let all_swa = (slots as u64) * 39u64 * swa_ring * row_b;
     let all_draft_swa = if draft_bytes > 0 {
@@ -296,7 +301,11 @@ impl Glimmer {
                 frame[base + 6 + r] = src as u32;
             }
         }
-        gpu.write_buf(&self.buffers[0], bytemuck::cast_slice(&frame))?;
+        let cfb = self
+            .compact_frame_buf
+            .as_ref()
+            .context("compact_tree_kv_batch requires compact_frame_buf")?;
+        gpu.write_buf(cfb, bytemuck::cast_slice(&frame))?;
         let idx = n_jobs - 1;
         if self.batch_compact_cmds[idx].is_none() {
             let mut items = Vec::with_capacity(self.compact_kv_pipes.len());
@@ -346,7 +355,13 @@ impl Glimmer {
                 apply_softcap_inplace(row, scale, cap);
             }
             let tok = match samp {
-                Some((cfg, rng)) if cfg.temp > 0.0 => sample::sample(row, cfg, rng),
+                Some((cfg, rng)) if cfg.temp > 0.0 => {
+                    if coupled_gumbel_enabled() {
+                        sample::sample_gumbel(row, cfg, rng)
+                    } else {
+                        sample::sample(row, cfg, rng)
+                    }
+                }
                 _ => sample::argmax(row),
             };
             out.push(tok);
@@ -809,8 +824,27 @@ impl Glimmer {
         gpu.read_buf(&self.buffers[pairs_buf], bytemuck::cast_slice_mut(&mut all_pairs))?;
 
         // 2. Build one calibrated tree per active slot (in parallel across CPU cores when b >= 2).
+        let coupled = coupled_gumbel_enabled();
         let tree_cfg = TreeConfig::from_env();
         let d = self.draft.as_ref().unwrap();
+        let slot_gumbels: Vec<Option<(f32, [u64; MAX_STEPS])>> = samples
+            .iter()
+            .map(|s| {
+                if !coupled {
+                    return None;
+                }
+                match s {
+                    Some((cfg, rng)) if cfg.temp > 0.0 => {
+                        let mut tr = (*rng).clone();
+                        let keys: [u64; MAX_STEPS] = std::array::from_fn(|_| tr.next_u64());
+                        Some((cfg.temp, keys))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        let acc_greedy = self.verify_budget.acceptance(false);
+        let acc_sampled = self.verify_budget.acceptance(true);
         let trees: Vec<_> = if b >= 2 {
             std::thread::scope(|s| {
                 let handles: Vec<_> = (0..b)
@@ -819,7 +853,26 @@ impl Glimmer {
                         let g_slice = &all_gates[i * draft_w * RANK..(i + 1) * draft_w * RANK];
                         let p_slice = &all_pairs[(i * draft_w + 1) * ppr..(i + 1) * draft_w * ppr];
                         let cfg_ref = &tree_cfg;
-                        s.spawn(move || d.tree_select(tok, draft_w, tree_size, ppr, g_slice, p_slice, cfg_ref))
+                        let gk = slot_gumbels[i].as_ref();
+                        let acc_ref = if gk.is_some() { &acc_sampled } else { &acc_greedy };
+                        s.spawn(move || {
+                            if coupled {
+                                d.tree_select_coupled(
+                                    tok,
+                                    draft_w,
+                                    tree_size,
+                                    ppr,
+                                    g_slice,
+                                    p_slice,
+                                    cfg_ref,
+                                    acc_ref,
+                                    gk.map(|(t, k)| (*t, k)),
+                                    None,
+                                )
+                            } else {
+                                d.tree_select(tok, draft_w, tree_size, ppr, g_slice, p_slice, cfg_ref)
+                            }
+                        })
                     })
                     .collect();
                 handles.into_iter().map(|h| h.join().expect("tree_select thread")).collect()
@@ -827,7 +880,25 @@ impl Glimmer {
         } else {
             let g_slice = &all_gates[..draft_w * RANK];
             let p_slice = &all_pairs[ppr..draft_w * ppr];
-            vec![d.tree_select(toks[0], draft_w, tree_size, ppr, g_slice, p_slice, &tree_cfg)]
+            let gk = slot_gumbels[0].as_ref();
+            let acc_ref = if gk.is_some() { &acc_sampled } else { &acc_greedy };
+            let t = if coupled {
+                d.tree_select_coupled(
+                    toks[0],
+                    draft_w,
+                    tree_size,
+                    ppr,
+                    g_slice,
+                    p_slice,
+                    &tree_cfg,
+                    acc_ref,
+                    gk.map(|(t, k)| (*t, k)),
+                    None,
+                )
+            } else {
+                d.tree_select(toks[0], draft_w, tree_size, ppr, g_slice, p_slice, &tree_cfg)
+            };
+            vec![t]
         };
         for tr in &trees {
             ensure!(tr.tokens.len() == tree_size, "unexpected batch tree size {}", tr.tokens.len());
@@ -932,13 +1003,15 @@ impl Glimmer {
         let mut compact_jobs: Vec<(usize, usize, Vec<usize>, usize)> = Vec::new();
         let mut total_acc = 0usize;
 
+        let mut budget_lanes: Vec<(bool, Vec<BudgetLabel>)> = Vec::with_capacity(b);
+
         if all_greedy {
             let mut winners = vec![0u32; total_ver_rows];
             gpu.read_buf(&self.buffers[winners_buf], bytemuck::cast_slice_mut(&mut winners))?;
             for i in 0..b {
                 let row0 = i * tree_size;
                 let mut produced = Vec::with_capacity(tree_size);
-                let (path, emitted, accepted, _last, _stop) = verify_tree_greedy(
+                let (path, emitted, accepted, last, _stop) = verify_tree_greedy(
                     &trees[i],
                     |k| Ok(winners[row0 + k]),
                     &mut |tok| {
@@ -946,6 +1019,18 @@ impl Glimmer {
                         true
                     },
                 )?;
+                if coupled {
+                    let (active, p8) = trees[i].active_len_and_parents_u8();
+                    let labels = VerifyBudget::tree_labels(
+                        &trees[i].tokens[..active],
+                        &p8[..active],
+                        &trees[i].raw_probs[..active],
+                        &trees[i].caps[..active],
+                        &path[1..emitted],
+                        last,
+                    );
+                    budget_lanes.push((false, labels));
+                }
                 total_acc += accepted;
                 observed.extend_from_slice(&produced);
                 compact_jobs.push((slot_ids[i], positions[i], path[..emitted].to_vec(), emitted));
@@ -960,12 +1045,20 @@ impl Glimmer {
                 let row0 = i * tree_size;
                 let slice = &top64[row0 * TOP64..(row0 + tree_size) * TOP64];
                 let mut produced = Vec::with_capacity(tree_size);
-                let (path, emitted, accepted, _last, _stop) = match samp {
+                let lane_sampled = matches!(samp, Some((cfg, _)) if cfg.temp > 0.0);
+                let (path, emitted, accepted, last, _stop) = match samp {
                     Some((cfg, rng)) if cfg.temp > 0.0 => {
-                        verify_tree_sampled_top64(&trees[i], slice, cfg, rng, &mut |tok| {
-                            produced.push(tok);
-                            true
-                        })?
+                        if coupled {
+                            verify_tree_gumbel_top64(&trees[i], slice, cfg, rng, &mut |tok| {
+                                produced.push(tok);
+                                true
+                            })?
+                        } else {
+                            verify_tree_sampled_top64(&trees[i], slice, cfg, rng, &mut |tok| {
+                                produced.push(tok);
+                                true
+                            })?
+                        }
                     }
                     _ => verify_tree_greedy(
                         &trees[i],
@@ -979,11 +1072,30 @@ impl Glimmer {
                         },
                     )?,
                 };
+                if coupled {
+                    let (active, p8) = trees[i].active_len_and_parents_u8();
+                    let labels = VerifyBudget::tree_labels(
+                        &trees[i].tokens[..active],
+                        &p8[..active],
+                        &trees[i].raw_probs[..active],
+                        &trees[i].caps[..active],
+                        &path[1..emitted],
+                        last,
+                    );
+                    budget_lanes.push((lane_sampled, labels));
+                }
                 total_acc += accepted;
                 observed.extend_from_slice(&produced);
                 compact_jobs.push((slot_ids[i], positions[i], path[..emitted].to_vec(), emitted));
                 out_tokens.push(produced);
             }
+        }
+        if !budget_lanes.is_empty() {
+            let refs: Vec<(bool, &[BudgetLabel])> = budget_lanes
+                .iter()
+                .map(|(s, v)| (*s, v.as_slice()))
+                .collect();
+            self.verify_budget.observe(&refs);
         }
 
         self.compact_tree_kv_batch(gpu, &compact_jobs)?;
