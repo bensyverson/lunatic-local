@@ -224,6 +224,11 @@ int lmtl_wait_cmd(
     char* err_out,
     size_t err_cap
 );
+int lmtl_settle_async(
+    LmtlDevice* dev,
+    char* err_out,
+    size_t err_cap
+);
 void lmtl_recorded_destroy(LmtlDevice* dev, LmtlRecorded* rec);
 
 LmtlIoFile* lmtl_io_open(LmtlDevice* dev, const char* path, char* err_out, size_t err_cap);

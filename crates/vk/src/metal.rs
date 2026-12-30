@@ -245,6 +245,11 @@ unsafe extern "C" {
         err_out: *mut c_char,
         err_cap: usize,
     ) -> i32;
+    fn lmtl_settle_async(
+        dev: *mut LmtlDevice,
+        err_out: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
     fn lmtl_recorded_destroy(dev: *mut LmtlDevice, rec: *mut LmtlRecorded);
 
     fn lmtl_io_open(
@@ -1648,6 +1653,17 @@ impl Gpu {
             bail!("Metal wait_cmd failed: {}", err_from_buf(&err));
         }
         Ok(secs)
+    }
+
+    /// Wait for all currently in-flight asynchronous Metal submissions to finish before mutating
+    /// shared buffers or dropping speculative tail work.
+    pub fn settle_async(&self) -> Result<()> {
+        let mut err = [0 as c_char; 1024];
+        let rc = unsafe { lmtl_settle_async(self.dev.raw, err.as_mut_ptr(), err.len()) };
+        if rc != 0 {
+            bail!("Metal settle_async failed: {}", err_from_buf(&err));
+        }
+        Ok(())
     }
 
     pub fn run_many(&self, items: &[(&Pipe, &[u8], u32)], iters: u32) -> Result<f64> {
