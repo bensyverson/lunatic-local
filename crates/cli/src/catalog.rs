@@ -1752,8 +1752,18 @@ pub fn estimate_mem_gib(
         rep + sharded / tp
     };
     if model.arch == "muse-glimmer" {
-        let kv_scale = if tp <= 1.0 { 1.0 } else { 0.5 }; // TP>=2 shards/replicates to 1 local KV head
-        return weights_per_gpu + glimmer_kv_gib(ctx, slots) * kv_scale + model.fixed_gib;
+        let kv = if !cuda && slots > 1 {
+            let swa_ring = f64::from(ctx.min(2048 + 1024));
+            let extra_ctx = f64::from(ctx.min(65_536));
+            (39.0 * swa_ring * f64::from(slots)
+                + 13.0 * (f64::from(ctx) + extra_ctx * f64::from(slots - 1)))
+                * 1024.0
+                / GIB
+        } else {
+            let kv_scale = if tp <= 1.0 { 1.0 } else { 0.5 }; // TP>=2 shards/replicates to 1 local KV head
+            glimmer_kv_gib(ctx, slots) * kv_scale
+        };
+        return weights_per_gpu + kv + model.fixed_gib;
     }
     if model.arch == "nemochonk" {
         // Single MQA KV head + indexer caches are replicated per rank; GDP state and routed

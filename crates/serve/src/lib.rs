@@ -2616,20 +2616,40 @@ impl Engine {
             if g.meta.get_str("general.architecture") == Some("muse-glimmer") {
                 {
                     anyhow::ensure!(tp_size == 1, "native Glimmer is single-GPU only");
+                    let metal_slots = std::env::var("LUNATIC_SLOTS")
+                        .ok()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(1)
+                        .max(1);
+                    anyhow::ensure!(
+                        (1..=4).contains(&metal_slots),
+                        "Muse Glimmer Metal supports --slots 1..=4 (got --slots {metal_slots})"
+                    );
                     let auto_df = if draft_path.is_none() && n_draft > 0 {
                         model::qwen4_dflash2_gpu::discover_qwen4_dflash2(model, None)
                     } else {
                         None
                     };
                     let eff_draft = draft_path.or(auto_df.as_deref());
-                    let (gpu, mut glimmer) = match model::glimmer::Glimmer::open_opts(&g, ctx, eff_draft, n_draft, draft_path.is_none()) {
+                    let (gpu, mut glimmer) = match model::glimmer::Glimmer::open_opts_slots(
+                        &g,
+                        ctx,
+                        eff_draft,
+                        n_draft,
+                        draft_path.is_none(),
+                        metal_slots,
+                    ) {
                         Ok(pair) => pair,
-                        Err(err) if draft_path.is_none() && eff_draft.is_some() => {
+                        Err(err)
+                            if draft_path.is_none()
+                                && eff_draft.is_some()
+                                && !err.to_string().contains("multi-slot") =>
+                        {
                             eprintln!(
                                 "lunatic-local: skipping auto-discovered Glimmer DFlash-2 {}: {err:#}",
                                 eff_draft.unwrap().display()
                             );
-                            model::glimmer::Glimmer::open(&g, ctx, None, 0)?
+                            model::glimmer::Glimmer::open_opts_slots(&g, ctx, None, 0, false, metal_slots)?
                         }
                         Err(err) => return Err(err),
                     };
@@ -3515,6 +3535,8 @@ impl Engine {
     /// Active concurrent request slot count configured for this engine.
     pub fn num_slots(&self) -> usize {
         match &self.backend {
+            #[cfg(all(feature = "vulkan", target_os = "macos"))]
+            Backend::Vulkan { graph: ModelGraph::Glimmer(gl), .. } => gl.num_slots().max(1),
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph: ModelGraph::Inkling(ig, _), .. } => ig.n_seq_slots,
             #[cfg(feature = "vulkan")]
@@ -6244,7 +6266,7 @@ pub fn drain_generation_queue(
                 }
             }
         }
-        let (q_len, has_queued_mm, front_is_sampled_cuda, front_is_sampled_vulkan) = {
+        let (q_len, has_queued_mm, front_is_sampled_cuda, front_is_sampled_vulkan, front_exceeds_batch_cap) = {
             let mut q = queue.lock().unwrap();
             // Drop dead (disconnected/cancelled) entries before counting so a lone live request
             // is not pushed into the multi-slot batcher by a stale entry, logging each dropped client.
@@ -6288,7 +6310,26 @@ pub fn drain_generation_queue(
                     false
                 }
             };
-            (q.len(), is_mm, sampled_cuda, sampled_vulkan)
+            // Requests whose prompt + generation budget exceed `slot_ctx_cap` run on the c=1 slot 0 fast path (full ctx).
+            let exceeds_cap = {
+                #[cfg(all(feature = "vulkan", target_os = "macos"))]
+                {
+                    if let Backend::Vulkan { graph: ModelGraph::Glimmer(gl), .. } = &eng.backend {
+                        let cap = gl.slot_ctx_cap();
+                        gl.num_slots() > 1
+                            && q.front().is_some_and(|r| {
+                                r.ids.len() >= cap || r.ids.len().saturating_add(r.max_new) > cap
+                            })
+                    } else {
+                        false
+                    }
+                }
+                #[cfg(not(all(feature = "vulkan", target_os = "macos")))]
+                {
+                    false
+                }
+            };
+            (q.len(), is_mm, sampled_cuda, sampled_vulkan, exceeds_cap)
         };
         if q_len == 0 && mem_alone_item.is_none() {
             // Another look if a client left just now, for whom lanes were waiting.
@@ -6298,11 +6339,18 @@ pub fn drain_generation_queue(
             }
             break;
         }
-        if mem_alone_item.is_some() || has_queued_mm || max_slots <= 1 || front_is_sampled_vulkan || (q_len == 1 && !front_is_sampled_cuda) {
+        if mem_alone_item.is_some()
+            || has_queued_mm
+            || max_slots <= 1
+            || front_is_sampled_vulkan
+            || front_exceeds_batch_cap
+            || (q_len == 1 && !front_is_sampled_cuda)
+        {
             let from_mem_alone = mem_alone_item.is_some();
-            // A queued image or a sampled request that forces the single path drains in plain FIFO order: otherwise
-            // the class order could hold it behind newer chat and pin a multi-slot server to the serial path.
-            let classed = !(has_queued_mm || front_is_sampled_vulkan);
+            // A queued image, oversized prompt, or sampled request that forces the single path drains in plain FIFO
+            // order: otherwise the class order could hold it behind newer chat and pin a multi-slot server to the
+            // serial path.
+            let classed = !(has_queued_mm || front_is_sampled_vulkan || front_exceeds_batch_cap);
             let Some(mut item) = mem_alone_item.or_else(|| {
                 pop_next(&eng, queue, queue_policy_sjf() && !has_queued_mm, &slice_cold, slice_tokens > 0, classed)
             }) else {
@@ -6578,8 +6626,298 @@ pub fn drain_generation_queue(
             continue;
         }
 
-        // Multi-slot continuous batching for Vulkan engines (`--slots > 1`, greedy text-only).
+        // Multi-slot continuous batching for native macOS Metal Glimmer (`--slots 2..=4`,
+        // greedy & stochastic sampling + batched DFlash-2 tree speculative decoding).
         let eng_tok = eng.tok.clone();
+        #[cfg(all(feature = "vulkan", target_os = "macos"))]
+        if let Backend::Vulkan { gpu, graph: ModelGraph::Glimmer(gl), .. } = &mut eng.backend {
+            if gl.num_slots() > 1 {
+                struct MetalGlimmerSlot {
+                    slot: usize,
+                    cur_tok: u32,
+                    pos: usize,
+                    emitted: usize,
+                    max_new: usize,
+                    sample: Option<(model::sample::SampleCfg, model::sample::Rng)>,
+                    stops: Vec<u32>,
+                    error_out: Option<Arc<Mutex<Option<String>>>>,
+                    tx: tokio::sync::mpsc::UnboundedSender<u32>,
+                    cancel: Arc<std::sync::atomic::AtomicBool>,
+                }
+                let slot_ctx_cap = gl.slot_ctx_cap();
+                let mut free_slots: Vec<usize> = (0..max_slots).rev().collect();
+                let mut active: Vec<MetalGlimmerSlot> = Vec::with_capacity(max_slots);
+                let mut spec_cooldown: usize = 0;
+                let mut spec_low_streak: usize = 0;
+
+                loop {
+                    let mut to_admit: Vec<(usize, QueuedGenReq)> = Vec::new();
+                    {
+                        let mut q = queue.lock().unwrap();
+                        while !free_slots.is_empty() && !q.is_empty() {
+                            if q.front().is_some_and(|r| r.mm.is_some()) {
+                                break;
+                            }
+                            // Leave requests exceeding `slot_ctx_cap` (prompt + max_new) queued so they run
+                            // on `c = 1` slot 0 (which retains full `ctx`) once this batched wave drains.
+                            if q.front().is_some_and(|r| {
+                                r.ids.len() >= slot_ctx_cap
+                                    || r.ids.len().saturating_add(r.max_new) > slot_ctx_cap
+                            }) {
+                                break;
+                            }
+                            let req = q.pop_front().unwrap();
+                            if req.tx.is_closed() || req.cancel.load(std::sync::atomic::Ordering::Acquire) {
+                                continue;
+                            }
+                            if req.ids.is_empty() || req.max_new == 0 {
+                                set_gen_error(
+                                    &req.error_out,
+                                    &format!(
+                                        "prompt length {} / max_new {} cannot be admitted to a batched slot",
+                                        req.ids.len(),
+                                        req.max_new,
+                                    ),
+                                );
+                                continue;
+                            }
+                            let sl = free_slots.pop().unwrap();
+                            to_admit.push((sl, req));
+                        }
+                    }
+
+                    if !to_admit.is_empty() {
+                        let mut ok = true;
+                        for &(sl, _) in &to_admit {
+                            if let Err(e) = gl.reset_seq_slot(sl) {
+                                let msg = format!("{e:#}");
+                                eprintln!("glimmer reset_seq_slot({sl}) failed: {msg}");
+                                for (_, req) in &to_admit {
+                                    set_gen_error(&req.error_out, &msg);
+                                }
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            let mut admit_rngs: Vec<Option<(model::sample::SampleCfg, model::sample::Rng)>> =
+                                to_admit
+                                    .iter()
+                                    .map(|(_, r)| r.sample.as_ref().map(|(c, s)| (c.clone(), model::sample::Rng::new(*s))))
+                                    .collect();
+                            let prefill_res = {
+                                let mut req_views: Vec<(usize, &[u32], Option<(&model::sample::SampleCfg, &mut model::sample::Rng)>)> =
+                                    to_admit
+                                        .iter()
+                                        .zip(admit_rngs.iter_mut())
+                                        .map(|((sl, r), sr)| (*sl, r.ids.as_slice(), sr.as_mut().map(|(c, rng)| (&*c, rng))))
+                                        .collect();
+                                gl.prefill_ragged_slots(gpu, &mut req_views)
+                            };
+                            match prefill_res {
+                                Ok((first_toks, cached_hits)) => {
+                                    if first_toks.len() != to_admit.len() || cached_hits.len() != to_admit.len() {
+                                        let msg = format!(
+                                            "glimmer prefill_ragged_slots returned {} token(s) for {} request(s)",
+                                            first_toks.len(),
+                                            to_admit.len()
+                                        );
+                                        for (sl, req) in &to_admit {
+                                            set_gen_error(&req.error_out, &msg);
+                                            let _ = gl.reset_seq_slot(*sl);
+                                            free_slots.push(*sl);
+                                        }
+                                    } else {
+                                        for (((sl, req), (tok0, hit)), samp_rng) in to_admit
+                                            .into_iter()
+                                            .zip(first_toks.into_iter().zip(cached_hits))
+                                            .zip(admit_rngs)
+                                        {
+                                            if let Some(ref c_out) = req.cached_out {
+                                                c_out.store(hit, std::sync::atomic::Ordering::Release);
+                                            }
+                                            let rep = if hit > 0 {
+                                                prefix_cache::PrefixReport {
+                                                    prompt_tokens: req.ids.len(),
+                                                    restored_tokens: hit,
+                                                    best_lcp_tokens: hit,
+                                                    reason: prefix_cache::MissReason::PrefixHit,
+                                                    ..Default::default()
+                                                }
+                                            } else {
+                                                prefix_cache::PrefixReport::disabled(req.ids.len())
+                                            };
+                                            publish_prefix_report(eng_tok.as_ref(), rep, &req.prefix_report_out);
+                                            if req.stops.contains(&tok0) || req.tx.send(tok0).is_err() || req.max_new <= 1 {
+                                                let _ = gl.reset_seq_slot(sl);
+                                                free_slots.push(sl);
+                                            } else {
+                                                active.push(MetalGlimmerSlot {
+                                                    slot: sl,
+                                                    cur_tok: tok0,
+                                                    pos: req.ids.len(),
+                                                    emitted: 1,
+                                                    max_new: req.max_new,
+                                                    sample: samp_rng,
+                                                    stops: req.stops,
+                                                    error_out: req.error_out,
+                                                    tx: req.tx,
+                                                    cancel: req.cancel,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    let msg = format!("{e:#}");
+                                    eprintln!("glimmer prefill_ragged_slots failed: {msg}");
+                                    exit_if_device_lost(&e);
+                                    for (_, req) in &to_admit {
+                                        set_gen_error(&req.error_out, &msg);
+                                    }
+                                    for (sl, _) in &to_admit {
+                                        let _ = gl.reset_seq_slot(*sl);
+                                        free_slots.push(*sl);
+                                    }
+                                }
+                            }
+                        } else {
+                            for (sl, _) in &to_admit {
+                                free_slots.push(*sl);
+                            }
+                        }
+                    }
+
+                    // Drop any slots cancelled between steps.
+                    let mut live = Vec::with_capacity(active.len());
+                    for st in active {
+                        if st.tx.is_closed() || st.cancel.load(std::sync::atomic::Ordering::Acquire) {
+                            let _ = gl.reset_seq_slot(st.slot);
+                            free_slots.push(st.slot);
+                        } else {
+                            live.push(st);
+                        }
+                    }
+                    active = live;
+                    if active.is_empty() {
+                        break;
+                    }
+
+                    let b_slots: Vec<usize> = active.iter().map(|s| s.slot).collect();
+                    let b_toks: Vec<u32> = active.iter().map(|s| s.cur_tok).collect();
+                    let b_pos: Vec<usize> = active.iter().map(|s| s.pos).collect();
+
+                    if spec_cooldown == 0 && gl.can_batched_spec_with_samples(&b_slots, &b_pos, active.len()) {
+                        let spec_res = {
+                            let mut b_samp: Vec<Option<(&model::sample::SampleCfg, &mut model::sample::Rng)>> = active
+                                .iter_mut()
+                                .map(|s| s.sample.as_mut().map(|(c, rng)| (&*c, rng)))
+                                .collect();
+                            gl.step_batched_spec_slots_with_samples(gpu, &b_slots, &b_toks, &b_pos, &mut b_samp)
+                        };
+                        let multi_preds = match spec_res {
+                            Ok(p) => p,
+                            Err(e) => {
+                                let msg = format!("{e:#}");
+                                eprintln!("glimmer step_batched_spec_slots_with_samples failed: {msg}");
+                                exit_if_device_lost(&e);
+                                for st in &active {
+                                    set_gen_error(&st.error_out, &msg);
+                                    let _ = gl.reset_seq_slot(st.slot);
+                                }
+                                break;
+                            }
+                        };
+                        let tot_prod: usize = multi_preds.iter().map(|v| v.len()).sum();
+                        if tot_prod * 20 < multi_preds.len() * 23 {
+                            spec_low_streak += 1;
+                            if spec_low_streak >= 6 {
+                                spec_cooldown = 4;
+                                spec_low_streak = 0;
+                            }
+                        } else {
+                            spec_low_streak = 0;
+                        }
+                        let mut next_active = Vec::with_capacity(active.len());
+                        for (mut st, toks) in active.into_iter().zip(multi_preds) {
+                            let mut done = false;
+                            for tok in toks {
+                                if st.cancel.load(std::sync::atomic::Ordering::Acquire) {
+                                    done = true;
+                                    break;
+                                }
+                                st.pos += 1;
+                                if st.stops.contains(&tok) {
+                                    done = true;
+                                    break;
+                                }
+                                if st.tx.send(tok).is_err() {
+                                    done = true;
+                                    break;
+                                }
+                                st.emitted += 1;
+                                st.cur_tok = tok;
+                                if st.emitted >= st.max_new || st.pos >= slot_ctx_cap {
+                                    done = true;
+                                    break;
+                                }
+                            }
+                            if done {
+                                let _ = gl.reset_seq_slot(st.slot);
+                                free_slots.push(st.slot);
+                            } else {
+                                next_active.push(st);
+                            }
+                        }
+                        active = next_active;
+                        continue;
+                    }
+
+                    spec_cooldown = spec_cooldown.saturating_sub(1);
+                    let plain_res = {
+                        let mut b_samp: Vec<Option<(&model::sample::SampleCfg, &mut model::sample::Rng)>> = active
+                            .iter_mut()
+                            .map(|s| s.sample.as_mut().map(|(c, rng)| (&*c, rng)))
+                            .collect();
+                        gl.step_batched_slots(gpu, &b_slots, &b_toks, &b_pos, &mut b_samp)
+                    };
+                    let preds = match plain_res {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let msg = format!("{e:#}");
+                            eprintln!("glimmer step_batched_slots failed: {msg}");
+                            exit_if_device_lost(&e);
+                            for st in &active {
+                                set_gen_error(&st.error_out, &msg);
+                                let _ = gl.reset_seq_slot(st.slot);
+                            }
+                            break;
+                        }
+                    };
+                    let mut next_active = Vec::with_capacity(active.len());
+                    for (mut st, tok) in active.into_iter().zip(preds) {
+                        st.pos += 1;
+                        if st.stops.contains(&tok) || st.tx.send(tok).is_err() {
+                            let _ = gl.reset_seq_slot(st.slot);
+                            free_slots.push(st.slot);
+                            continue;
+                        }
+                        st.emitted += 1;
+                        if st.emitted >= st.max_new || st.pos >= slot_ctx_cap {
+                            let _ = gl.reset_seq_slot(st.slot);
+                            free_slots.push(st.slot);
+                            continue;
+                        }
+                        st.cur_tok = tok;
+                        next_active.push(st);
+                    }
+                    active = next_active;
+                }
+                continue;
+            }
+        }
+
+        // Multi-slot continuous batching for Vulkan engines (`--slots > 1`, greedy text-only).
         #[cfg(feature = "vulkan")]
         if let Backend::Vulkan { gpu, graph: ModelGraph::Inkling(ig, _), .. } = &mut eng.backend {
             let ctx_cap = ig.ctx;

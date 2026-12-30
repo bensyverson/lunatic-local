@@ -7,11 +7,11 @@ use std::sync::{
 };
 
 #[repr(C)]
-struct LmtlDevice {
+pub(crate) struct LmtlDevice {
     _priv: [u8; 0],
 }
 #[repr(C)]
-struct LmtlBuf {
+pub(crate) struct LmtlBuf {
     _priv: [u8; 0],
 }
 #[repr(C)]
@@ -24,6 +24,10 @@ struct LmtlRecorded {
 }
 #[repr(C)]
 struct LmtlIoFile {
+    _priv: [u8; 0],
+}
+#[repr(C)]
+pub(crate) struct LmtlEvent {
     _priv: [u8; 0],
 }
 
@@ -56,6 +60,8 @@ const LMTL_OP_DISPATCH: u32 = 0;
 const LMTL_OP_COPY: u32 = 1;
 const LMTL_OP_FILL: u32 = 2;
 const LMTL_OP_DISPATCH_INDIRECT: u32 = 3;
+const LMTL_OP_SIGNAL_EVENT: u32 = 4;
+const LMTL_OP_WAIT_EVENT: u32 = 5;
 
 #[repr(C)]
 struct LmtlOp {
@@ -77,6 +83,8 @@ struct LmtlOp {
     dst_off: u64,
     size: u64,
     fill_val: u32,
+    event: *mut LmtlEvent,
+    event_val: u64,
 }
 
 unsafe extern "C" {
@@ -89,6 +97,13 @@ unsafe extern "C" {
     fn lmtl_buf_import(
         dev: *mut LmtlDevice,
         host_ptr: *mut c_void,
+        size: u64,
+        err_out: *mut c_char,
+        err_cap: usize,
+    ) -> *mut LmtlBuf;
+    fn lmtl_buf_from_iosurface(
+        dev: *mut LmtlDevice,
+        iosurface_ref: *mut c_void,
         size: u64,
         err_out: *mut c_char,
         err_cap: usize,
@@ -340,6 +355,22 @@ unsafe impl Send for Gpu {}
 unsafe impl Sync for Gpu {}
 
 /// a dispatch or an offset device copy inside one submission
+/// Borrowed handle to a Metal `MTLSharedEvent` owned by an `ane::AneHandoff`.
+#[derive(Clone, Copy)]
+pub struct SharedEventRef<'a> {
+    pub(crate) raw: *mut LmtlEvent,
+    _marker: std::marker::PhantomData<&'a ()>,
+}
+
+impl<'a> SharedEventRef<'a> {
+    pub(crate) fn from_raw(raw: *mut LmtlEvent) -> Self {
+        Self {
+            raw,
+            _marker: std::marker::PhantomData,
+        }
+    }
+}
+
 pub enum Item<'a> {
     Dispatch(&'a Pipe, &'a [u8], u32),
     /// 2D compute dispatch (groups_x, groups_y, barrier_before)
@@ -350,6 +381,10 @@ pub enum Item<'a> {
     DispatchIndirect(&'a Pipe, &'a [u8], &'a Buf, u64, bool),
     Copy(&'a Buf, u64, &'a Buf, u64, u64),
     Fill(&'a Buf, u64, u64, u32, bool),
+    /// Signal a Metal shared event (e.g. to release a queued ANE evaluation).
+    SignalEvent(SharedEventRef<'a>, u64),
+    /// Wait on a Metal shared event (e.g. for an ANE evaluation to finish).
+    WaitEvent(SharedEventRef<'a>, u64),
 }
 
 pub struct RecordedCmd {
@@ -1107,6 +1142,32 @@ impl Gpu {
         })
     }
 
+    pub(crate) fn raw_device(&self) -> *mut LmtlDevice {
+        self.dev.raw
+    }
+
+    pub(crate) unsafe fn wrap_iosurface(&self, iosurface_ref: *mut c_void, size: u64) -> Result<Buf> {
+        let mut err = [0 as c_char; 512];
+        let raw = unsafe {
+            lmtl_buf_from_iosurface(self.dev.raw, iosurface_ref, size, err.as_mut_ptr(), err.len())
+        };
+        if raw.is_null() {
+            bail!("Metal wrap_iosurface failed: {}", err_from_buf(&err));
+        }
+        let ptr = unsafe { lmtl_buf_host_ptr(raw) };
+        let gpu_addr = unsafe { lmtl_buf_gpu_addr(raw) };
+        self.allocated.fetch_add(size, Ordering::Relaxed);
+        Ok(Buf {
+            raw,
+            size,
+            ptr,
+            host_visible: true,
+            gpu_addr,
+            dev: Arc::clone(&self.dev),
+            _parent_region: None,
+        })
+    }
+
     fn item_to_op(it: &Item<'_>, default_bar: bool) -> LmtlOp {
         match it {
             Item::Dispatch(pipe, push, gx) => LmtlOp {
@@ -1128,6 +1189,8 @@ impl Gpu {
                 dst_off: 0,
                 size: 0,
                 fill_val: 0,
+                event: std::ptr::null_mut(),
+                event_val: 0,
             },
             Item::Dispatch2(pipe, push, gx, gy, bar) => LmtlOp {
                 kind: LMTL_OP_DISPATCH,
@@ -1148,6 +1211,8 @@ impl Gpu {
                 dst_off: 0,
                 size: 0,
                 fill_val: 0,
+                event: std::ptr::null_mut(),
+                event_val: 0,
             },
             Item::Dispatch3(pipe, push, gx, gy, gz, bar) => LmtlOp {
                 kind: LMTL_OP_DISPATCH,
@@ -1168,6 +1233,8 @@ impl Gpu {
                 dst_off: 0,
                 size: 0,
                 fill_val: 0,
+                event: std::ptr::null_mut(),
+                event_val: 0,
             },
             Item::DispatchIndirect(pipe, push, ind_buf, ind_off, bar) => LmtlOp {
                 kind: LMTL_OP_DISPATCH_INDIRECT,
@@ -1188,6 +1255,8 @@ impl Gpu {
                 dst_off: 0,
                 size: 0,
                 fill_val: 0,
+                event: std::ptr::null_mut(),
+                event_val: 0,
             },
             Item::Copy(src, src_off, dst, dst_off, size) => LmtlOp {
                 kind: LMTL_OP_COPY,
@@ -1208,6 +1277,8 @@ impl Gpu {
                 dst_off: *dst_off,
                 size: *size,
                 fill_val: 0,
+                event: std::ptr::null_mut(),
+                event_val: 0,
             },
             Item::Fill(dst, dst_off, size, val, bar) => LmtlOp {
                 kind: LMTL_OP_FILL,
@@ -1228,6 +1299,52 @@ impl Gpu {
                 dst_off: *dst_off,
                 size: *size,
                 fill_val: *val,
+                event: std::ptr::null_mut(),
+                event_val: 0,
+            },
+            Item::SignalEvent(ev, val) => LmtlOp {
+                kind: LMTL_OP_SIGNAL_EVENT,
+                barrier_before: 0,
+                pipe: std::ptr::null_mut(),
+                bufs: std::ptr::null(),
+                n_bufs: 0,
+                push_ptr: std::ptr::null(),
+                push_len: 0,
+                push_slot: 0xFF,
+                gx: 0,
+                gy: 0,
+                gz: 0,
+                lx: 0,
+                src: std::ptr::null_mut(),
+                src_off: 0,
+                dst: std::ptr::null_mut(),
+                dst_off: 0,
+                size: 0,
+                fill_val: 0,
+                event: ev.raw,
+                event_val: *val,
+            },
+            Item::WaitEvent(ev, val) => LmtlOp {
+                kind: LMTL_OP_WAIT_EVENT,
+                barrier_before: 0,
+                pipe: std::ptr::null_mut(),
+                bufs: std::ptr::null(),
+                n_bufs: 0,
+                push_ptr: std::ptr::null(),
+                push_len: 0,
+                push_slot: 0xFF,
+                gx: 0,
+                gy: 0,
+                gz: 0,
+                lx: 0,
+                src: std::ptr::null_mut(),
+                src_off: 0,
+                dst: std::ptr::null_mut(),
+                dst_off: 0,
+                size: 0,
+                fill_val: 0,
+                event: ev.raw,
+                event_val: *val,
             },
         }
     }

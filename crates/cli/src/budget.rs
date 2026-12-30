@@ -594,10 +594,11 @@ pub fn report_gguf_tp_backend_with_family(
     }
     if arch == "muse-glimmer" {
         let cfg = model::glimmer_vk::GlimmerConfig::from_gguf(g)?;
+        let metal_multi = !is_cuda && cfg!(target_os = "macos") && tp == 1 && (1..=4).contains(&slots);
         anyhow::ensure!(
-            (slots == 1 || (is_cuda && tp == 1 && (1..=64).contains(&slots)))
+            (slots == 1 || metal_multi || (is_cuda && tp == 1 && (1..=64).contains(&slots)))
                 && (tp == 1 || (is_cuda && matches!(tp, 2 | 4))),
-            "Glimmer requires one slot (or --slots 1..=64 on CUDA TP=1) and TP=1 (CUDA Q4_K also supports TP=2 or 4)"
+            "Glimmer requires one slot (or --slots 1..=4 on macOS Metal / --slots 1..=64 on CUDA TP=1) and TP=1 (CUDA Q4_K also supports TP=2 or 4)"
         );
         let q4k = is_cuda && slots == 1 && glimmer_cuda_q4k(g, tp)?;
         let mut weights_bytes = 0u64;
@@ -631,6 +632,17 @@ pub fn report_gguf_tp_backend_with_family(
         let glob_kv = cfg.n_global_layers() as f64 * ctx as f64 * 2.0 * local_nkv * glob_bytes_per_head;
         let kv_gib = if slots <= 1 {
             (swa_kv + glob_kv) * slots as f64 / GIB
+        } else if metal_multi {
+            let swa_ring_m = (ctx.min(cfg.n_swa + 1024)) as f64;
+            let metal_bph = if force_q8 { q8 } else { fp16 };
+            let all_swa = cfg.n_swa_layers() as f64 * swa_ring_m * 2.0 * local_nkv * metal_bph * slots as f64;
+            let extra_ctx = (ctx.min(65_536)) as f64;
+            let all_glob = cfg.n_global_layers() as f64
+                * (ctx as f64 + extra_ctx * (slots - 1) as f64)
+                * 2.0
+                * local_nkv
+                * metal_bph;
+            (all_swa + all_glob) / GIB
         } else {
             let slot_swa_ring =
                 cfg.n_swa as f64 + if limit_gib >= 60.0 && cfg.n_swa >= 1024 { 512.0 } else { 64.0 };
