@@ -497,7 +497,8 @@ pub fn verify_lane_reject_cpu(
 }
 
 fn da_shader_src(op: u32, emb_fmt: u32) -> String {
-    format!("#define Q4_DA_OP {op}u\n#define Q4_EMB_FMT {emb_fmt}u\n{QWEN4_DA_MSL}")
+    // Keep `// @lunatic:math=safe` at byte 0 so `metal_rt.mm` enables `MTLMathModeSafe`.
+    format!("// @lunatic:math=safe\n#define Q4_DA_OP {op}u\n#define Q4_EMB_FMT {emb_fmt}u\n{QWEN4_DA_MSL}")
 }
 
 /// Number of parallel partitions per row in two-pass `extract_top64` (`Q4_DA_OP == 0` -> `Q4_DA_OP == 4`).
