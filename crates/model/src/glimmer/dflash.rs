@@ -1473,6 +1473,22 @@ impl Draft {
     pub(super) fn shortlist_needs_reset(&self) -> bool {
         self.shortlist_vocab.as_ref().is_some_and(|sl| sl.needs_reset)
     }
+    pub(super) fn has_dynamic_shortlist(&self) -> bool {
+        self.shortlist_vocab.is_some()
+    }
+    pub(super) fn push_single_tail_items<'a>(&'a self, n: u32, include_head: bool, out: &mut Vec<Item<'a>>) {
+        for layer in &self.layers {
+            push_draft_steps(layer, n, out);
+        }
+        push_draft_steps(&self.output, n, out);
+        if include_head {
+            self.push_single_head_items(n, out);
+        }
+    }
+    pub(super) fn push_single_head_items<'a>(&'a self, n: u32, out: &mut Vec<Item<'a>>) {
+        push_draft_steps(&self.propose_head, n, out);
+        out.push(self.shortlist_step.item(n));
+    }
     pub(super) fn propose_head_batch_slice(&self) -> &[Step] {
         &self.propose_head_batch
     }
@@ -3392,6 +3408,301 @@ fn spec_gpu_matches_verify_tree_gumbel_and_greedy_exact() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn op25_commit_prep_and_op26_draft_ahead_prep_exact() -> Result<()> {
+    let Some(gpu) = super::tests::hardware_gpu(Gpu::new())? else {
+        return Ok(());
+    };
+    use crate::spec_gpu::SpecLaneOut;
+    use super::batch::{BatchRow, BatchTile};
+
+    // --- 1. Test OP 25 (commit_prep) for single-slot (contiguous + non-contiguous) and multi-slot (B=3) ---
+    let lanes_out_buf = gpu.alloc((4 * std::mem::size_of::<SpecLaneOut>()) as u64)?;
+    let cfg_buf = gpu.alloc((4 * std::mem::size_of::<DecodeAheadLaneCfg>()) as u64)?;
+    let compact_frame_buf = gpu.alloc(1024)?;
+    let op25 = pipeline(&gpu, 25, 0, &[&lanes_out_buf, &cfg_buf, &compact_frame_buf])?;
+
+    // 1a. Single-slot non-contiguous path [0, 2, 5, 9]
+    let mut lo = [SpecLaneOut::default(); 4];
+    lo[0].retained_count = 4;
+    lo[0].retained_rows[..4].copy_from_slice(&[0, 2, 5, 9]);
+    let mut cfgs = [DecodeAheadLaneCfg::default(); 4];
+    cfgs[0] = DecodeAheadLaneCfg {
+        start_pos: 120,
+        swa_base: 0,
+        swa_ring: 3072,
+        glob_base: 0,
+        glob_ring: 8192,
+        draft_w: 16,
+        max_ver_n: 16,
+        pad0: 0,
+    };
+    gpu.write_buf(&lanes_out_buf, bytemuck::cast_slice(&lo))?;
+    gpu.write_buf(&cfg_buf, bytemuck::cast_slice(&cfgs))?;
+    let p_single: [u32; 8] = [1, 0, 0, 0, 0, 0, 0, 0];
+    gpu.run_items(&[Item::Dispatch2(&op25, bytemuck::cast_slice(&p_single), 1, 1, true)], 1)?;
+    let mut cf_host = vec![0u32; 256];
+    gpu.read_buf(&compact_frame_buf, bytemuck::cast_slice_mut(&mut cf_host))?;
+    assert_eq!(&cf_host[..4], &[120, 4, 0, 0]);
+    assert_eq!(&cf_host[8..12], &[0, 2, 5, 9]);
+
+    // 1b. Single-slot contiguous path [0, 1, 2] -> must collapse len to 1 (OP 19 no-op)
+    lo[0].retained_count = 3;
+    lo[0].retained_rows[..3].copy_from_slice(&[0, 1, 2]);
+    gpu.write_buf(&lanes_out_buf, bytemuck::cast_slice(&lo))?;
+    gpu.run_items(&[Item::Dispatch2(&op25, bytemuck::cast_slice(&p_single), 1, 1, true)], 1)?;
+    gpu.read_buf(&compact_frame_buf, bytemuck::cast_slice_mut(&mut cf_host))?;
+    assert_eq!(&cf_host[..4], &[120, 1, 0, 0]);
+
+    // 1c. Multi-slot B=3: lane 0 non-contiguous, lane 1 contiguous, lane 2 non-contiguous
+    lo[0].retained_count = 3;
+    lo[0].retained_rows[..3].copy_from_slice(&[0, 3, 7]);
+    lo[1].retained_count = 4;
+    lo[1].retained_rows[..4].copy_from_slice(&[0, 1, 2, 3]);
+    lo[2].retained_count = 2;
+    lo[2].retained_rows[..2].copy_from_slice(&[0, 6]);
+    for j in 0..3 {
+        cfgs[j] = DecodeAheadLaneCfg {
+            start_pos: 50 + j as u32 * 100,
+            swa_base: j as u32 * 3072,
+            swa_ring: 3072,
+            glob_base: if j == 0 { 0 } else { 8192 + (j as u32 - 1) * 4096 },
+            glob_ring: if j == 0 { 8192 } else { 4096 },
+            draft_w: 10,
+            max_ver_n: 10,
+            pad0: 0,
+        };
+    }
+    gpu.write_buf(&lanes_out_buf, bytemuck::cast_slice(&lo))?;
+    gpu.write_buf(&cfg_buf, bytemuck::cast_slice(&cfgs))?;
+    let p_batch: [u32; 8] = [3, 1, 0, 0, 0, 0, 0, 0];
+    gpu.run_items(&[Item::Dispatch2(&op25, bytemuck::cast_slice(&p_batch), 1, 1, true)], 1)?;
+    gpu.read_buf(&compact_frame_buf, bytemuck::cast_slice_mut(&mut cf_host))?;
+    assert_eq!(cf_host[0], 0xFFFF_FFFFu32);
+    assert_eq!(cf_host[1], 3);
+    // lane 0 (non-contiguous)
+    assert_eq!(&cf_host[8..14], &[50, 3, 0, 3072, 0, 8192]);
+    assert_eq!(&cf_host[14..17], &[0, 3, 7]);
+    // lane 1 (contiguous -> len collapsed to 1)
+    assert_eq!(&cf_host[32..38], &[150, 1, 3072, 3072, 8192, 4096]);
+    // lane 2 (non-contiguous)
+    assert_eq!(&cf_host[56..62], &[250, 2, 6144, 3072, 12288, 4096]);
+    assert_eq!(&cf_host[62..64], &[0, 6]);
+
+    // --- 2. Test OP 26 (draft_ahead_prep) across F32, F16, Q8_0, and Q4_K ---
+    let h = 512usize;
+    let vocab = 16usize;
+    let mut rng = Rng::new(0xC0DE_2626);
+    let mut raw_f32 = vec![0.0f32; vocab * h];
+    for v in &mut raw_f32 {
+        *v = (rng.next_f64() as f32 - 0.5) * 2.0;
+    }
+    let mask_row: Vec<f32> = (0..h).map(|i| -0.25 + (i as f32) * 0.001).collect();
+    let mask_buf = gpu.alloc((h * 4) as u64)?;
+    gpu.write_buf(&mask_buf, bytemuck::cast_slice(&mask_row))?;
+    let frame_buf = gpu.alloc(FRAME_WORDS as u64 * 4)?;
+    let x_buf = gpu.alloc((48 * h * 4) as u64)?;
+    let meta_buf = gpu.alloc(super::batch::BATCH_META_WORDS as u64 * 4)?;
+
+    // Build quantized embedding buffers for F32 (0), F16 (1), Q8_0 (8), Q4_K (12).
+    let encode_q4k_row = |src: &[f32]| -> Vec<u8> {
+        let mut out = Vec::with_capacity((src.len() / 256) * 144);
+        for blk in src.chunks_exact(256) {
+            let mut b = [0u8; 144];
+            let mut mins = [0.0f32; 8];
+            let mut scales = [0.0f32; 8];
+            for g in 0..8 {
+                let s = &blk[g * 32..(g + 1) * 32];
+                let mn = s.iter().copied().fold(0.0f32, f32::min);
+                let mx = s.iter().copied().fold(0.0f32, f32::max);
+                mins[g] = -mn;
+                scales[g] = ((mx - mn) / 15.0).max(1e-6);
+            }
+            let max_s = scales.iter().copied().fold(0.0f32, f32::max);
+            let max_m = mins.iter().copied().fold(0.0f32, f32::max);
+            let d = (max_s / 63.0).max(1e-6);
+            let dmin = (max_m / 63.0).max(1e-6);
+            b[0..2].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
+            b[2..4].copy_from_slice(&half::f16::from_f32(dmin).to_le_bytes());
+            let mut sc = [0u8; 8];
+            let mut mn = [0u8; 8];
+            for g in 0..8 {
+                sc[g] = ((scales[g] / d).round().clamp(0.0, 63.0)) as u8;
+                mn[g] = ((mins[g] / dmin).round().clamp(0.0, 63.0)) as u8;
+            }
+            for j in 0..4 {
+                b[4 + j] = (sc[j] & 63) | ((sc[j + 4] >> 4) << 6);
+                b[8 + j] = (mn[j] & 63) | ((mn[j + 4] >> 4) << 6);
+                b[12 + j] = (sc[j + 4] & 15) | ((mn[j + 4] & 15) << 4);
+            }
+            let d_f = half::f16::from_le_bytes([b[0], b[1]]).to_f32();
+            let dm_f = half::f16::from_le_bytes([b[2], b[3]]).to_f32();
+            for pair in 0..4 {
+                let s0 = d_f * sc[pair * 2] as f32;
+                let m0 = dm_f * mn[pair * 2] as f32;
+                let s1 = d_f * sc[pair * 2 + 1] as f32;
+                let m1 = dm_f * mn[pair * 2 + 1] as f32;
+                for l in 0..32 {
+                    let q0 = if s0 > 0.0 {
+                        ((blk[pair * 64 + l] + m0) / s0).round().clamp(0.0, 15.0) as u8
+                    } else {
+                        0
+                    };
+                    let q1 = if s1 > 0.0 {
+                        ((blk[pair * 64 + 32 + l] + m1) / s1).round().clamp(0.0, 15.0) as u8
+                    } else {
+                        0
+                    };
+                    b[16 + pair * 32 + l] = q0 | (q1 << 4);
+                }
+            }
+            out.extend_from_slice(&b);
+        }
+        out
+    };
+    let encode_q8_row = |src: &[f32]| -> Vec<u8> {
+        let mut out = Vec::with_capacity((src.len() / 32) * 34);
+        for blk in src.chunks_exact(32) {
+            let amax = blk.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+            let d = (amax / 127.0).max(1e-6);
+            let dh = half::f16::from_f32(d);
+            out.extend_from_slice(&dh.to_le_bytes());
+            let df = dh.to_f32();
+            for &x in blk {
+                out.push(((x / df).round().clamp(-127.0, 127.0) as i8) as u8);
+            }
+        }
+        out
+    };
+
+    let test_types: &[(u32, quant::Canonical)] = &[
+        (0, quant::Canonical::F32),
+        (1, quant::Canonical::F16),
+        (8, quant::Canonical::Q8),
+        (12, quant::Canonical::Q4K),
+    ];
+
+    for &(ty, canon) in test_types {
+        let mut table_bytes = Vec::new();
+        for tok in 0..vocab {
+            let row = &raw_f32[tok * h..(tok + 1) * h];
+            match ty {
+                0 => table_bytes.extend_from_slice(bytemuck::cast_slice(row)),
+                1 => {
+                    for &v in row {
+                        table_bytes.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
+                    }
+                }
+                8 => table_bytes.extend_from_slice(&encode_q8_row(row)),
+                12 => table_bytes.extend_from_slice(&encode_q4k_row(row)),
+                _ => unreachable!(),
+            }
+        }
+        let row_bytes = table_bytes.len() / vocab;
+        let emb_buf = gpu.alloc(table_bytes.len() as u64)?;
+        gpu.write_buf(&emb_buf, &table_bytes)?;
+        let op26 = pipeline(
+            &gpu,
+            26,
+            ty,
+            &[&emb_buf, &mask_buf, &lanes_out_buf, &cfg_buf, &frame_buf, &x_buf, &meta_buf],
+        )?;
+
+        // 2a. Multi-slot B=3, draft_w=10, including OOB anchor clamp test on lane 2 (999 -> 0)
+        lo[0].retained_count = 3;
+        lo[0].next_anchor = 5;
+        lo[1].retained_count = 4;
+        lo[1].next_anchor = 13;
+        lo[2].retained_count = 2;
+        lo[2].next_anchor = 999; // OOB -> clamps to 0
+        gpu.write_buf(&lanes_out_buf, bytemuck::cast_slice(&lo))?;
+        gpu.write_buf(&cfg_buf, bytemuck::cast_slice(&cfgs))?;
+
+        let draft_w = 10u32;
+        let total_rows = 3 * draft_w;
+        let gx = (h as u32 / 4).div_ceil(256);
+        let p26_batch: [u32; 8] = [
+            h as u32,
+            vocab as u32,
+            3,
+            1, // is_batch = 1
+            row_bytes as u32,
+            draft_w,
+            0,
+            0,
+        ];
+        gpu.run_items(
+            &[Item::Dispatch2(&op26, bytemuck::cast_slice(&p26_batch), gx, total_rows, true)],
+            1,
+        )?;
+
+        let mut f_got = [0u32; 4];
+        gpu.read_buf_at(&frame_buf, 0, bytemuck::cast_slice_mut(&mut f_got))?;
+        assert_eq!(f_got, [0, total_rows, 3, draft_w], "OP 26 batch frame mismatch ty={ty}");
+
+        let mut x_got = vec![0.0f32; total_rows as usize * h];
+        gpu.read_buf_at(&x_buf, 0, bytemuck::cast_slice_mut(&mut x_got))?;
+        let mut ref_row = vec![0.0f32; h];
+        for (l, &expected_tok) in [5usize, 13, 0].iter().enumerate() {
+            quant::dequant_row(
+                canon,
+                &table_bytes[expected_tok * row_bytes..(expected_tok + 1) * row_bytes],
+                &mut ref_row,
+            );
+            let got_anchor = &x_got[(l * draft_w as usize) * h..(l * draft_w as usize + 1) * h];
+            let max_diff = got_anchor
+                .iter()
+                .zip(&ref_row)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff <= 1e-5,
+                "OP 26 anchor dequant mismatch ty={ty} lane={l}: max_diff={max_diff}"
+            );
+            for k in 1..draft_w as usize {
+                let got_mask = &x_got[(l * draft_w as usize + k) * h..(l * draft_w as usize + k + 1) * h];
+                assert_eq!(got_mask, mask_row.as_slice(), "OP 26 mask row mismatch ty={ty} lane={l} k={k}");
+            }
+        }
+
+        // Verify batch_meta BatchRows and BatchTiles match host layout bit-for-bit.
+        let mut meta_got = vec![0u32; super::batch::BATCH_META_WORDS as usize];
+        gpu.read_buf(&meta_buf, bytemuck::cast_slice_mut(&mut meta_got))?;
+        let got_rows: &[BatchRow] = bytemuck::cast_slice(&meta_got[0..total_rows as usize * 4]);
+        let got_tiles: &[BatchTile] = bytemuck::cast_slice(&meta_got[5120..5120 + 6 * 8]);
+        let exp_pos = [53u32, 154, 252];
+        for l in 0..3 {
+            for k in 0..draft_w as usize {
+                let r = got_rows[l * draft_w as usize + k];
+                assert_eq!(r.pos, exp_pos[l] + k as u32);
+                assert_eq!(r.phys_rel, exp_pos[l] + k as u32);
+                assert_eq!(r.swa_base, cfgs[l].swa_base);
+                assert_eq!(r.glob_base, 0);
+            }
+            let t0 = got_tiles[l * 2];
+            let t1 = got_tiles[l * 2 + 1];
+            assert_eq!(
+                (t0.row0, t0.tile_n, t0.slot_pos, t0.slot_row0, t0.slot_n, t0.swa_base, t0.flags),
+                ((l * 10) as u32, 8, exp_pos[l], (l * 10) as u32, 10, cfgs[l].swa_base, 0)
+            );
+            assert_eq!(
+                (t1.row0, t1.tile_n, t1.slot_pos, t1.slot_row0, t1.slot_n, t1.swa_base, t1.flags),
+                ((l * 10 + 8) as u32, 2, exp_pos[l], (l * 10) as u32, 10, cfgs[l].swa_base, 0)
+            );
+        }
+
+        // 2b. Single-slot mode (is_batch = 0, draft_w = 8)
+        let p26_single: [u32; 8] = [h as u32, vocab as u32, 1, 0, row_bytes as u32, 8, 0, 0];
+        gpu.run_items(
+            &[Item::Dispatch2(&op26, bytemuck::cast_slice(&p26_single), gx, 8, true)],
+            1,
+        )?;
+        gpu.read_buf_at(&frame_buf, 0, bytemuck::cast_slice_mut(&mut f_got))?;
+        assert_eq!(f_got, [53, 8, 0, 0], "OP 26 single frame mismatch ty={ty}");
+    }
+    Ok(())
+}
+
 impl Glimmer {
     pub fn open(g: &Gguf, ctx: u32, path: Option<&Path>, n: usize) -> Result<(Gpu, Self)> {
         Self::open_opts(g, ctx, path, n, false)
@@ -3491,6 +3802,9 @@ impl Glimmer {
     }
 
     pub(super) fn observe_draft_tokens(&mut self, gpu: &Gpu, ids: &[u32]) -> Result<()> {
+        if self.draft.as_ref().is_some_and(|d| d.has_dynamic_shortlist()) {
+            self.drop_batch_decode_ahead(gpu)?;
+        }
         if let Some(ref mut d) = self.draft {
             d.observe_tokens(gpu, &self.buffers, self.head_buf, ids)?;
         }
@@ -3572,12 +3886,48 @@ impl Glimmer {
     }
 
     fn finish_draft_propose_async(
-        &self,
+        &mut self,
         gpu: &Gpu,
         ticket: vk::GpuCmdTicket,
         n: usize,
+        anchor: u32,
+        includes_head: bool,
     ) -> Result<(Vec<f32>, Vec<[f32; 2]>, usize)> {
-        gpu.wait_cmd(ticket)?;
+        if includes_head {
+            gpu.wait_cmd(ticket)?;
+        } else {
+            let head_idx = usize::from(n == 16);
+            let need_obs = !self.draft.as_ref().unwrap().has_shortlist_token(anchor);
+            if !need_obs
+                && !self.draft.as_ref().unwrap().shortlist_needs_reset()
+                && self
+                    .decode_ahead
+                    .as_ref()
+                    .and_then(|da| da.single_head_cmds.as_ref())
+                    .is_some()
+            {
+                let head_tk = {
+                    let da = self.decode_ahead.as_ref().unwrap();
+                    let head_cmd = &da.single_head_cmds.as_ref().unwrap()[head_idx];
+                    gpu.submit_recorded_async(head_cmd)?
+                };
+                gpu.wait_cmd(ticket)?;
+                gpu.wait_cmd(head_tk)?;
+            } else {
+                gpu.wait_cmd(ticket)?;
+                if need_obs {
+                    self.observe_draft_tokens(gpu, &[anchor])?;
+                } else if let Some(ref mut d) = self.draft {
+                    d.flush_shortlist_reset(gpu, &self.buffers, self.head_buf)?;
+                }
+                let head_cmd = &self
+                    .decode_ahead
+                    .as_ref()
+                    .and_then(|da| da.single_head_cmds.as_ref())
+                    .expect("single_head_cmds missing for dynamic shortlist")[head_idx];
+                gpu.submit_recorded(head_cmd)?;
+            }
+        }
         let d = self.draft.as_ref().unwrap();
         let ppr = d.pairs_per_row;
         let mut gates = vec![0f32; n * RANK];
@@ -3585,6 +3935,119 @@ impl Glimmer {
         let mut pairs = vec![[0f32; 2]; (n - 1) * ppr];
         gpu.read_buf(&self.buffers[d.pairs], bytemuck::cast_slice_mut(&mut pairs))?;
         Ok((gates, pairs, ppr))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_tree_verify_commit_decode_ahead(
+        &mut self,
+        gpu: &Gpu,
+        tree: &DraftTree,
+        verify: VerifyMode,
+        sampled_cfg: Option<&SampleCfg>,
+        rng: &mut Rng,
+        max_retained: usize,
+        queue_tail_n: Option<usize>,
+    ) -> Result<(crate::spec_gpu::SpecLaneOut, Option<(vk::GpuCmdTicket, usize, bool)>)> {
+        let start = self.history.len();
+        let n = tree.tokens.len();
+        ensure!(
+            (n == 8 || n == 16) && start + n <= self.ctx,
+            "Glimmer DecodeAhead tree verify invalid n={n} pos={start}"
+        );
+        let inputs = self.embed_tokens(&tree.tokens)?;
+        let mut frame = vec![0u32; FRAME_WORDS as usize];
+        frame[0] = start as u32;
+        frame[1] = n as u32;
+        frame[2] = 2u32; // logical-depth tree verification mode
+        for i in 0..n {
+            frame[8 + i] = start as u32 + tree.depths[i];
+            frame[264 + i] = tree.anc_masks[i];
+        }
+        let mut lane = crate::spec_gpu::SpecLaneIn::default();
+        lane.row_offset = 0;
+        lane.set_tree(&tree.tokens, &tree.parents);
+        lane.max_retained = max_retained as u32;
+        if let Some(cfg) = sampled_cfg {
+            lane.input_mode = crate::spec_gpu::SPEC_INPUT_TOP64;
+            lane.set_sample_cfg(cfg);
+            lane.fill_rng_keys(rng);
+        } else {
+            lane.input_mode = crate::spec_gpu::SPEC_INPUT_WINNERS;
+        }
+        let cfg = DecodeAheadLaneCfg {
+            start_pos: start as u32,
+            swa_base: 0,
+            swa_ring: self.swa_ring,
+            glob_base: 0,
+            glob_ring: self.ctx as u32,
+            draft_w: queue_tail_n.unwrap_or(16) as u32,
+            max_ver_n: n as u32,
+            pad0: 0,
+        };
+        gpu.write_buf(&self.buffers[1], bytemuck::cast_slice(&inputs))?;
+        gpu.write_buf(&self.buffers[0], bytemuck::cast_slice(&frame))?;
+        let da = self
+            .decode_ahead
+            .as_ref()
+            .context("DecodeAheadGpu unavailable")?;
+        da.verifier.write_lanes(gpu, &[lane])?;
+        gpu.write_buf_at(&da.cfg_buf, 0, bytemuck::bytes_of(&cfg))?;
+
+        let vc_idx = usize::from(n == 16) + 2 * usize::from(verify != VerifyMode::Greedy);
+        let main_cmd = &da
+            .single_verify_commit
+            .as_ref()
+            .context("single_verify_commit missing")?[vc_idx];
+        let main_tk = gpu.submit_recorded_async(main_cmd)?;
+        let tail_info = if let Some(tail_n) = queue_tail_n {
+            let tail_cmd = &da
+                .single_tail_cmds
+                .as_ref()
+                .context("single_tail_cmds missing")?[usize::from(tail_n == 16)];
+            match gpu.submit_recorded_async(tail_cmd) {
+                Ok(tk) => Some((tk, tail_n, da.tail_includes_head)),
+                Err(err) => {
+                    let _ = gpu.settle_async();
+                    self.reset();
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Err(err) = gpu.wait_cmd(main_tk) {
+            let _ = gpu.settle_async();
+            self.reset();
+            return Err(err);
+        }
+        // Invariant 1: when no DecodeAhead tail overwrote `buffers[0]`, clear tree mode flag now.
+        if tail_info.is_none() {
+            if let Err(err) = gpu.write_buf(
+                &self.buffers[0],
+                bytemuck::cast_slice(&[start as u32, 0u32, 0u32, 0u32]),
+            ) {
+                self.reset();
+                return Err(err);
+            }
+        }
+        let out = self.decode_ahead.as_ref().unwrap().verifier.read_outputs(gpu, 1)?[0];
+        if sampled_cfg.is_some() {
+            for _ in 0..out.retained_count {
+                rng.next_u64();
+            }
+        }
+        self.live_saved_logits = None;
+        self.oldest = self
+            .oldest
+            .max((start + n).saturating_sub(self.swa_ring as usize));
+        if let Some((_, tail_n, _)) = tail_info {
+            let next_pos = start + out.retained_count as usize;
+            self.oldest = self
+                .oldest
+                .max((next_pos + tail_n).saturating_sub(self.swa_ring as usize));
+        }
+        Ok((out, tail_info))
     }
 
     fn run_draft_propose_gpu(
@@ -3665,6 +4128,7 @@ impl Glimmer {
         views: &[Vec<u32>],
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<()> {
+        self.drop_batch_decode_ahead(gpu)?;
         let coupled = coupled_gumbel_enabled();
         let sampled_cfg = sampling.and_then(|(cfg, _)| (cfg.temp > 0.).then_some(cfg));
         let mut rng = Rng::new(sampling.map_or(1, |s| s.1));
@@ -3721,13 +4185,14 @@ impl Glimmer {
         let mut top64_buf = vec![TopPair::default(); (CHUNK as usize) * TOP64];
         let mut step_probs = Vec::with_capacity(MAX_STEPS);
         let mut draft_inputs_buf: Vec<f32> = Vec::new();
-        // In-flight overlapped `compact_kv + next_draft_propose` launched before CPU SSE/bookkeeping:
-        // `(ticket, draft_n, expected_anchor, expected_pos)`.
-        let mut pending_draft: Option<(vk::GpuCmdTicket, usize, u32, usize)> = None;
+        // In-flight overlapped draft (`DecodeAhead` tail or legacy `compact_kv + next_draft_propose`):
+        // `(ticket, draft_n, expected_anchor, expected_pos, includes_head)`.
+        let mut pending_draft: Option<(vk::GpuCmdTicket, usize, u32, usize, bool)> = None;
         let draft_ahead_enabled = !matches!(
             std::env::var("LUNATIC_GLIMMER_DRAFT_AHEAD").ok().as_deref(),
             Some("0" | "false" | "off")
         );
+        let use_gpu_decode_ahead = self.use_decode_ahead();
         let mut ewma_emp_acc = 4.0f32;
         let mut ewma_pred_acc = 4.0f32;
         let dyn_verify = std::env::var("LUNATIC_GLIMMER_DYN_VERIFY").as_deref() != Ok("0");
@@ -3843,10 +4308,10 @@ impl Glimmer {
                         max_ctx_n,
                     );
                     let (gates, pairs, ppr) = match pending_draft.take() {
-                        Some((tk, p_n, p_anchor, p_pos))
+                        Some((tk, p_n, p_anchor, p_pos, p_inc_head))
                             if p_n == draft_n && p_anchor == anchor && p_pos == start =>
                         {
-                            self.finish_draft_propose_async(gpu, tk, draft_n)?
+                            self.finish_draft_propose_async(gpu, tk, draft_n, anchor, p_inc_head)?
                         }
                         Some((tk, ..)) => {
                             gpu.wait_cmd(tk)?;
@@ -3909,114 +4374,186 @@ impl Glimmer {
                     }
                     let n = tree.tokens.len();
                     let draft_time = begin.elapsed();
-                    self.run_tree_verify(gpu, &tree, mode)?;
-                    let (winners_buf, top64_buf_idx) = {
-                        let d = self.draft.as_mut().unwrap();
-                        d.rounds += 1;
-                        d.proposed += n - 1;
-                        (d.winners, d.top64)
-                    };
-                    // Collect emitted tokens in <15us BEFORE streaming `sink(tok)` so we can launch
-                    // `compact_tree_kv + next_draft_propose` asynchronously on GPU while CPU streams SSE!
-                    let mut emitted_toks = Vec::with_capacity(n);
-                    let (path, emitted, accepted, last, _collect_stop) = if let Some(cfg) = sampled_cfg {
-                        ensure!(n <= CHUNK as usize, "tree verify rows {n} exceed top64 cap {CHUNK}");
-                        gpu.read_buf(
-                            &self.buffers[top64_buf_idx],
-                            bytemuck::cast_slice_mut(&mut top64_buf[..n * TOP64]),
-                        )?;
-                        if coupled {
-                            verify_tree_gumbel_top64(&tree, &top64_buf[..n * TOP64], cfg, &mut rng, &mut |t| {
-                                emitted_toks.push(t);
-                                true
-                            })?
-                        } else {
-                            verify_tree_sampled_top64(&tree, &top64_buf[..n * TOP64], cfg, &mut rng, &mut |t| {
-                                emitted_toks.push(t);
-                                true
-                            })?
-                        }
-                    } else {
-                        let mut winners = [0u32; MAX_TREE_NODES];
-                        gpu.read_buf(
-                            &self.buffers[winners_buf],
-                            bytemuck::cast_slice_mut(&mut winners[..n]),
-                        )?;
-                        verify_tree_greedy(&tree, |i| Ok(winners[i]), &mut |t| {
-                            emitted_toks.push(t);
-                            true
-                        })?
-                    };
-                    for &p in &path[..emitted] {
-                        self.history.push(tree.tokens[p]);
-                    }
-                    if let Some(ref mut lidx) = lookup_idx {
-                        let mut new_toks = Vec::with_capacity(emitted);
-                        for &p in &path[1..emitted] {
-                            new_toks.push(tree.tokens[p]);
-                        }
-                        new_toks.push(last);
-                        lidx.append(&new_toks);
-                    }
-                    // Predict whether round t+1 will run DFlash and launch `compact_kv + next_draft` NOW!
-                    let next_pos = self.history.len();
-                    let next_left = left.saturating_sub(emitted);
-                    let next_max_ctx = self.ctx.saturating_sub(next_pos);
-                    let next_copy_cd = copy_cooldown.saturating_sub(emitted);
-                    let next_is_sure_copy = next_copy_cd == 0
-                        && burst.is_none()
-                        && lookup_idx.as_ref().is_some_and(|lidx| {
-                            let mlen = lidx.match_len();
-                            if mlen < LookupIndex::MIN_MATCH || next_max_ctx < 4 || next_left < 4 {
-                                return false;
-                            }
-                            let cap = if (33..=48).contains(&next_left) { 32 } else { next_left };
-                            let max_d = cap.min(copy_width).min(next_max_ctx).saturating_sub(1);
-                            let prop = lidx.proposals(max_d);
-                            if prop.len() < 3 {
-                                return false;
-                            }
-                            let target_rows = (1 + prop.len()).min(16).min(next_left).min(next_max_ctx);
-                            let chances = self.lookup_acceptance.chances(is_sampled, mlen, prop.len());
-                            !LookupAcceptance::needs_draft(&chances, target_rows)
-                                || (mlen >= 10 && prop.len() >= 8)
-                                || (copy_width > 16 && mlen >= 5 && prop.len() >= 4)
-                        });
-                    let has_last_in_sl = self.draft.as_ref().unwrap().has_shortlist_token(last);
-                    let is_glimmer_eos = last == 200_001 || last == 200_008;
-                    let can_launch_ahead = draft_ahead_enabled
-                        && !is_glimmer_eos
-                        && next_left >= 2
-                        && next_max_ctx >= 2
-                        && !next_is_sure_copy
-                        && has_last_in_sl
-                        && burst.is_none()
-                        && pacer.as_ref().is_none_or(|p| p.fast_verify && p.pause == 0);
-                    let mut launched_ahead = false;
-                    if can_launch_ahead {
-                        let (_, next_draft_n) = tree_round_sizes(
+                    let can_gpu_vc = use_gpu_decode_ahead
+                        && self.decode.len() == 1
+                        && (n == 8 || n == 16)
+                        && (sampled_cfg.is_none() || coupled)
+                        && sampled_cfg.is_none_or(|c| !c.has_presence_penalty());
+
+                    let (path, emitted, accepted, last, emitted_toks) = if can_gpu_vc {
+                        let (_, pred_draft_n) = tree_round_sizes(
                             tree_cfg.fixed_size,
                             width,
-                            next_left,
+                            left.saturating_sub(1),
                             max_ver_rows,
-                            next_max_ctx,
+                            max_ctx_n.saturating_sub(1),
                         );
-                        if let Some(tk) = self.start_draft_propose_async(
+                        // Mirror Splash `Runtime.cpp:3674-3676`: if a lookup copy branch is
+                        // already matching in this tree and is likely to trigger `sure_copy`
+                        // on round t+1, skip queueing a speculative `DecodeAhead` tail that
+                        // `sure_copy` would discard.
+                        let likely_next_sure_copy = copy_cooldown <= 1
+                            && lookup_tree_chain.as_ref().is_some_and(|(ch, mlen)| {
+                                ch.len() >= 4 && (*mlen + ch.len().min(6) >= 10 || ch.len() >= 8)
+                            });
+                        let queue_tail = (draft_ahead_enabled
+                            && !likely_next_sure_copy
+                            && (pred_draft_n == 8 || pred_draft_n == 16)
+                            && start + n + pred_draft_n <= self.ctx
+                            && n + pred_draft_n <= self.swa_ring as usize
+                            && left >= 2
+                            && burst.is_none()
+                            && pacer.as_ref().is_none_or(|p| p.fast_verify && p.pause == 0)
+                            && !self.draft.as_ref().unwrap().shortlist_needs_reset())
+                            .then_some(pred_draft_n);
+                        let (out, tail_info) = self.run_tree_verify_commit_decode_ahead(
                             gpu,
-                            last,
-                            next_draft_n,
-                            next_pos,
-                            Some((start, &path, emitted)),
-                            &mut draft_inputs_buf,
-                        )? {
-                            pending_draft = Some((tk, next_draft_n, last, next_pos));
-                            launched_ahead = true;
+                            &tree,
+                            mode,
+                            sampled_cfg,
+                            &mut rng,
+                            left,
+                            queue_tail,
+                        )?;
+                        {
+                            let d = self.draft.as_mut().unwrap();
+                            d.rounds += 1;
+                            d.proposed += n - 1;
                         }
-                    }
-                    if !launched_ahead {
-                        self.compact_tree_kv(gpu, start, &path, emitted)?;
-                    }
-                    // Stream tokens + update online models IN PARALLEL with GPU `compact_kv + draft`!
+                        let emitted = out.retained_count as usize;
+                        let accepted = out.accepted_count as usize;
+                        let last = out.next_anchor;
+                        let path: Vec<usize> = out.retained_rows[..emitted]
+                            .iter()
+                            .map(|&r| r as usize)
+                            .collect();
+                        let emitted_toks = out.output_tokens[..emitted].to_vec();
+                        for &p in &path {
+                            self.history.push(tree.tokens[p]);
+                        }
+                        if let Some(ref mut lidx) = lookup_idx {
+                            let mut new_toks = Vec::with_capacity(emitted);
+                            for &p in &path[1..emitted] {
+                                new_toks.push(tree.tokens[p]);
+                            }
+                            new_toks.push(last);
+                            lidx.append(&new_toks);
+                        }
+                        if let Some((tk, tail_n, inc_head)) = tail_info {
+                            pending_draft = Some((tk, tail_n, last, self.history.len(), inc_head));
+                        }
+                        (path, emitted, accepted, last, emitted_toks)
+                    } else {
+                        self.run_tree_verify(gpu, &tree, mode)?;
+                        let (winners_buf, top64_buf_idx) = {
+                            let d = self.draft.as_mut().unwrap();
+                            d.rounds += 1;
+                            d.proposed += n - 1;
+                            (d.winners, d.top64)
+                        };
+                        // Collect emitted tokens in <15us BEFORE streaming `sink(tok)` so we can launch
+                        // `compact_tree_kv + next_draft_propose` asynchronously on GPU while CPU streams SSE!
+                        let mut emitted_toks = Vec::with_capacity(n);
+                        let (path, emitted, accepted, last, _collect_stop) = if let Some(cfg) = sampled_cfg {
+                            ensure!(n <= CHUNK as usize, "tree verify rows {n} exceed top64 cap {CHUNK}");
+                            gpu.read_buf(
+                                &self.buffers[top64_buf_idx],
+                                bytemuck::cast_slice_mut(&mut top64_buf[..n * TOP64]),
+                            )?;
+                            if coupled {
+                                verify_tree_gumbel_top64(&tree, &top64_buf[..n * TOP64], cfg, &mut rng, &mut |t| {
+                                    emitted_toks.push(t);
+                                    true
+                                })?
+                            } else {
+                                verify_tree_sampled_top64(&tree, &top64_buf[..n * TOP64], cfg, &mut rng, &mut |t| {
+                                    emitted_toks.push(t);
+                                    true
+                                })?
+                            }
+                        } else {
+                            let mut winners = [0u32; MAX_TREE_NODES];
+                            gpu.read_buf(
+                                &self.buffers[winners_buf],
+                                bytemuck::cast_slice_mut(&mut winners[..n]),
+                            )?;
+                            verify_tree_greedy(&tree, |i| Ok(winners[i]), &mut |t| {
+                                emitted_toks.push(t);
+                                true
+                            })?
+                        };
+                        for &p in &path[..emitted] {
+                            self.history.push(tree.tokens[p]);
+                        }
+                        if let Some(ref mut lidx) = lookup_idx {
+                            let mut new_toks = Vec::with_capacity(emitted);
+                            for &p in &path[1..emitted] {
+                                new_toks.push(tree.tokens[p]);
+                            }
+                            new_toks.push(last);
+                            lidx.append(&new_toks);
+                        }
+                        // Predict whether round t+1 will run DFlash and launch `compact_kv + next_draft` NOW!
+                        let next_pos = self.history.len();
+                        let next_left = left.saturating_sub(emitted);
+                        let next_max_ctx = self.ctx.saturating_sub(next_pos);
+                        let next_copy_cd = copy_cooldown.saturating_sub(emitted);
+                        let next_is_sure_copy = next_copy_cd == 0
+                            && burst.is_none()
+                            && lookup_idx.as_ref().is_some_and(|lidx| {
+                                let mlen = lidx.match_len();
+                                if mlen < LookupIndex::MIN_MATCH || next_max_ctx < 4 || next_left < 4 {
+                                    return false;
+                                }
+                                let cap = if (33..=48).contains(&next_left) { 32 } else { next_left };
+                                let max_d = cap.min(copy_width).min(next_max_ctx).saturating_sub(1);
+                                let prop = lidx.proposals(max_d);
+                                if prop.len() < 3 {
+                                    return false;
+                                }
+                                let target_rows = (1 + prop.len()).min(16).min(next_left).min(next_max_ctx);
+                                let chances = self.lookup_acceptance.chances(is_sampled, mlen, prop.len());
+                                !LookupAcceptance::needs_draft(&chances, target_rows)
+                                    || (mlen >= 10 && prop.len() >= 8)
+                                    || (copy_width > 16 && mlen >= 5 && prop.len() >= 4)
+                            });
+                        let has_last_in_sl = self.draft.as_ref().unwrap().has_shortlist_token(last);
+                        let is_glimmer_eos = last == 200_001 || last == 200_008;
+                        let can_launch_ahead = draft_ahead_enabled
+                            && !is_glimmer_eos
+                            && next_left >= 2
+                            && next_max_ctx >= 2
+                            && !next_is_sure_copy
+                            && has_last_in_sl
+                            && burst.is_none()
+                            && pacer.as_ref().is_none_or(|p| p.fast_verify && p.pause == 0);
+                        let mut launched_ahead = false;
+                        if can_launch_ahead {
+                            let (_, next_draft_n) = tree_round_sizes(
+                                tree_cfg.fixed_size,
+                                width,
+                                next_left,
+                                max_ver_rows,
+                                next_max_ctx,
+                            );
+                            if let Some(tk) = self.start_draft_propose_async(
+                                gpu,
+                                last,
+                                next_draft_n,
+                                next_pos,
+                                Some((start, &path, emitted)),
+                                &mut draft_inputs_buf,
+                            )? {
+                                pending_draft = Some((tk, next_draft_n, last, next_pos, true));
+                                launched_ahead = true;
+                            }
+                        }
+                        if !launched_ahead {
+                            self.compact_tree_kv(gpu, start, &path, emitted)?;
+                        }
+                        (path, emitted, accepted, last, emitted_toks)
+                    };
+                    // Stream tokens + update online models IN PARALLEL with GPU `DecodeAhead`!
                     let mut stop = false;
                     let mut streamed = 0usize;
                     for &tok in &emitted_toks {

@@ -4921,6 +4921,154 @@ fn glimmer_multislot_30b_prefill_decode_and_dflash_parity() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "set GLIMMER_GGUF and GLIMMER_DRAFT to verify exact DecodeAhead on vs off parity on 30B"]
+fn glimmer_decode_ahead_on_vs_off_exact_parity() -> Result<()> {
+    let model_path = std::env::var("GLIMMER_GGUF")?;
+    let draft_path = std::env::var("GLIMMER_DRAFT")?;
+    let g = Gguf::open(std::path::Path::new(&model_path))?;
+    // Fixed draft width 15 avoids DraftPacer wall-clock variance so on/off must match bit-for-bit.
+    let (gpu, mut model) = Glimmer::open_opts_slots(
+        &g,
+        8192,
+        Some(std::path::Path::new(&draft_path)),
+        15,
+        false,
+        3,
+        None,
+    )?;
+    assert!(model.decode_ahead.is_some(), "expected DecodeAheadGpu to initialize on resident 30B");
+
+    let tok_words = |words: &[&str]| -> Vec<u32> {
+        words
+            .iter()
+            .filter_map(|s| {
+                let bpe = s.replace(' ', "\u{0120}");
+                g.vocab
+                    .tokens
+                    .iter()
+                    .position(|t| t == &bpe || t == s)
+                    .map(|i| i as u32)
+            })
+            .collect()
+    };
+    let p0 = tok_words(&[
+        "Explain", " how", " merge", " sort", " works", " step", " by", " step",
+        " and", " include", " a", " short", " Python", " function", ".",
+    ]);
+    let p1 = tok_words(&[
+        "Describe", " the", " difference", " between", " a", " hash", " table", " and",
+        " a", " binary", " search", " tree", " in", " plain", " English", ".",
+    ]);
+    let p2 = tok_words(&[
+        "Write", " a", " brief", " summary", " of", " how", " TCP", " congestion",
+        " control", " works", " during", " slow", " start", " and", " loss", ".",
+    ]);
+
+    let reset_all = |m: &mut Glimmer| {
+        m.reset();
+        m.verify_budget = crate::qwen4_spec::VerifyBudget::new();
+        m.lookup_acceptance = crate::qwen4_spec::LookupAcceptance::new();
+    };
+
+    // 1. Single-slot greedy & sampled (T=1.0, fixed seed) exact on-vs-off parity.
+    let scfg = sample::SampleCfg {
+        temp: 1.0,
+        top_p: 0.95,
+        top_k: 64,
+        min_p: 0.0,
+        presence_penalty: 0.0,
+    };
+    for (label, samp) in [("single-greedy", None), ("single-sampled", Some((&scfg, 0x5EED_1234u64)))] {
+        let mut run_once = |ahead: bool| -> Result<Vec<u32>> {
+            reset_all(&mut model);
+            model.set_decode_ahead_override(Some(ahead));
+            let mut out = Vec::new();
+            model.generate(&gpu, &p0, 32, samp, &mut |t| {
+                out.push(t);
+                true
+            })?;
+            Ok(out)
+        };
+        let off = run_once(false)?;
+        let on = run_once(true)?;
+        assert_eq!(on, off, "{label}: DecodeAhead=on diverged from DecodeAhead=off");
+        eprintln!("{label}: 32/32 tokens bit-for-bit identical (DecodeAhead on vs off)!");
+    }
+
+    // 2. Multi-slot 3-stream greedy + slot-drop abort (3 -> 2 slots) + 3-stream sampled exact parity.
+    for (label, sampled) in [("batch-greedy", false), ("batch-sampled", true)] {
+        let mut run_batch = |ahead: bool| -> Result<Vec<Vec<u32>>> {
+            reset_all(&mut model);
+            model.set_decode_ahead_override(Some(ahead));
+            let mut rngs = [sample::Rng::new(11), sample::Rng::new(22), sample::Rng::new(33)];
+            let first = if sampled {
+                let [r0, r1, r2] = &mut rngs;
+                let mut reqs = [
+                    (0usize, p0.as_slice(), Some((&scfg, r0))),
+                    (1, p1.as_slice(), Some((&scfg, r1))),
+                    (2, p2.as_slice(), Some((&scfg, r2))),
+                ];
+                model.prefill_ragged_slots(&gpu, &mut reqs)?.0
+            } else {
+                let mut reqs = [(0usize, p0.as_slice(), None), (1, p1.as_slice(), None), (2, p2.as_slice(), None)];
+                model.prefill_ragged_slots(&gpu, &mut reqs)?.0
+            };
+            let mut out: Vec<Vec<u32>> = first.iter().map(|&t| vec![t]).collect();
+            let mut pos = [p0.len(), p1.len(), p2.len()];
+            let mut cur = first;
+            // 4 rounds with all 3 slots (exercises DecodeAhead hits), then drop slot 1 and run 2 rounds on [0, 2] (exercises safe abort!).
+            for _ in 0..4 {
+                let prod = if sampled {
+                    let [r0, r1, r2] = &mut rngs;
+                    let mut s = [Some((&scfg, r0)), Some((&scfg, r1)), Some((&scfg, r2))];
+                    model.step_batched_spec_slots_with_samples(&gpu, &[0, 1, 2], &cur, &pos, &mut s)?
+                } else {
+                    let mut s = [None, None, None];
+                    model.step_batched_spec_slots_with_samples(&gpu, &[0, 1, 2], &cur, &pos, &mut s)?
+                };
+                for i in 0..3 {
+                    pos[i] += prod[i].len();
+                    out[i].extend_from_slice(&prod[i]);
+                    cur[i] = *prod[i].last().unwrap();
+                }
+            }
+            model.reset_seq_slot(1)?;
+            let mut cur2 = [cur[0], cur[2]];
+            let mut pos2 = [pos[0], pos[2]];
+            for _ in 0..2 {
+                let prod = if sampled {
+                    let [r0, _, r2] = &mut rngs;
+                    let mut s = [Some((&scfg, r0)), Some((&scfg, r2))];
+                    model.step_batched_spec_slots_with_samples(&gpu, &[0, 2], &cur2, &pos2, &mut s)?
+                } else {
+                    let mut s = [None, None];
+                    model.step_batched_spec_slots_with_samples(&gpu, &[0, 2], &cur2, &pos2, &mut s)?
+                };
+                for (j, slot_idx) in [0usize, 2].iter().enumerate() {
+                    pos2[j] += prod[j].len();
+                    out[*slot_idx].extend_from_slice(&prod[j]);
+                    cur2[j] = *prod[j].last().unwrap();
+                }
+            }
+            model.drop_batch_decode_ahead(&gpu)?;
+            Ok(out)
+        };
+        let off = run_batch(false)?;
+        let on = run_batch(true)?;
+        assert_eq!(on, off, "{label}: multi-slot DecodeAhead=on diverged from DecodeAhead=off");
+        eprintln!(
+            "{label}: 3-slot + drop-to-2-slot bit-for-bit identical ({}/{}/{} tokens)!",
+            on[0].len(),
+            on[1].len(),
+            on[2].len()
+        );
+    }
+
+    model.set_decode_ahead_override(None);
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "set GLIMMER_GGUF to verify 30B ANE FFN split accuracy and prefill speedup"]
