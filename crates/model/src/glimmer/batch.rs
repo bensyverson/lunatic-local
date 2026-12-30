@@ -768,7 +768,10 @@ impl Glimmer {
                             .unwrap();
                         gpu.submit_recorded_async(head_cmd)?
                     };
-                    gpu.wait_cmd(p.ticket)?;
+                    if let Err(err) = gpu.wait_cmd(p.ticket) {
+                        let _ = gpu.settle_async();
+                        return Err(err);
+                    }
                     gpu.wait_cmd(head_tk)?;
                 } else {
                     gpu.wait_cmd(p.ticket)?;
@@ -791,7 +794,9 @@ impl Glimmer {
         } else {
             if let Some(p) = pending_ahead {
                 gpu.wait_cmd(p.ticket)?;
-                if !p.deferred_observed.is_empty() {
+                if !p.deferred_observed.is_empty()
+                    && !self.draft.as_ref().is_some_and(|d| d.shortlist_needs_reset())
+                {
                     self.observe_draft_tokens(gpu, &p.deferred_observed)?;
                 }
             }
@@ -1226,7 +1231,13 @@ impl Glimmer {
                 let _ = gpu.settle_async();
                 return Err(err);
             }
-            let outs = self.decode_ahead.as_ref().unwrap().verifier.read_outputs(gpu, b)?;
+            let outs = match self.decode_ahead.as_ref().unwrap().verifier.read_outputs(gpu, b) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = gpu.settle_async();
+                    return Err(err);
+                }
+            };
 
             let mut out_tokens: Vec<Vec<u32>> = Vec::with_capacity(b);
             let mut observed: Vec<u32> = Vec::with_capacity(total_ver_rows);
@@ -1239,9 +1250,9 @@ impl Glimmer {
                 let emitted = out.retained_count as usize;
                 let accepted = out.accepted_count as usize;
                 let last = out.next_anchor;
-                let lane_sampled = matches!(samp, Some((cfg, _)) if cfg.temp > 0.0);
+                let lane_sampled = matches!(samp, Some((cfg, _)) if sample::is_sampled_temp_f32(cfg.temp));
                 if let Some((cfg, rng)) = samp.as_mut() {
-                    if cfg.temp > 0.0 {
+                    if sample::is_sampled_temp_f32(cfg.temp) {
                         for _ in 0..emitted {
                             rng.next_u64();
                         }

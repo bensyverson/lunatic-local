@@ -3911,7 +3911,10 @@ impl Glimmer {
                     let head_cmd = &da.single_head_cmds.as_ref().unwrap()[head_idx];
                     gpu.submit_recorded_async(head_cmd)?
                 };
-                gpu.wait_cmd(ticket)?;
+                if let Err(err) = gpu.wait_cmd(ticket) {
+                    let _ = gpu.settle_async();
+                    return Err(err);
+                }
                 gpu.wait_cmd(head_tk)?;
             } else {
                 gpu.wait_cmd(ticket)?;
@@ -4031,8 +4034,15 @@ impl Glimmer {
                 return Err(err);
             }
         }
-        let out = self.decode_ahead.as_ref().unwrap().verifier.read_outputs(gpu, 1)?[0];
-        if sampled_cfg.is_some() {
+        let out = match self.decode_ahead.as_ref().unwrap().verifier.read_outputs(gpu, 1) {
+            Ok(v) => v[0],
+            Err(err) => {
+                let _ = gpu.settle_async();
+                self.reset();
+                return Err(err);
+            }
+        };
+        if sampled_cfg.is_some_and(|cfg| sample::is_sampled_temp_f32(cfg.temp)) {
             for _ in 0..out.retained_count {
                 rng.next_u64();
             }
@@ -4253,8 +4263,11 @@ impl Glimmer {
             };
 
             if !copying && (wait || left == 1 || max_ctx_n < 2) {
-                if let Some((tk, ..)) = pending_draft.take() {
+                if let Some((tk, _, _, _, inc_head)) = pending_draft.take() {
                     gpu.wait_cmd(tk)?;
+                    if !inc_head {
+                        self.observe_draft_tokens(gpu, &[anchor])?;
+                    }
                 }
                 if let Some(bd) = &mut burst {
                     bd.push_committed(&[anchor]);
@@ -4313,8 +4326,11 @@ impl Glimmer {
                         {
                             self.finish_draft_propose_async(gpu, tk, draft_n, anchor, p_inc_head)?
                         }
-                        Some((tk, ..)) => {
+                        Some((tk, _, _, _, inc_head)) => {
                             gpu.wait_cmd(tk)?;
+                            if !inc_head {
+                                self.observe_draft_tokens(gpu, &[anchor])?;
+                            }
                             self.run_draft_propose_gpu(gpu, anchor, draft_n)?
                         }
                         None => self.run_draft_propose_gpu(gpu, anchor, draft_n)?,
@@ -4603,8 +4619,11 @@ impl Glimmer {
                     }
                     (n, draft_time, emitted, accepted, last, stop, None, true)
                 } else {
-                    if let Some((tk, ..)) = pending_draft.take() {
+                    if let Some((tk, _, _, _, inc_head)) = pending_draft.take() {
                         gpu.wait_cmd(tk)?;
+                        if !inc_head {
+                            self.observe_draft_tokens(gpu, &[anchor])?;
+                        }
                     }
                     let (block, used_bp, used_lookup_mlen) = if let Some((ref ch, mlen)) = lookup_sure_chain {
                         let mut b = Vec::with_capacity(1 + ch.len());

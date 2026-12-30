@@ -290,7 +290,7 @@ pub fn gumbel_exp(key: u64, token: u32) -> f64 {
 }
 
 #[inline]
-fn is_sampled_temp_f32(temp: f32) -> bool {
+pub fn is_sampled_temp_f32(temp: f32) -> bool {
     if !(temp >= f32::MIN_POSITIVE && temp.is_finite()) {
         return false;
     }
