@@ -460,6 +460,12 @@ impl GlimmerToolRegistry {
                     for m in members {
                         let mfn = m.get("function").unwrap_or(m);
                         let fname = mfn.get("name").and_then(Value::as_str).unwrap_or("");
+                        if fname.is_empty()
+                            || fname != fname.trim_matches([' ', '\t', '\n', '\r'])
+                            || fname.contains(['<', '>', '\n', '\r'])
+                        {
+                            bail!("invalid namespace member tool name {fname:?}");
+                        }
                         let full = format!("{ns_name}.{fname}");
                         validate_tool_name(&full)?;
                         if reg.declared_set.insert(full.clone()) {
@@ -1443,12 +1449,14 @@ fn encode_glimmer_segments(
 
     // Fold leading system/developer messages into the single opening system block.
     let mut lead_end = 0usize;
+    let mut lead_non_empty: Vec<usize> = Vec::new();
     let mut lead_chunks: Vec<String> = Vec::new();
     while lead_end < messages.len()
         && matches!(messages[lead_end].role.as_str(), "system" | "developer")
     {
         let txt = render_content_plain_text(&messages[lead_end].content, opts.media_mode);
         if !txt.is_empty() {
+            lead_non_empty.push(lead_end);
             lead_chunks.push(normalize_reasoning_effort_text(&txt));
         }
         lead_end += 1;
@@ -1473,9 +1481,25 @@ fn encode_glimmer_segments(
     if let Some(ref d) = cur_date {
         dt(&mut segs, &format!("\n\nCurrent date: {d}."));
     }
-    if let Some(ref inst) = instructions {
+    if !lead_non_empty.is_empty() {
         dt(&mut segs, "\n\n");
-        dt(&mut segs, inst);
+        for (idx, &m_idx) in lead_non_empty.iter().enumerate() {
+            if idx > 0 {
+                dt(&mut segs, "\n\n");
+            }
+            for p in &messages[m_idx].content {
+                match p {
+                    GlimmerContentPart::Text(t) => {
+                        dt(&mut segs, &normalize_reasoning_effort_text(&esc(t)));
+                    }
+                    GlimmerContentPart::Image => match opts.media_mode {
+                        GlimmerMediaMode::TemplatePatch => sp(&mut segs, PATCH_TOK),
+                        GlimmerMediaMode::ImageSentinel => sp(&mut segs, crate::IMAGE_SENTINEL),
+                    },
+                    GlimmerContentPart::Video => sp(&mut segs, VIDEO_TOK),
+                }
+            }
+        }
     }
     if tools_active {
         let mode = opts
@@ -1953,12 +1977,21 @@ fn strip_optional_nl(s: &str) -> &str {
         .unwrap_or(s)
 }
 
+fn should_drop_block_open(header_name: &str, raw_buf: &str) -> bool {
+    if header_name.eq_ignore_ascii_case("tool") {
+        return true;
+    }
+    let trimmed = raw_buf.trim_start_matches([' ', '\t', '\r', '\n']);
+    !trimmed.is_empty() && BLOCK_OPEN.starts_with(trimmed)
+}
+
 /// Token-ID-driven streaming parser for Muse Glimmer 1.5 recipient framing and ATEM tool calls.
 pub struct GlimmerStreamParser {
     registry: GlimmerToolRegistry,
     ignore_eos: bool,
     call_id_prefix: String,
     next_call_index: usize,
+    completed_valid_calls: usize,
     emitted_visible_msg: bool,
     emitted_in_cur_visible: bool,
     phase: Phase,
@@ -2019,6 +2052,7 @@ impl GlimmerStreamParser {
             ignore_eos,
             call_id_prefix,
             next_call_index,
+            completed_valid_calls: 0,
             emitted_visible_msg: false,
             emitted_in_cur_visible: false,
             phase,
@@ -2037,6 +2071,10 @@ impl GlimmerStreamParser {
 
     pub fn has_tool_calls(&self) -> bool {
         self.next_call_index > 0
+    }
+
+    pub fn completed_valid_calls(&self) -> usize {
+        self.completed_valid_calls
     }
 
     fn alloc_call(&mut self, name: String) -> ActiveCall {
@@ -2105,9 +2143,13 @@ impl GlimmerStreamParser {
                 self.emitted_in_cur_visible = false;
             }
             Phase::Reasoning | Phase::ToolClosing | Phase::ToolMalformed => {}
-            Phase::ToolBlockOpen { declared, raw_buf, .. } => {
-                // Unknown non-tool recipient ended without opening <atem:function_calls> -> visible content.
-                if declared.is_none() && !raw_buf.is_empty() {
+            Phase::ToolBlockOpen { header_name, declared, raw_buf } => {
+                // Unknown non-tool recipient ended without opening <atem:function_calls> -> visible content,
+                // unless it was `to=tool` or a partial `<atem:function_calls>` prefix.
+                if declared.is_none()
+                    && !raw_buf.is_empty()
+                    && !should_drop_block_open(&header_name, &raw_buf)
+                {
                     self.emitted_in_cur_visible = false;
                     self.emit_content(&raw_buf, out);
                     if self.emitted_in_cur_visible {
@@ -2126,23 +2168,17 @@ impl GlimmerStreamParser {
                     delta: "}".to_string(),
                 });
                 out.push(GlimmerEvent::ToolCallEnd { index: call.index });
+                self.completed_valid_calls += 1;
             }
             Phase::ToolParamName { mut call, .. } => {
                 // Incomplete parameter header at message end: drop incomplete param, close valid object.
-                if call.started {
-                    out.push(GlimmerEvent::ToolCallArgsDelta {
-                        index: call.index,
-                        delta: "}".to_string(),
-                    });
-                    out.push(GlimmerEvent::ToolCallEnd { index: call.index });
-                } else {
-                    Self::ensure_call_started(&mut call, out);
-                    out.push(GlimmerEvent::ToolCallArgsDelta {
-                        index: call.index,
-                        delta: "}".to_string(),
-                    });
-                    out.push(GlimmerEvent::ToolCallEnd { index: call.index });
-                }
+                Self::ensure_call_started(&mut call, out);
+                out.push(GlimmerEvent::ToolCallArgsDelta {
+                    index: call.index,
+                    delta: "}".to_string(),
+                });
+                out.push(GlimmerEvent::ToolCallEnd { index: call.index });
+                self.completed_valid_calls += 1;
             }
             Phase::ToolParamValue {
                 mut call,
@@ -2163,6 +2199,7 @@ impl GlimmerStreamParser {
                             delta: "}".to_string(),
                         });
                         out.push(GlimmerEvent::ToolCallEnd { index: call.index });
+                        self.completed_valid_calls += 1;
                         return;
                     }
                 }
@@ -2190,6 +2227,7 @@ impl GlimmerStreamParser {
                             delta: "}".to_string(),
                         });
                         out.push(GlimmerEvent::ToolCallEnd { index: call.index });
+                        self.completed_valid_calls += 1;
                         return;
                     }
                 }
@@ -2456,6 +2494,7 @@ impl GlimmerStreamParser {
                                 delta: "}".to_string(),
                             });
                             out.push(GlimmerEvent::ToolCallEnd { index: call.index });
+                            self.completed_valid_calls += 1;
                             self.phase = Phase::ToolClosing;
                         } else {
                             self.phase = Phase::ToolMalformed;
@@ -2494,6 +2533,7 @@ impl GlimmerStreamParser {
                                 delta: "}".to_string(),
                             });
                             out.push(GlimmerEvent::ToolCallEnd { index: call.index });
+                            self.completed_valid_calls += 1;
                             self.phase = Phase::ToolClosing;
                             break;
                         }
@@ -2596,7 +2636,8 @@ impl GlimmerStreamParser {
                         }
                         // `pending` now starts with `VALUE_CLOSE`.
                         let after = &pending[VALUE_CLOSE.len()..];
-                        if after.is_empty() || after == "\r" {
+                        let after_ws = after.trim_start_matches([' ', '\t', '\r', '\n']);
+                        if after_ws.is_empty() {
                             // Need more text or message end to decide if this closes the parameter.
                             self.phase = Phase::ToolParamValue {
                                 call,
@@ -2608,18 +2649,17 @@ impl GlimmerStreamParser {
                             };
                             break;
                         }
-                        let after_nl = strip_optional_nl(after);
-                        if next_tags.iter().any(|t| after_nl.starts_with(t)) {
+                        if next_tags.iter().any(|t| after_ws.starts_with(t)) {
                             Self::finish_parameter(&mut call, key, param_types, streams, &val_buf, out);
-                            let rest = after_nl.to_string();
+                            let rest = after_ws.to_string();
                             self.phase = Phase::ToolArguments {
                                 call,
                                 pending: rest,
                             };
                             continue;
                         }
-                        if next_tags.iter().any(|t| t.starts_with(after_nl)) {
-                            // `after_nl` is a prefix of one of the closing/next-param tags (or empty right after `\n`).
+                        if next_tags.iter().any(|t| t.starts_with(after_ws)) {
+                            // `after_ws` is a prefix of one of the closing/next-param tags.
                             self.phase = Phase::ToolParamValue {
                                 call,
                                 key,
@@ -2781,8 +2821,11 @@ impl GlimmerStreamParser {
                     self.emit_content(&buf, &mut out);
                 }
             }
-            Phase::ToolBlockOpen { declared, raw_buf, .. } => {
-                if declared.is_none() && !raw_buf.is_empty() {
+            Phase::ToolBlockOpen { header_name, declared, raw_buf } => {
+                if declared.is_none()
+                    && !raw_buf.is_empty()
+                    && !should_drop_block_open(&header_name, &raw_buf)
+                {
                     self.emitted_in_cur_visible = false;
                     self.emit_content(&raw_buf, &mut out);
                 }
@@ -3315,5 +3358,135 @@ mod tests {
         let res = render_glimmer_string_with_images(&msgs, Some(&weather_tools()), &opts).unwrap();
         assert_eq!(res.prompt.matches(crate::IMAGE_SENTINEL).count(), 1);
         assert!(!res.prompt.contains(PATCH_TOK));
+    }
+
+    #[test]
+    fn probe_partial_atem_open_on_tool_or_unknown_recipient_never_leaks_xml() {
+        let reg = GlimmerToolRegistry::from_tools(Some(&weather_tools())).unwrap();
+        // Truncated `to=tool` mid-<atem:function_calls>
+        let mut p1 = GlimmerStreamParser::with_config(reg.clone(), None, false, "p1".into());
+        let mut evs1 = Vec::new();
+        evs1.extend(p1.push_text(" to=tool"));
+        evs1.extend(p1.push_control(GlimmerControl::Message));
+        evs1.extend(p1.push_text("<atem:funct"));
+        evs1.extend(p1.finish_truncated());
+        let (_, c1, calls1) = collect_events(&evs1);
+        assert!(c1.is_empty(), "truncated to=tool must not leak raw ATEM prefix: {c1:?}");
+        assert!(calls1.is_empty());
+
+        // Clean EOT on `to=tool` mid-<atem:function_calls>
+        let mut p2 = GlimmerStreamParser::with_config(reg.clone(), None, false, "p2".into());
+        let mut evs2 = Vec::new();
+        evs2.extend(p2.push_text(" to=tool"));
+        evs2.extend(p2.push_control(GlimmerControl::Message));
+        evs2.extend(p2.push_text("<atem:function_call"));
+        evs2.extend(p2.push_control(GlimmerControl::Eot));
+        let (_, c2, calls2) = collect_events(&evs2);
+        assert!(c2.is_empty(), "EOT on partial ATEM open must not leak XML: {c2:?}");
+        assert!(calls2.is_empty());
+
+        // Unknown non-tool recipient with ordinary text still falls back to content.
+        let mut p3 = GlimmerStreamParser::with_config(reg, None, false, "p3".into());
+        let mut evs3 = Vec::new();
+        evs3.extend(p3.push_text(" to=notes"));
+        evs3.extend(p3.push_control(GlimmerControl::Message));
+        evs3.extend(p3.push_text("Plain note"));
+        evs3.extend(p3.push_control(GlimmerControl::Eot));
+        let (_, c3, calls3) = collect_events(&evs3);
+        assert_eq!(c3, "Plain note");
+        assert!(calls3.is_empty());
+    }
+
+    #[test]
+    fn probe_whitespace_and_blank_lines_between_atem_parameters() {
+        let reg = GlimmerToolRegistry::from_tools(Some(&weather_tools())).unwrap();
+        let mut p = GlimmerStreamParser::with_config(reg.clone(), None, false, "ws1".into());
+        let mut evs = Vec::new();
+        evs.extend(p.push_text(" to=get_weather"));
+        evs.extend(p.push_control(GlimmerControl::Message));
+        let body = "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n  <atem:parameter name=\"city\">Paris</atem:parameter>\n  <atem:parameter name=\"days\">3</atem:parameter>\n\n</atem:invoke>\n</atem:function_calls>";
+        for ch in body.chars() {
+            let mut b = [0u8; 4];
+            evs.extend(p.push_text(ch.encode_utf8(&mut b)));
+        }
+        evs.extend(p.push_control(GlimmerControl::Eot));
+        let (_, _, calls) = collect_events(&evs);
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].3);
+        let parsed: Value = serde_json::from_str(&calls[0].2)
+            .unwrap_or_else(|e| panic!("invalid JSON {:?}: {e}", calls[0].2));
+        assert_eq!(parsed, json!({"city": "Paris", "days": 3}));
+
+        // Literal `</atem:parameter>` followed by spaces + non-tag text inside a string still preserves spaces.
+        let mut p2 = GlimmerStreamParser::with_config(reg, None, false, "ws2".into());
+        let mut evs2 = Vec::new();
+        evs2.extend(p2.push_text(" to=get_weather"));
+        evs2.extend(p2.push_control(GlimmerControl::Message));
+        let body2 = "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">a</atem:parameter>   b</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        for ch in body2.chars() {
+            let mut b = [0u8; 4];
+            evs2.extend(p2.push_text(ch.encode_utf8(&mut b)));
+        }
+        evs2.extend(p2.push_control(GlimmerControl::Eot));
+        let (_, _, calls2) = collect_events(&evs2);
+        assert_eq!(calls2.len(), 1);
+        let parsed2: Value = serde_json::from_str(&calls2[0].2).unwrap();
+        assert_eq!(parsed2, json!({"city": "a</atem:parameter>   b"}));
+    }
+
+    #[test]
+    fn probe_leading_system_image_preserves_image_sentinel() {
+        let raw_msgs = json!([
+            {
+                "role": "system",
+                "content": [
+                    {"type": "text", "text": "Reference image:"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+                ]
+            },
+            {"role": "user", "content": "What is it?"}
+        ]);
+        let msgs = parse_glimmer_messages(None, &raw_msgs);
+        let opts = GlimmerRenderOpts {
+            reasoning_effort: Some("low".into()),
+            current_date: Some(Some("2026-12-30".into())),
+            media_mode: GlimmerMediaMode::ImageSentinel,
+            ..Default::default()
+        };
+        let res = render_glimmer_string_with_images(&msgs, Some(&weather_tools()), &opts).unwrap();
+        assert_eq!(
+            res.prompt.matches(crate::IMAGE_SENTINEL).count(),
+            1,
+            "leading system image sentinel must not be escaped by guard_data_segment"
+        );
+    }
+
+    #[test]
+    fn probe_namespace_member_name_validated() {
+        let empty_member = json!([{
+            "type": "namespace",
+            "name": "fs",
+            "tools": [{"type": "function", "function": {"name": "", "parameters": {}}}]
+        }]);
+        assert!(
+            GlimmerToolRegistry::from_tools(Some(&empty_member)).is_err(),
+            "empty namespace member name must be rejected"
+        );
+        let padded_member = json!([{
+            "type": "namespace",
+            "name": "fs",
+            "tools": [{"type": "function", "function": {"name": " read", "parameters": {}}}]
+        }]);
+        assert!(
+            GlimmerToolRegistry::from_tools(Some(&padded_member)).is_err(),
+            "whitespace-padded namespace member name must be rejected"
+        );
+        // Valid member (including member named `self` under a namespace) still works.
+        let ok = json!([{
+            "type": "namespace",
+            "name": "fs",
+            "tools": [{"type": "function", "function": {"name": "self", "parameters": {}}}]
+        }]);
+        assert!(GlimmerToolRegistry::from_tools(Some(&ok)).is_ok());
     }
 }
