@@ -1290,6 +1290,20 @@ fn render_valid_recipients_text(
     out.push_str("\n# Valid recipients: ");
     out.push_str(&recips.join(", "));
     out.push('.');
+    match tool_choice {
+        GlimmerToolChoice::Required if tools_active => {
+            out.push_str("\nYou must invoke at least one of the available tools in this turn; do not reply directly to the user without calling a tool.");
+        }
+        GlimmerToolChoice::Named(_) if named_with_thinking => {
+            if let Some(target) = named_resolved {
+                out.push_str(&format!(
+                    "\nYou must invoke the \"{}\" tool in this turn; do not reply directly to the user or call any other tool.",
+                    esc_header(target)
+                ));
+            }
+        }
+        _ => {}
+    }
     out
 }
 
@@ -3197,6 +3211,10 @@ mod tests {
         let s_req = render_glimmer_string(&msgs, Some(&tools), &opts_req).unwrap();
         assert!(s_req.contains("// Function schemas"));
         assert!(!s_req.contains("\"user\"."), "{s_req}");
+        assert!(
+            s_req.contains("You must invoke at least one of the available tools in this turn"),
+            "{s_req}"
+        );
 
         let opts_named_think = GlimmerRenderOpts {
             reasoning_effort: Some("low".into()),
@@ -3206,6 +3224,10 @@ mod tests {
         };
         let s_nt = render_glimmer_string(&msgs, Some(&tools), &opts_named_think).unwrap();
         assert!(s_nt.contains("# Valid recipients: \"self\", \"get_weather\"."), "{s_nt}");
+        assert!(
+            s_nt.contains("You must invoke the \"get_weather\" tool in this turn"),
+            "{s_nt}"
+        );
         assert!(s_nt.ends_with("<|start|>assistant"));
 
         let opts_auto_off = GlimmerRenderOpts {
