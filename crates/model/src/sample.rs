@@ -207,9 +207,9 @@ pub fn target_distribution_from_sorted_top(
     finalize_top_k(&sorted_top[..valid_end], cfg)
 }
 
-/// Deterministic IEEE-754 `f32` natural log for `x > 0.0` (`< 1 ULP` accuracy across normal `f32`),
+/// Deterministic IEEE-754 `f32` natural log for normal `x > 0.0` (`<= 2 ULP` accuracy across normal `f32`),
 /// written solely with bit-ops, `mul_add` (`fma`), and IEEE-754 division so CPU and Metal GPU
-/// (`spec_gpu.metal`) execute the exact same operations with zero transcendental libm/SFU drift.
+/// (`spec_gpu.metal`, compiled with `MTLMathModeSafe`) execute the exact same operations.
 #[inline]
 pub fn ln_pos_f32(x: f32) -> f32 {
     const SQRT2: f32 = 1.41421356_f32;
@@ -232,13 +232,16 @@ pub fn ln_pos_f32(x: f32) -> f32 {
     ef.mul_add(LN2_HI, ef.mul_add(LN2_LO, ln_m))
 }
 
-/// Deterministic IEEE-754 `f32` `exp(x)` for `x <= 0.0` (`< 1 ULP` accuracy across `[-87.3, 0]`),
-/// matching `spec_gpu.metal` bit-for-bit across CPU and Metal GPU even under fast-math.
+/// Deterministic IEEE-754 `f32` `exp(x)` for `x <= 0.0` (`<= 2 ULP` accuracy across `[-87.3, 0]`),
+/// matching `spec_gpu.metal` bit-for-bit across CPU and Metal GPU.
 #[inline]
 pub fn exp_neg_f32(x: f32) -> f32 {
     const INV_LN2: f32 = 1.4426950408889634_f32;
     const LN2_HI: f32 = 0.693145751953125_f32;
     const LN2_LO: f32 = 1.428606765330187e-6_f32;
+    if !x.is_finite() {
+        return if x.is_nan() || x < 0.0_f32 { 0.0_f32 } else { 1.0_f32 };
+    }
     if x >= 0.0_f32 {
         return 1.0_f32;
     }
@@ -286,6 +289,15 @@ pub fn gumbel_exp(key: u64, token: u32) -> f64 {
     f64::from(gumbel_exp_f32(key, token))
 }
 
+#[inline]
+fn is_sampled_temp_f32(temp: f32) -> bool {
+    if !(temp >= f32::MIN_POSITIVE && temp.is_finite()) {
+        return false;
+    }
+    let inv_t = 1.0_f32 / temp;
+    inv_t.is_finite() && inv_t >= f32::MIN_POSITIVE
+}
+
 /// Exact Gumbel-Max sample from pre-sorted top-K `(logit, token_id)` pairs using `key`, computed
 /// in deterministic IEEE-754 `f32` bit-for-bit identical to Metal GPU `spec_gpu.metal`.
 pub fn sample_gumbel_with_key(sorted_top: &[(f32, u32)], cfg: &SampleCfg, key: u64) -> u32 {
@@ -298,7 +310,7 @@ pub fn sample_gumbel_with_key(sorted_top: &[(f32, u32)], cfg: &SampleCfg, key: u
     if n == 0 {
         return 0;
     }
-    if !(cfg.temp > 0.0 && cfg.temp.is_finite()) {
+    if !is_sampled_temp_f32(cfg.temp) {
         return sorted_top[0].1;
     }
     let max_v = sorted_top[0].0;
@@ -351,7 +363,7 @@ pub fn sample_gumbel_with_key(sorted_top: &[(f32, u32)], cfg: &SampleCfg, key: u
 
 /// Exact Gumbel-Max sample from pre-sorted top-K `(logit, token_id)` pairs, advancing `rng` once.
 pub fn sample_gumbel_from_top_k(sorted_top: &[(f32, u32)], cfg: &SampleCfg, rng: &mut Rng) -> u32 {
-    if !(cfg.temp > 0.0 && cfg.temp.is_finite()) {
+    if !is_sampled_temp_f32(cfg.temp) {
         return sample_gumbel_with_key(sorted_top, cfg, 0);
     }
     let key = rng.next_u64();
@@ -361,7 +373,7 @@ pub fn sample_gumbel_from_top_k(sorted_top: &[(f32, u32)], cfg: &SampleCfg, rng:
 /// Exact Gumbel-Max sample from full vocabulary `logits`, advancing `rng` once.
 /// Bit-for-bit identical to `sample_gumbel_from_top_k` on the exact same distribution.
 pub fn sample_gumbel(logits: &[f32], cfg: &SampleCfg, rng: &mut Rng) -> u32 {
-    if !(cfg.temp > 0.0 && cfg.temp.is_finite()) {
+    if !is_sampled_temp_f32(cfg.temp) {
         return argmax(logits);
     }
     let k = if cfg.top_k == 0 { MAX_K } else { cfg.top_k as usize }.min(MAX_K);

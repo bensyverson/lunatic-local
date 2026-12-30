@@ -200,7 +200,6 @@ struct LmtlDevice {
         double t0 = 0.0;
         id<MTLCommandBuffer> cb3_pre = nil;
         id<MTLCommandBuffer> cb3 = nil;
-        bool is_gated = false;
     };
 
     struct CompletedTicket {
@@ -456,8 +455,28 @@ static void record_completed_locked(
     const char* err_msg
 ) {
     if (ticket == 0) return;
-    auto& dst = dev->completed_cache[dev->completed_head % LmtlDevice::kCompletedCacheSize];
-    dev->completed_head = (dev->completed_head + 1u) % LmtlDevice::kCompletedCacheSize;
+    uint32_t chosen = dev->completed_head % LmtlDevice::kCompletedCacheSize;
+    bool found_free = false;
+    for (uint32_t k = 0; k < LmtlDevice::kCompletedCacheSize; ++k) {
+        uint32_t idx = (dev->completed_head + k) % LmtlDevice::kCompletedCacheSize;
+        if (dev->completed_cache[idx].ticket == 0) {
+            chosen = idx;
+            found_free = true;
+            break;
+        }
+    }
+    if (!found_free) {
+        // Prefer evicting a non-failed entry so an unconsumed GPU error is never silently dropped.
+        for (uint32_t k = 0; k < LmtlDevice::kCompletedCacheSize; ++k) {
+            uint32_t idx = (dev->completed_head + k) % LmtlDevice::kCompletedCacheSize;
+            if (!dev->completed_cache[idx].failed) {
+                chosen = idx;
+                break;
+            }
+        }
+    }
+    dev->completed_head = (chosen + 1u) % LmtlDevice::kCompletedCacheSize;
+    auto& dst = dev->completed_cache[chosen];
     dst.ticket = ticket;
     dst.secs = secs;
     dst.failed = failed;
@@ -514,7 +533,6 @@ static int retire_slot_locked(
     slot.t0 = 0.0;
     slot.cb3_pre = nil;
     slot.cb3 = nil;
-    slot.is_gated = false;
 
     if (cb != nil || cb_pre != nil) {
         if (cb_pre != nil) {
@@ -560,7 +578,8 @@ static int retire_slot_locked(
         } else if (cb_pre != nil) {
             gpu_dt = cb_pre.GPUEndTime - cb_pre.GPUStartTime;
         }
-        double secs = (gpu_dt > 0.0) ? gpu_dt : (t1 - t0);
+        double fallback_dt = (t1 > t0) ? (t1 - t0) : 1e-9;
+        double secs = (gpu_dt > 0.0) ? gpu_dt : fallback_dt;
         if (save_to_cache) record_completed_locked(dev, ticket, secs, false, nullptr);
         if (out_secs) *out_secs = secs;
         return 0;
@@ -1227,6 +1246,11 @@ extern "C" LmtlPipeline* lmtl_pipeline_create(
         uint8_t math_tag = 0;
         if (mm_env && std::strcmp(mm_env, "safe") == 0) { math_tag = 1; }
         else if (mm_env && std::strcmp(mm_env, "relaxed") == 0) { math_tag = 2; }
+        // Allow shaders requiring strict IEEE-754 parity (e.g. `spec_gpu.metal`) to opt into
+        // `MTLMathModeSafe` unconditionally via a leading comment pragma.
+        if (msl_len >= 21 && std::memcmp(msl_src, "// @lunatic:math=safe", 21) == 0) {
+            math_tag = 1;
+        }
         const char* icb_env = std::getenv("LUNATIC_ICB");
         bool want_icb = (icb_env && std::strcmp(icb_env, "1") == 0);
 
@@ -1893,7 +1917,6 @@ static int execute_step_spans_locked(
             entry.t0 = t0;
             entry.cb3_pre = nil;
             entry.cb3 = nil;
-            entry.is_gated = false;
             *out_async_ticket = target;
             return 0;
         }
@@ -1934,7 +1957,6 @@ static int execute_step_spans_locked(
         entry.t0 = t0;
         entry.cb3_pre = nil;
         entry.cb3 = cb;
-        entry.is_gated = false;
         *out_async_ticket = tk;
         return 0;
     }
@@ -2246,7 +2268,6 @@ static int submit_recorded_impl_locked(
                 entry.t0 = t0;
                 entry.cb3_pre = nil;
                 entry.cb3 = nil;
-                entry.is_gated = false;
                 *out_async_ticket = target;
                 return 0;
             }
@@ -2273,7 +2294,6 @@ static int submit_recorded_impl_locked(
             entry.t0 = t0;
             entry.cb3_pre = nil;
             entry.cb3 = cb;
-            entry.is_gated = false;
             *out_async_ticket = tk;
             return 0;
         }
@@ -2609,7 +2629,6 @@ extern "C" int lmtl_submit_runs_gated_start(
                 entry.t0 = t0;
                 entry.cb3_pre = nil;
                 entry.cb3 = nil;
-                entry.is_gated = true;
                 *out_gate_val = gate_val;
                 *out_ticket = target;
                 return 0;
@@ -2656,7 +2675,6 @@ extern "C" int lmtl_submit_runs_gated_start(
         entry.t0 = t0;
         entry.cb3_pre = cb1;
         entry.cb3 = cb2;
-        entry.is_gated = true;
         *out_gate_val = gate_val;
         *out_ticket = target;
         return 0;
@@ -2732,21 +2750,35 @@ extern "C" void lmtl_recorded_destroy(LmtlDevice* dev, LmtlRecorded* rec) {
     @autoreleasepool {
         if (dev) {
             bool same_gate_owner = false;
+            bool held_submit_slot = false;
             {
                 std::unique_lock<std::mutex> gl(dev->gate_mu);
                 if (dev->gate_active && dev->gate_owner_tid == std::this_thread::get_id()) {
                     same_gate_owner = true;
                 } else {
                     dev->gate_cv.wait(gl, [&] { return !dev->gate_active; });
+                    // Hold a submit_in_flight slot across lock acquisition and draining so a
+                    // concurrent `lmtl_submit_runs_gated_start` cannot slip in and AB-BA deadlock.
+                    ++dev->submit_in_flight;
+                    held_submit_slot = true;
                 }
             }
-            std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
-            std::lock_guard<std::mutex> lk(dev->mu);
-            if (!same_gate_owner) {
-                drain_all_inflight_locked(dev, /*save_to_cache=*/true, nullptr, 0);
+            {
+                std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
+                std::lock_guard<std::mutex> lk(dev->mu);
+                if (!same_gate_owner) {
+                    drain_all_inflight_locked(dev, /*save_to_cache=*/true, nullptr, 0);
+                }
+                if (rec->push_mtl_buf) unregister_residency(dev, rec->push_mtl_buf);
+                if (rec->icb) unregister_residency_alloc(dev, (id<MTLAllocation>)rec->icb);
             }
-            if (rec->push_mtl_buf) unregister_residency(dev, rec->push_mtl_buf);
-            if (rec->icb) unregister_residency_alloc(dev, (id<MTLAllocation>)rec->icb);
+            if (held_submit_slot) {
+                std::lock_guard<std::mutex> gl(dev->gate_mu);
+                --dev->submit_in_flight;
+                if (dev->submit_in_flight == 0) {
+                    dev->gate_cv.notify_all();
+                }
+            }
         }
         rec->push_mtl_buf = nil;
         rec->icb = nil;

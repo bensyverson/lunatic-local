@@ -1,3 +1,4 @@
+// @lunatic:math=safe
 #include <metal_stdlib>
 using namespace metal;
 
@@ -50,12 +51,12 @@ struct SpecPush {
     uint pad2;
 };
 
-// Bit-level finiteness check immune to -ffast-math constant folding.
+// Bit-level finiteness check immune to fast-math assumptions.
 inline bool is_finite_f32(float v) {
     return (as_type<uint>(v) & 0x7F800000u) != 0x7F800000u;
 }
 
-// Deterministic IEEE-754 f32 natural log for x > 0.0, bit-identical to `sample::ln_pos_f32`.
+// Deterministic IEEE-754 f32 natural log for normal x > 0.0, bit-identical to `sample::ln_pos_f32`.
 inline float ln_pos_f32(float x) {
     const float SQRT2 = 1.41421356f;
     const float LN2_HI = 0.693145751953125f;
@@ -82,6 +83,9 @@ inline float exp_neg_f32(float x) {
     const float INV_LN2 = 1.4426950408889634f;
     const float LN2_HI = 0.693145751953125f;
     const float LN2_LO = 1.428606765330187e-6f;
+    if (!is_finite_f32(x)) {
+        return (isnan(x) || x < 0.0f) ? 0.0f : 1.0f;
+    }
     if (x >= 0.0f) {
         return 1.0f;
     }
@@ -134,28 +138,28 @@ kernel void main0(
     device const SpecLaneIn& in = lanes_in[lane];
     device SpecLaneOut& out = lanes_out[lane];
 
-    // Clear output arrays cleanly so unused trailing entries stay deterministic.
-    if (tid < SPEC_MAX_TREE_NODES) {
-        out.retained_rows[tid] = 0u;
-        out.output_tokens[tid] = 0u;
-    }
-    if (tid == 0u) {
-        out.retained_count = 0u;
-        out.accepted_count = 0u;
-        out.next_anchor = 0u;
-        out.stopped = 0u;
-    }
-
     const uint active_len = min(in.active_len, SPEC_MAX_TREE_NODES);
-    const uint max_ret = min(in.max_retained, active_len);
-    if (active_len == 0u || max_ret == 0u) {
+    const uint loop_limit = min(in.max_retained, active_len);
+    if (active_len == 0u || loop_limit == 0u) {
+        // Only thread 0 writes `out` so there are never cross-thread device-memory races.
+        if (tid == 0u) {
+            out.retained_count = 0u;
+            out.accepted_count = 0u;
+            out.next_anchor = 0u;
+            out.stopped = 0u;
+            for (uint i = 0u; i < SPEC_MAX_TREE_NODES; ++i) {
+                out.retained_rows[i] = 0u;
+                out.output_tokens[i] = 0u;
+            }
+        }
         return;
     }
 
     const bool use_winners = (in.input_mode == SPEC_INPUT_WINNERS);
-    const bool is_sampled = (!use_winners) && (in.temp > 0.0f) && is_finite_f32(in.temp);
+    const bool temp_normal = (in.temp >= 1.17549435e-38f) && is_finite_f32(in.temp);
+    const float inv_t = (!use_winners && temp_normal) ? precise::divide(1.0f, in.temp) : 0.0f;
+    const bool is_sampled = (!use_winners) && temp_normal && is_finite_f32(inv_t) && (inv_t >= 1.17549435e-38f);
     const uint k_cap = (in.top_k == 0u) ? SPEC_TOP_K : min(in.top_k, SPEC_TOP_K);
-    const float inv_t = is_sampled ? precise::divide(1.0f, in.temp) : 0.0f;
     const uint n_stops = min(in.n_stops, SPEC_MAX_STOPS);
 
     threadgroup uint tg_cur;
@@ -180,7 +184,7 @@ kernel void main0(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint step = 0u; step < max_ret; ++step) {
+    for (uint step = 0u; step < loop_limit; ++step) {
         const uint cur = tg_cur;
         const uint row = in.row_offset + cur;
 
@@ -288,7 +292,9 @@ kernel void main0(
                     break;
                 }
             }
-            const bool stop_now = is_stop_tok || (retained >= max_ret);
+            // Compare against unclamped `in.max_retained` so a 1-node tree or 100%-accepted
+            // linear chain with remaining generation budget does NOT spuriously mark `stopped = 1`.
+            const bool stop_now = is_stop_tok || (retained >= in.max_retained);
 
             if (found_child < SPEC_MAX_TREE_NODES) {
                 tg_accepted += 1u;
@@ -310,6 +316,10 @@ kernel void main0(
     }
 
     if (tid == 0u) {
+        for (uint i = tg_retained; i < SPEC_MAX_TREE_NODES; ++i) {
+            out.retained_rows[i] = 0u;
+            out.output_tokens[i] = 0u;
+        }
         out.retained_count = tg_retained;
         out.accepted_count = tg_accepted;
         out.next_anchor = tg_last_tok;

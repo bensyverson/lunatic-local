@@ -3273,6 +3273,125 @@ fn verify_tree_gumbel_matches_plain_and_coupling_boosts_acceptance() -> Result<(
     Ok(())
 }
 
+#[test]
+fn spec_gpu_matches_verify_tree_gumbel_and_greedy_exact() -> Result<()> {
+    let Ok(gpu) = Gpu::new() else {
+        eprintln!("skipping: no Metal GPU");
+        return Ok(());
+    };
+    let rows = [
+        [2.5f32, 2.3, 2.1, 1.9, 1.6, 1.2, 0.8, 0.4, 0.0, -0.5, -1.0, -1.5, -2.0, -2.5, -3.0, -3.5],
+        [2.4, 2.2, 2.0, 1.8, 1.5, 1.1, 0.7, 0.3, -0.1, -0.6, -1.1, -1.6, -2.1, -2.6, -3.1, -3.6],
+        [2.3, 2.1, 1.9, 1.7, 1.4, 1.0, 0.6, 0.2, -0.2, -0.7, -1.2, -1.7, -2.2, -2.7, -3.2, -3.7],
+        [2.2, 2.0, 1.8, 1.6, 1.3, 0.9, 0.5, 0.1, -0.3, -0.8, -1.3, -1.8, -2.3, -2.8, -3.3, -3.8],
+    ];
+    let make_top64 = |row: &[f32; 16]| -> [TopPair; TOP64] {
+        let mut out = [TopPair { val: f32::NEG_INFINITY, id: u32::MAX }; TOP64];
+        let mut v: Vec<(f32, u32)> = row.iter().enumerate().map(|(i, &x)| (x, i as u32)).collect();
+        v.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (i, &(val, id)) in v.iter().enumerate() {
+            out[i] = TopPair { val, id };
+        }
+        out
+    };
+    let top64_buf = gpu.alloc((MAX_TREE_NODES * TOP64 * std::mem::size_of::<TopPair>()) as u64)?;
+    let winners_buf = gpu.alloc((MAX_TREE_NODES * std::mem::size_of::<u32>()) as u64)?;
+    let verifier = crate::spec_gpu::SpecVerifierGpu::new(&gpu, &top64_buf, &winners_buf, 1)?;
+
+    // Branching tree + 1-node tree + deep linear chain, cross-checked directly against
+    // `verify_tree_gumbel_top64` and `verify_tree_greedy` (including `stopped`, `accepted`, `path`, `tokens`).
+    let mk_tree = |tokens: Vec<u32>, parents: Vec<i32>, depths: Vec<u32>, anc_masks: Vec<u32>| {
+        let n = tokens.len();
+        DraftTree {
+            tokens,
+            parents,
+            depths,
+            anc_masks,
+            node_probs: vec![1.0; n],
+            raw_probs: vec![1.0; n],
+            caps: vec![1.0; n],
+            agreements: vec![None; n],
+        }
+    };
+    let trees = [
+        mk_tree(vec![0], vec![-1], vec![0], vec![1]),
+        mk_tree(
+            vec![0, 0, 1, 0, 2, 1],
+            vec![-1, 0, 0, 1, 1, 2],
+            vec![0, 1, 1, 2, 2, 2],
+            vec![1, 3, 5, 11, 19, 37],
+        ),
+        mk_tree(
+            vec![0, 0, 0, 0, 0],
+            vec![-1, 0, 1, 2, 3],
+            vec![0, 1, 2, 3, 4],
+            vec![1, 3, 7, 15, 31],
+        ),
+    ];
+    let cfgs = [
+        SampleCfg::greedy(),
+        SampleCfg { temp: 1.0, top_k: 16, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 },
+        SampleCfg { temp: 0.7, top_k: 16, top_p: 0.90, min_p: 0.05, presence_penalty: 0.0 },
+    ];
+    for (ti, tree) in trees.iter().enumerate() {
+        let mut top64_host = Vec::with_capacity(tree.tokens.len() * TOP64);
+        let mut winners_host = Vec::with_capacity(tree.tokens.len());
+        for &d in &tree.depths {
+            let r = make_top64(&rows[(d as usize).min(3)]);
+            winners_host.push(r[0].id);
+            top64_host.extend_from_slice(&r);
+        }
+        gpu.write_buf_at(&top64_buf, 0, bytemuck::cast_slice(&top64_host))?;
+        gpu.write_buf_at(&winners_buf, 0, bytemuck::cast_slice(&winners_host))?;
+
+        for (ci, cfg) in cfgs.iter().enumerate() {
+            for &budget in &[1usize, 2, 100] {
+                for &stop_tok in &[None, Some(0u32), Some(2u32)] {
+                    let mut rng_cpu = Rng::new(0xABCD_0001 + (ti * 100 + ci * 10 + budget) as u64);
+                    let mut lane = crate::spec_gpu::SpecLaneIn::default();
+                    lane.row_offset = 0;
+                    lane.set_tree(&tree.tokens, &tree.parents);
+                    lane.max_retained = budget as u32;
+                    lane.set_sample_cfg(cfg);
+                    lane.input_mode = if cfg.temp <= 0.0 && ci == 0 && budget == 100 {
+                        crate::spec_gpu::SPEC_INPUT_WINNERS
+                    } else {
+                        crate::spec_gpu::SPEC_INPUT_TOP64
+                    };
+                    if let Some(st) = stop_tok {
+                        assert!(lane.set_stops(&[st]));
+                    }
+                    lane.fill_rng_keys(&rng_cpu);
+
+                    let mut cpu_tokens = Vec::new();
+                    let (cpu_path, cpu_emitted, cpu_acc, cpu_last, cpu_stop) = if cfg.temp <= 0.0 {
+                        verify_tree_greedy(tree, |node| Ok(winners_host[node]), &mut |t| {
+                            cpu_tokens.push(t);
+                            cpu_tokens.len() < budget && stop_tok != Some(t)
+                        })?
+                    } else {
+                        verify_tree_gumbel_top64(tree, &top64_host, cfg, &mut rng_cpu, &mut |t| {
+                            cpu_tokens.push(t);
+                            cpu_tokens.len() < budget && stop_tok != Some(t)
+                        })?
+                    };
+
+                    let (gpu_outs, _) = verifier.run(&gpu, &[lane])?;
+                    let g = &gpu_outs[0];
+                    assert_eq!(g.retained_count as usize, cpu_emitted, "emitted mismatch ti={ti} ci={ci} budget={budget} stop={stop_tok:?}");
+                    assert_eq!(g.accepted_count as usize, cpu_acc, "accepted mismatch ti={ti} ci={ci} budget={budget} stop={stop_tok:?}");
+                    assert_eq!(g.next_anchor, cpu_last, "anchor mismatch ti={ti} ci={ci} budget={budget} stop={stop_tok:?}");
+                    assert_eq!(g.stopped != 0, cpu_stop, "stopped mismatch ti={ti} ci={ci} budget={budget} stop={stop_tok:?}");
+                    let gpu_path: Vec<usize> = g.retained_rows[..g.retained_count as usize].iter().map(|&x| x as usize).collect();
+                    assert_eq!(gpu_path, cpu_path, "path mismatch");
+                    assert_eq!(&g.output_tokens[..g.retained_count as usize], cpu_tokens.as_slice(), "tokens mismatch");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Glimmer {
     pub fn open(g: &Gguf, ctx: u32, path: Option<&Path>, n: usize) -> Result<(Gpu, Self)> {
         Self::open_opts(g, ctx, path, n, false)

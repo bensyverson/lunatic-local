@@ -89,24 +89,28 @@ impl Default for SpecLaneIn {
 }
 
 impl SpecLaneIn {
-    /// Populate per-step Gumbel RNG keys from `rng` without advancing the caller's `rng`.
-    /// After GPU verification completes with `retained_count` tokens, advance `rng` by
-    /// `retained_count` calls to `next_u64()` when `temp > 0.0 && temp.is_finite()`.
+    /// Populate all `SPEC_MAX_TREE_NODES` per-step Gumbel RNG keys from `rng` without advancing
+    /// the caller's `rng` (safe to call before or after `set_tree`). After GPU verification completes
+    /// with `retained_count` tokens, advance `rng` by `retained_count` calls to `next_u64()` when
+    /// sampling is active.
     pub fn fill_rng_keys(&mut self, rng: &Rng) {
         let mut copy = rng.clone();
-        let n = (self.active_len as usize).min(SPEC_MAX_TREE_NODES);
-        for s in 0..n {
+        for s in 0..SPEC_MAX_TREE_NODES {
             let k = copy.next_u64();
             self.rng_keys_lo[s] = k as u32;
             self.rng_keys_hi[s] = (k >> 32) as u32;
         }
     }
 
-    pub fn set_stops(&mut self, stops: &[u32]) {
+    /// Copy up to `SPEC_MAX_STOPS` stop token IDs; returns `false` if `stops` had more than
+    /// `SPEC_MAX_STOPS` entries (callers should fall back to CPU when `stops.len() > SPEC_MAX_STOPS`).
+    pub fn set_stops(&mut self, stops: &[u32]) -> bool {
+        let fits = stops.len() <= SPEC_MAX_STOPS;
         let n = stops.len().min(SPEC_MAX_STOPS);
         self.n_stops = n as u32;
         self.stop_tokens = [0; SPEC_MAX_STOPS];
         self.stop_tokens[..n].copy_from_slice(&stops[..n]);
+        fits
     }
 
     pub fn set_tree(&mut self, tokens: &[u32], parents: &[i32]) {
@@ -175,8 +179,9 @@ const _: () = assert!(std::mem::size_of::<SpecPush>() == 16);
 pub fn verify_lane_cpu(lane: &SpecLaneIn, top64: &[TopPair], winners: &[u32]) -> SpecLaneOut {
     let mut out = SpecLaneOut::default();
     let active_len = (lane.active_len as usize).min(SPEC_MAX_TREE_NODES);
-    let max_ret = (lane.max_retained as usize).min(active_len);
-    if active_len == 0 || max_ret == 0 {
+    let max_retained_budget = lane.max_retained as usize;
+    let loop_limit = max_retained_budget.min(active_len);
+    if active_len == 0 || loop_limit == 0 {
         return out;
     }
     let cfg = SampleCfg {
@@ -195,7 +200,7 @@ pub fn verify_lane_cpu(lane: &SpecLaneIn, top64: &[TopPair], winners: &[u32]) ->
     let mut last_tok = 0u32;
     let mut stopped = false;
 
-    for step in 0..max_ret {
+    for step in 0..loop_limit {
         out.retained_rows[step] = cur as u32;
         retained = step + 1;
 
@@ -215,7 +220,7 @@ pub fn verify_lane_cpu(lane: &SpecLaneIn, top64: &[TopPair], winners: &[u32]) ->
         let next_child = (1..active_len)
             .find(|&c| lane.parents[c] == cur as i32 && lane.tokens[c] == token);
         let is_stop_tok = lane.stop_tokens[..n_stops].contains(&token);
-        let hit_cap = retained >= max_ret;
+        let hit_cap = retained >= max_retained_budget;
         let stop_now = is_stop_tok || hit_cap;
 
         if let Some(child) = next_child {
@@ -455,18 +460,19 @@ mod tests {
                     }
                     lane.set_tree(&tokens, &parents);
 
-                    // Vary max_retained caps (1, mid-tree, full tree).
+                    // Vary max_retained caps (1, mid-tree, full tree, and > active_len).
                     lane.max_retained = match (trial + b) % 5 {
                         0 => 1,
                         1 => (n_nodes / 2).max(1) as u32,
-                        _ => n_nodes as u32,
+                        2 => n_nodes as u32,
+                        _ => (n_nodes + 100) as u32,
                     };
 
                     // Exercise stop tokens on both accepted children and mismatched tokens.
                     if (trial + b) % 4 == 2 && n_nodes >= 3 {
                         let stop_a = tokens[2];
                         let stop_b = top64_host[(row_off + 1) * SPEC_TOP_K + 3].id;
-                        lane.set_stops(&[999_991, stop_a, stop_b]);
+                        assert!(lane.set_stops(&[999_991, stop_a, stop_b]));
                     }
 
                     let lane_rng = Rng::new(0x1000_0001u64.wrapping_add((trial * 17 + b * 101) as u64));
@@ -484,6 +490,110 @@ mod tests {
                     );
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spec_gpu_edge_cases_and_unclamped_budget_stopped_flag() -> Result<()> {
+        let Ok(gpu) = Gpu::new() else {
+            eprintln!("skipping: no Metal GPU");
+            return Ok(());
+        };
+        let total_rows = 32usize;
+        let top64_buf = gpu.alloc((total_rows * SPEC_TOP_K * std::mem::size_of::<TopPair>()) as u64)?;
+        let winners_buf = gpu.alloc((total_rows * std::mem::size_of::<u32>()) as u64)?;
+        let verifier = SpecVerifierGpu::new(&gpu, &top64_buf, &winners_buf, 4)?;
+
+        let mut top64_host = vec![TopPair::default(); total_rows * SPEC_TOP_K];
+        let mut winners_host = vec![0u32; total_rows];
+
+        // Rows 0..16: deterministic linear chain where row[i].top0 = 100 + i + 1 (non-stop).
+        for r in 0..16usize {
+            top64_host[r * SPEC_TOP_K] = TopPair { val: 5.0, id: (100 + r + 1) as u32 };
+            top64_host[r * SPEC_TOP_K + 1] = TopPair { val: 5.0, id: (200 + r + 1) as u32 }; // tie!
+            winners_host[r] = (100 + r + 1) as u32;
+        }
+        // Row 16: all-sentinel row (`-inf` / `u32::MAX`) -> must emit token 0 without NaN/OOB.
+        top64_host[16 * SPEC_TOP_K] = TopPair { val: f32::NEG_INFINITY, id: u32::MAX };
+        // Row 17: NaN in slot 0 -> must emit token 0.
+        top64_host[17 * SPEC_TOP_K] = TopPair { val: f32::NAN, id: 77 };
+
+        gpu.write_buf(&top64_buf, bytemuck::cast_slice(&top64_host))?;
+        gpu.write_buf(&winners_buf, bytemuck::cast_slice(&winners_host))?;
+
+        let rng = Rng::new(0x1234_5678);
+
+        // 1. Single-node tree with remaining budget `max_retained = 100 > active_len = 1`:
+        //    must emit 1 token with `stopped == 0`!
+        let mut l0 = SpecLaneIn::default();
+        l0.fill_rng_keys(&rng); // intentionally before `set_tree` to verify order independence
+        l0.row_offset = 0;
+        l0.set_tree(&[100], &[-1]);
+        l0.max_retained = 100;
+        l0.input_mode = SPEC_INPUT_TOP64;
+        l0.set_sample_cfg(&SampleCfg::greedy());
+
+        // 2. 100%-accepted 16-node linear chain with `max_retained = 100 > active_len = 16`:
+        //    must retain all 16, accept 15, emit bonus token 116, with `stopped == 0`!
+        let mut l1 = SpecLaneIn::default();
+        l1.row_offset = 0;
+        let chain_toks: Vec<u32> = (100..116).collect();
+        let chain_pars: Vec<i32> = std::iter::once(-1).chain(0..15).collect();
+        l1.set_tree(&chain_toks, &chain_pars);
+        l1.max_retained = 100;
+        l1.input_mode = SPEC_INPUT_WINNERS;
+
+        // 3. Subnormal tiny `temp = 1e-40` (inv_t = +inf) & `top_k = 1`, `top_p = 0.0`, `min_p = 1.0`.
+        let mut l2 = SpecLaneIn::default();
+        l2.row_offset = 0;
+        l2.set_tree(&[100], &[-1]);
+        l2.max_retained = 10;
+        l2.input_mode = SPEC_INPUT_TOP64;
+        l2.set_sample_cfg(&SampleCfg { temp: 1e-40, top_k: 1, top_p: 0.0, min_p: 1.0, presence_penalty: 0.0 });
+        l2.fill_rng_keys(&rng);
+
+        // 4. Empty-valid sentinel row 16 + NaN row 17 + `temp = f32::MAX` / `NaN` / `+inf`.
+        let mut l3 = SpecLaneIn::default();
+        l3.row_offset = 16;
+        l3.set_tree(&[5], &[-1]);
+        l3.max_retained = 5;
+        l3.input_mode = SPEC_INPUT_TOP64;
+        l3.set_sample_cfg(&SampleCfg { temp: 0.7, top_k: 64, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 });
+        l3.fill_rng_keys(&rng);
+
+        let batch = [l0, l1, l2, l3];
+        let (outs, _) = verifier.run(&gpu, &batch)?;
+        assert_eq!(outs[0].retained_count, 1);
+        assert_eq!(outs[0].accepted_count, 0);
+        assert_eq!(outs[0].output_tokens[0], 101);
+        assert_eq!(outs[0].stopped, 0, "1-node tree with max_retained=100 must NOT set stopped=1");
+
+        assert_eq!(outs[1].retained_count, 16);
+        assert_eq!(outs[1].accepted_count, 15);
+        assert_eq!(outs[1].next_anchor, 116);
+        assert_eq!(outs[1].stopped, 0, "100%-accepted 16-node chain with max_retained=100 must NOT set stopped=1");
+
+        assert_eq!(outs[2], verify_lane_cpu(&l2, &top64_host, &winners_host));
+        assert_eq!(outs[2].output_tokens[0], 101);
+        assert_eq!(outs[2].stopped, 0);
+
+        assert_eq!(outs[3], verify_lane_cpu(&l3, &top64_host, &winners_host));
+        assert_eq!(outs[3].output_tokens[0], 0);
+        assert_eq!(outs[3].stopped, 0);
+
+        // Verify extreme temperatures (`f32::MAX`, `NaN`, `+inf`) and row 17 (`NaN` slot 0) match CPU.
+        for (row_off, temp) in [(0u32, f32::MAX), (0, f32::NAN), (0, f32::INFINITY), (17, 1.0)] {
+            let mut l = SpecLaneIn::default();
+            l.row_offset = row_off;
+            l.set_tree(&[100], &[-1]);
+            l.max_retained = 10;
+            l.input_mode = SPEC_INPUT_TOP64;
+            l.set_sample_cfg(&SampleCfg { temp, top_k: 64, top_p: 0.95, min_p: 0.0, presence_penalty: 0.0 });
+            l.fill_rng_keys(&rng);
+            let (o, _) = verifier.run(&gpu, &[l])?;
+            assert_eq!(o[0], verify_lane_cpu(&l, &top64_host, &winners_host));
+            assert_eq!(o[0].stopped, 0);
         }
         Ok(())
     }
