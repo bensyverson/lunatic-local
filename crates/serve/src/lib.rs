@@ -4380,6 +4380,15 @@ impl Engine {
         }
     }
 
+    /// Supply stop token IDs for single-lane speculative GPU verification (`Qwen4` `DecodeAhead`).
+    pub fn set_stop_tokens(&mut self, stops: &[u32]) {
+        let _ = stops;
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut self.backend {
+            q4.set_stop_tokens(stops);
+        }
+    }
+
     /// Attributed prefix-cache lookup report from the most recent generation or eval call.
     pub fn last_prefix_report(&self, prompt_tokens: usize) -> prefix_cache::PrefixReport {
         match &self.backend {
@@ -6710,6 +6719,7 @@ pub fn drain_generation_queue(
                     Ok(n)
                 })();
                 clear_cancel_flag(&mut eng);
+            eng.set_stop_tokens(&[]);
                 let gone = tx.is_closed() || cancel.load(std::sync::atomic::Ordering::Acquire);
                 eprintln!(
                     "{}",
@@ -6735,6 +6745,7 @@ pub fn drain_generation_queue(
                 continue;
             }
             eng.set_prompt_hints(item.prompt_hints.clone());
+            eng.set_stop_tokens(&item.stops);
             // Decode slices: once this segment has written a slice, step aside for a waiter that can start soon.
             // The tokens written so far join the prompt and the request rejoins the queue (below).
             let slice_q = if can_park && !item.slice.is_some_and(|c| c.hold) { slice_tokens } else { 0 };
@@ -6785,6 +6796,7 @@ pub fn drain_generation_queue(
             #[cfg(not(all(feature = "vulkan", target_os = "macos")))]
             let _ = (may_join, ctx, from_mem_alone);
             clear_cancel_flag(&mut eng);
+            eng.set_stop_tokens(&[]);
             let gone = tx.is_closed() || cancel.load(std::sync::atomic::Ordering::Acquire);
             seg.cached = res.as_ref().map(|(_, c)| *c).unwrap_or(0);
             // The first segment's report is the request's: later ones find their own reply in the cache.

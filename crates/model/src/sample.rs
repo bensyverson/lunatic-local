@@ -7,6 +7,10 @@ pub struct Rng(u64);
 
 impl Rng {
     pub fn new(seed: u64) -> Self { Self(seed.max(1)) }
+    #[inline]
+    pub fn state(&self) -> u64 { self.0 }
+    #[inline]
+    pub fn set_state(&mut self, state: u64) { self.0 = state.max(1); }
     pub fn next_u64(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x >> 12;
@@ -17,6 +21,11 @@ impl Rng {
     }
     pub fn next_f64(&mut self) -> f64 {
         ((self.next_u64() >> 11) as f64) / (1u64 << 53) as f64
+    }
+    /// Exact 24-bit uniform draw in `[0, 1)`, bit-identical to GPU `xorshift64_next_f32`.
+    #[inline]
+    pub fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) * (1.0f32 / ((1u32 << 24) as f32))
     }
 }
 

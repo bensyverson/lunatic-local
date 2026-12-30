@@ -200,6 +200,8 @@ struct LmtlDevice {
         double t0 = 0.0;
         id<MTLCommandBuffer> cb3_pre = nil;
         id<MTLCommandBuffer> cb3 = nil;
+        uint32_t paired_slot = kAsyncSlots; // optional secondary allocator slot held by gated post CB
+        bool reserved_pair = false;         // true while owned as paired_slot by another active slot
     };
 
     struct CompletedTicket {
@@ -527,12 +529,23 @@ static int retire_slot_locked(
     const double t0 = slot.t0;
     id<MTLCommandBuffer> cb_pre = slot.cb3_pre;
     id<MTLCommandBuffer> cb = slot.cb3;
+    const uint32_t paired_slot = slot.paired_slot;
 
     slot.ticket = 0;
     slot.event_target = 0;
     slot.t0 = 0.0;
     slot.cb3_pre = nil;
     slot.cb3 = nil;
+    slot.paired_slot = LmtlDevice::kAsyncSlots;
+    struct PairRelease {
+        LmtlDevice* dev;
+        uint32_t idx;
+        ~PairRelease() {
+            if (idx < LmtlDevice::kAsyncSlots) {
+                dev->inflight[idx].reserved_pair = false;
+            }
+        }
+    } pair_release{dev, paired_slot};
 
     if (cb != nil || cb_pre != nil) {
         if (cb_pre != nil) {
@@ -667,18 +680,23 @@ static int acquire_async_slot_locked(
     }
     for (uint32_t k = 0; k < LmtlDevice::kAsyncSlots; ++k) {
         uint32_t idx = (dev->next_slot_hint + k) % LmtlDevice::kAsyncSlots;
-        if (dev->inflight[idx].ticket == 0) {
+        if (dev->inflight[idx].ticket == 0 && !dev->inflight[idx].reserved_pair) {
             dev->next_slot_hint = (idx + 1u) % LmtlDevice::kAsyncSlots;
             return (int)idx;
         }
     }
     // All ring slots occupied: drain only the oldest in-flight slot and record its result in
     // `completed_cache` so a later `lmtl_wait_cmd` on that ticket still sees its timing/error.
-    uint32_t oldest = 0;
-    for (uint32_t i = 1; i < LmtlDevice::kAsyncSlots; ++i) {
-        if (dev->inflight[i].ticket < dev->inflight[oldest].ticket) {
+    uint32_t oldest = LmtlDevice::kAsyncSlots;
+    for (uint32_t i = 0; i < LmtlDevice::kAsyncSlots; ++i) {
+        if (dev->inflight[i].ticket == 0) continue;
+        if (oldest == LmtlDevice::kAsyncSlots || dev->inflight[i].ticket < dev->inflight[oldest].ticket) {
             oldest = i;
         }
+    }
+    if (oldest == LmtlDevice::kAsyncSlots) {
+        set_err(err_out, err_cap, "no free or active async Metal command slot");
+        return -1;
     }
     if (retire_slot_locked(dev, oldest, nullptr, err_out, err_cap, /*save_to_cache=*/true) != 0) {
         return -1;
@@ -2629,6 +2647,8 @@ extern "C" int lmtl_submit_runs_gated_start(
                 entry.t0 = t0;
                 entry.cb3_pre = nil;
                 entry.cb3 = nil;
+                entry.paired_slot = 1;
+                dev->inflight[1].reserved_pair = true;
                 *out_gate_val = gate_val;
                 *out_ticket = target;
                 return 0;
@@ -2707,6 +2727,24 @@ extern "C" int lmtl_submit_runs_gated_finish(
             dev->gate_cv.notify_all();
         }
         return rc;
+    }
+}
+
+extern "C" void lmtl_submit_runs_gated_signal(
+    LmtlDevice* dev,
+    uint64_t gate_val
+) {
+    if (!dev) return;
+    @autoreleasepool {
+        if (dev->gate_event) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            dev->gate_event.signaledValue = gate_val;
+        }
+        {
+            std::lock_guard<std::mutex> gl(dev->gate_mu);
+            dev->gate_active = false;
+            dev->gate_cv.notify_all();
+        }
     }
 }
 

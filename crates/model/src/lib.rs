@@ -80,6 +80,8 @@ pub mod qwen3_tts_gpu;
 #[cfg(all(feature = "vulkan", not(target_os = "macos")))]
 pub mod qwen3_tts_vk;
 pub mod qwen4;
+#[cfg(all(feature = "vulkan", target_os = "macos"))]
+pub mod qwen4_decode_ahead;
 #[cfg(feature = "vulkan")]
 pub mod qwen4_dflash2_gpu;
 #[cfg(all(feature = "vulkan", target_os = "macos"))]
