@@ -226,7 +226,7 @@ pub struct Glm5Runner {
     prefix_cache: Option<Glm5PrefixCache>,
     last_prefix_hit: usize,
     decode_graph: Option<GraphExec>,
-    verify_graphs: [Option<GraphExec>; 3], // m = 4, 6, 8
+    verify_graphs: [Option<GraphExec>; 7], // m = 2..=8 (slot = m - 2)
     no_graph: bool,
     model_dir: PathBuf,
     dflash2: Option<Glm5DFlash2State>,
@@ -390,7 +390,7 @@ impl Glm5Runner {
             prefix_cache: None,
             last_prefix_hit: 0,
             decode_graph: None,
-            verify_graphs: [None, None, None],
+            verify_graphs: [None, None, None, None, None, None, None],
             no_graph: env_flag("GLM5_NO_GRAPH"),
             model_dir: dir.to_path_buf(),
             dflash2: None,
@@ -450,7 +450,7 @@ impl Glm5Runner {
         let trunc_thresh = std::env::var("LUNATIC_GLM5_TRUNC_THRESH")
             .ok()
             .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(0.25);
+            .unwrap_or(0.12);
         self.dflash2 = Some(Glm5DFlash2State {
             df2,
             target_layers,
@@ -2073,21 +2073,23 @@ impl Glm5Runner {
         let m_verify = if thresh <= 0.0 {
             8
         } else {
-            let p3 = conf[0] * conf[1] * conf[2];
-            let p5 = p3 * conf[3] * conf[4];
-            if p3 < thresh {
-                4
-            } else if p5 < thresh {
-                6
-            } else {
-                8
+            let mut mv = 2usize;
+            let mut p_cum = conf[0];
+            for k in 1..7 {
+                p_cum *= conf[k];
+                if p_cum >= thresh {
+                    mv = k + 2;
+                } else {
+                    break;
+                }
             }
+            mv
         };
         Ok((out, m_verify))
     }
 
     pub fn verify_block_local(&mut self, block: &[u32; 8], m_verify: usize) -> Result<[(f32, u32); 8]> {
-        ensure!(matches!(m_verify, 4 | 6 | 8), "m_verify must be 4, 6, or 8 (got {m_verify})");
+        ensure!((2..=8).contains(&m_verify), "m_verify must be in 2..=8 (got {m_verify})");
         ensure!(self.pos + m_verify <= self.ctx_len, "context limit {} reached", self.ctx_len);
         self.ensure_verify_snaps()?;
         let i32s: [i32; 8] = std::array::from_fn(|i| block[i] as i32);
@@ -2095,7 +2097,7 @@ impl Glm5Runner {
         self.ws.d_tok_in.write(0, bytemuck::cast_slice(&i32s[..m_verify]))?;
         self.ws.d_pos.write(0, bytemuck::cast_slice(&p_i32))?;
         if !self.no_graph {
-            let gslot = (m_verify - 4) / 2;
+            let gslot = m_verify - 2;
             if self.verify_graphs[gslot].is_none() {
                 let cap = Graph::begin_capture_relaxed(&self.stream)?;
                 let cap_res = self.forward_chunk_impl(
