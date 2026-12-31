@@ -417,7 +417,7 @@ fn load_hc(
             format!("{lp}.{which}_hc.scale"),
         )
     };
-    let fn_w = load_bf16_linear(ctx, st, &fn_name, 0, 24, 0, flat_dim, vram)?;
+    let fn_w = load_bf16_linear_ex(ctx, st, &fn_name, 0, 24, 0, flat_dim, false, vram)?;
     let base_f32 = st.read_f32(&base_name)?;
     let scale_f32 = st.read_f32(&scale_name)?;
     Ok(Glm5HcGpu {

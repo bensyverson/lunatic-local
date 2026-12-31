@@ -64,8 +64,15 @@ enum LogitsMode {
 
 enum VerifyLayerSnap {
     Kda {
-        conv_snap: DeviceBuffer,  // [7, 3 * qkv_local, 3] f32
-        state_snap: DeviceBuffer, // [7, nh_local, hd, hd] f32
+        conv_snap: DeviceBuffer,          // [7, 3 * qkv_local, 3] f32
+        state_snap: Option<DeviceBuffer>, // fallback for head_dim != 128
+        replay_q: Option<DeviceBuffer>,   // [8, qkv_local] f32 (for reg128 no-copy verify)
+        replay_k: Option<DeviceBuffer>,   // [8, qkv_local] f32
+        replay_v: Option<DeviceBuffer>,   // [8, qkv_local] f32
+        replay_g: Option<DeviceBuffer>,   // [8, qkv_local] f32
+        replay_beta: Option<DeviceBuffer>,// [8, nh_local] f32
+        n_heads_local: usize,
+        head_dim: usize,
     },
     Dsa {
         tail_k_snap: DeviceBuffer, // [7, 3, index_head_dim] f32
@@ -457,20 +464,44 @@ impl Glm5Runner {
             return Ok(());
         }
         let mut snaps = Vec::with_capacity(self.states.len());
-        for st in &self.states {
-            match st {
-                LayerStateGpu::Kda(k) => {
-                    snaps.push(VerifyLayerSnap::Kda {
-                        conv_snap: DeviceBuffer::alloc(&self.ctx, 7 * k.conv_state.len())?,
-                        state_snap: DeviceBuffer::alloc(&self.ctx, 7 * k.state.len())?,
-                    });
+        for (layer, st) in self.weights.layers.iter().zip(self.states.iter()) {
+            match (&layer.mixer, st) {
+                (Glm5MixerGpu::Kda(kda), LayerStateGpu::Kda(k)) => {
+                    if kda.head_dim == 128 {
+                        let qkv_b = 8 * kda.n_heads_local * kda.head_dim * 4;
+                        let beta_b = 8 * kda.n_heads_local * 4;
+                        snaps.push(VerifyLayerSnap::Kda {
+                            conv_snap: DeviceBuffer::alloc(&self.ctx, 7 * k.conv_state.len())?,
+                            state_snap: None,
+                            replay_q: Some(DeviceBuffer::alloc(&self.ctx, qkv_b)?),
+                            replay_k: Some(DeviceBuffer::alloc(&self.ctx, qkv_b)?),
+                            replay_v: Some(DeviceBuffer::alloc(&self.ctx, qkv_b)?),
+                            replay_g: Some(DeviceBuffer::alloc(&self.ctx, qkv_b)?),
+                            replay_beta: Some(DeviceBuffer::alloc(&self.ctx, beta_b)?),
+                            n_heads_local: kda.n_heads_local,
+                            head_dim: kda.head_dim,
+                        });
+                    } else {
+                        snaps.push(VerifyLayerSnap::Kda {
+                            conv_snap: DeviceBuffer::alloc(&self.ctx, 7 * k.conv_state.len())?,
+                            state_snap: Some(DeviceBuffer::alloc(&self.ctx, 7 * k.state.len())?),
+                            replay_q: None,
+                            replay_k: None,
+                            replay_v: None,
+                            replay_g: None,
+                            replay_beta: None,
+                            n_heads_local: kda.n_heads_local,
+                            head_dim: kda.head_dim,
+                        });
+                    }
                 }
-                LayerStateGpu::Dsa(d) => {
+                (_, LayerStateGpu::Dsa(d)) => {
                     snaps.push(VerifyLayerSnap::Dsa {
                         tail_k_snap: DeviceBuffer::alloc(&self.ctx, 7 * d.tail_k.len())?,
                         tail_g_snap: DeviceBuffer::alloc(&self.ctx, 7 * d.tail_g.len())?,
                     });
                 }
+                _ => unreachable!(),
             }
         }
         self.verify_snaps = Some(snaps);
@@ -514,6 +545,50 @@ impl Glm5Runner {
             df.df_pos = 0;
         }
         Ok(())
+    }
+
+    fn prequant_x_q8(&self, x_bf16: u64, m: usize, cols: usize) -> Result<()> {
+        let mut qa = QscQuantXArgs {
+            x_bf16,
+            x_q8: self.ws.x_q8.ptr(),
+            x_ds: self.ws.x_ds.ptr(),
+            rows: m as i32,
+            cols: cols as i32,
+        };
+        unsafe {
+            self.kernels.launch(
+                "qsc_quant_x_q8_1_16",
+                &LaunchConfig::new([m as u32, 1, 1], [128, 1, 1], &self.stream),
+                &mut qa,
+            )
+        }
+    }
+
+    fn launch_linear_preq(
+        &self,
+        lin: &QscLinear,
+        x_bf16: u64,
+        out_ptr: u64,
+        m: usize,
+        mode: i32,
+    ) -> Result<()> {
+        let need_q8 = !matches!(
+            lin.canonical,
+            quant::Canonical::Bf16 | quant::Canonical::F16 | quant::Canonical::F32
+        ) && (!lin.nvfp4_rep_sm120 || QscLinear::nvfp4_rep_needs_q8_for(&self.kernels, m));
+        lin.launch_prequant_ex(
+            &self.kernels,
+            &self.stream,
+            x_bf16,
+            if need_q8 { self.ws.x_q8.ptr() } else { 0 },
+            if need_q8 { self.ws.x_ds.ptr() } else { 0 },
+            out_ptr,
+            m,
+            mode,
+            0.0,
+            0,
+            Some((self.ws.splitk.ptr(), self.ws.splitk.len())),
+        )
     }
 
     fn launch_linear(
@@ -685,6 +760,10 @@ impl Glm5Runner {
             let t0 = mark();
             // 2a. mHC prep (attn) + input_layernorm
             self.launch_mhc_prep(&layer.hc_attn, &layer.input_layernorm, m)?;
+            let normed_needs_q8 = crate::glm5_weights::glm5_dense_q8_enabled();
+            if normed_needs_q8 {
+                self.prequant_x_q8(self.ws.normed.ptr(), m, d)?;
+            }
             if prof { let _ = self.stream.synchronize(); t_mhc += t0.elapsed().as_secs_f64(); }
 
             // 2b. Mixer: KDA or NoPE MLA / DSA
@@ -692,9 +771,9 @@ impl Glm5Runner {
                 (Glm5MixerGpu::Kda(kda), LayerStateGpu::Kda(kst)) => {
                     let tp0 = mark();
                     let qkv_loc = kda.n_heads_local * kda.head_dim;
-                    self.launch_linear(&kda.q_proj, self.ws.normed.ptr(), self.ws.kda_q_bf16.ptr(), m, 0)?;
-                    self.launch_linear(&kda.k_proj, self.ws.normed.ptr(), self.ws.kda_k_bf16.ptr(), m, 0)?;
-                    self.launch_linear(&kda.v_proj, self.ws.normed.ptr(), self.ws.kda_v_bf16.ptr(), m, 0)?;
+                    self.launch_linear_preq(&kda.q_proj, self.ws.normed.ptr(), self.ws.kda_q_bf16.ptr(), m, 0)?;
+                    self.launch_linear_preq(&kda.k_proj, self.ws.normed.ptr(), self.ws.kda_k_bf16.ptr(), m, 0)?;
+                    self.launch_linear_preq(&kda.v_proj, self.ws.normed.ptr(), self.ws.kda_v_bf16.ptr(), m, 0)?;
                     if prof { let _ = self.stream.synchronize(); t_kda_proj += tp0.elapsed().as_secs_f64(); }
                     let tc0 = mark();
 
@@ -746,10 +825,11 @@ impl Glm5Runner {
                         }
                     }
 
-                    // Forget gate + beta
-                    self.launch_linear(&kda.f_a_proj, self.ws.normed.ptr(), self.ws.kda_fa.ptr(), m, 0)?;
+                    // Forget gate + beta (reuse pre-quantized ws.normed -> x_q8, then launch f_b_proj on kda_fa)
+                    self.launch_linear_preq(&kda.f_a_proj, self.ws.normed.ptr(), self.ws.kda_fa.ptr(), m, 0)?;
+                    self.launch_linear_preq(&kda.b_proj, self.ws.normed.ptr(), self.ws.kda_b.ptr(), m, 0)?;
+                    self.launch_linear_preq(&kda.g_a_proj, self.ws.normed.ptr(), self.ws.kda_ga.ptr(), m, 0)?;
                     self.launch_linear(&kda.f_b_proj, self.ws.kda_fa.ptr(), self.ws.kda_fb.ptr(), m, 0)?;
-                    self.launch_linear(&kda.b_proj, self.ws.normed.ptr(), self.ws.kda_b.ptr(), m, 0)?;
                     let mut fa = Glm5KdaForgetArgs {
                         fb_in: self.ws.kda_fb.ptr(),
                         dt_bias: kda.dt_bias.ptr(),
@@ -772,31 +852,68 @@ impl Glm5Runner {
 
                     // KDA recurrence
                     if save_verify_snaps {
-                        let VerifyLayerSnap::Kda { state_snap, .. } =
-                            &self.verify_snaps.as_ref().expect("verify_snaps")[li]
+                        let VerifyLayerSnap::Kda {
+                            state_snap,
+                            replay_q,
+                            replay_k,
+                            replay_v,
+                            replay_g,
+                            replay_beta,
+                            ..
+                        } = &self.verify_snaps.as_ref().expect("verify_snaps")[li]
                         else {
                             unreachable!("KDA snap kind mismatch");
                         };
-                        let mut ra = Glm5KdaRecurSnapArgs {
-                            q: self.ws.kda_q_f32.ptr(),
-                            k: self.ws.kda_k_f32.ptr(),
-                            v: self.ws.kda_v_f32.ptr(),
-                            g: self.ws.kda_g.ptr(),
-                            beta: self.ws.kda_beta.ptr(),
-                            state: kst.state.ptr(),
-                            snap_state_out: state_snap.ptr(),
-                            out: self.ws.kda_rout.ptr(),
-                            num_tokens: m as i32,
-                            n_heads: kda.n_heads_local as i32,
-                            head_dim: kda.head_dim as i32,
-                            _pad: 0,
-                        };
-                        unsafe {
-                            self.kernels.launch(
-                                "glm5_kda_prefill_snap",
-                                &LaunchConfig::new([kda.n_heads_local as u32, 1, 1], [kda.head_dim as u32, 1, 1], &self.stream),
-                                &mut ra,
-                            )?;
+                        if kda.head_dim == 128 {
+                            let qkv_b = m * qkv_loc * 4;
+                            let beta_b = m * kda.n_heads_local * 4;
+                            copy_dtod_async(replay_q.as_ref().unwrap().ptr(), self.ws.kda_q_f32.ptr(), qkv_b, &self.stream)?;
+                            copy_dtod_async(replay_k.as_ref().unwrap().ptr(), self.ws.kda_k_f32.ptr(), qkv_b, &self.stream)?;
+                            copy_dtod_async(replay_v.as_ref().unwrap().ptr(), self.ws.kda_v_f32.ptr(), qkv_b, &self.stream)?;
+                            copy_dtod_async(replay_g.as_ref().unwrap().ptr(), self.ws.kda_g.ptr(), qkv_b, &self.stream)?;
+                            copy_dtod_async(replay_beta.as_ref().unwrap().ptr(), self.ws.kda_beta.ptr(), beta_b, &self.stream)?;
+                            let mut ra = Glm5KdaRecurArgs {
+                                q: self.ws.kda_q_f32.ptr(),
+                                k: self.ws.kda_k_f32.ptr(),
+                                v: self.ws.kda_v_f32.ptr(),
+                                g: self.ws.kda_g.ptr(),
+                                beta: self.ws.kda_beta.ptr(),
+                                state: kst.state.ptr(),
+                                out: self.ws.kda_rout.ptr(),
+                                num_tokens: m as i32,
+                                n_heads: kda.n_heads_local as i32,
+                                head_dim: kda.head_dim as i32,
+                                _pad: 0,
+                            };
+                            unsafe {
+                                self.kernels.launch(
+                                    "glm5_kda_verify_reg128",
+                                    &LaunchConfig::new([kda.n_heads_local as u32, 8, 1], [128, 1, 1], &self.stream),
+                                    &mut ra,
+                                )?;
+                            }
+                        } else {
+                            let mut ra = Glm5KdaRecurSnapArgs {
+                                q: self.ws.kda_q_f32.ptr(),
+                                k: self.ws.kda_k_f32.ptr(),
+                                v: self.ws.kda_v_f32.ptr(),
+                                g: self.ws.kda_g.ptr(),
+                                beta: self.ws.kda_beta.ptr(),
+                                state: kst.state.ptr(),
+                                snap_state_out: state_snap.as_ref().unwrap().ptr(),
+                                out: self.ws.kda_rout.ptr(),
+                                num_tokens: m as i32,
+                                n_heads: kda.n_heads_local as i32,
+                                head_dim: kda.head_dim as i32,
+                                _pad: 0,
+                            };
+                            unsafe {
+                                self.kernels.launch(
+                                    "glm5_kda_prefill_snap",
+                                    &LaunchConfig::new([kda.n_heads_local as u32, 1, 1], [kda.head_dim as u32, 1, 1], &self.stream),
+                                    &mut ra,
+                                )?;
+                            }
                         }
                     } else {
                         let mut ra = Glm5KdaRecurArgs {
@@ -834,8 +951,7 @@ impl Glm5Runner {
                     if prof { let _ = self.stream.synchronize(); t_kda_core += tc0.elapsed().as_secs_f64(); }
                     let tp1 = mark();
 
-                    // Output gate + RMSNorm(sigmoid) + o_proj
-                    self.launch_linear(&kda.g_a_proj, self.ws.normed.ptr(), self.ws.kda_ga.ptr(), m, 0)?;
+                    // Output gate (g_a_proj already computed above from ws.normed) + RMSNorm(sigmoid) + o_proj
                     self.launch_linear(&kda.g_b_proj, self.ws.kda_ga.ptr(), self.ws.kda_gb.ptr(), m, 0)?;
                     let mut ona = Glm5KdaOutNormArgs {
                         x: self.ws.kda_rout.ptr(),
@@ -1160,6 +1276,10 @@ impl Glm5Runner {
 
             // 2c. mHC prep (ffn) + post_attention_layernorm
             self.launch_mhc_prep(&layer.hc_ffn, &layer.post_attention_layernorm, m)?;
+            let ffn_needs_q8 = normed_needs_q8 || matches!(&layer.ffn, Glm5FfnGpu::MoE(moe) if moe.qsc_moe.is_some());
+            if ffn_needs_q8 {
+                self.prequant_x_q8(self.ws.normed.ptr(), m, d)?;
+            }
             if prof { let _ = self.stream.synchronize(); t_mhc += tm1.elapsed().as_secs_f64(); }
 
             // 2d. FFN: Dense NVFP4 or 288-expert NVFP4 MoE + BF16 shared expert
@@ -1167,8 +1287,8 @@ impl Glm5Runner {
                 Glm5FfnGpu::Dense(dense) => {
                     let tdf = mark();
                     let inter_loc = dense.gate_proj.rows;
-                    self.launch_linear(&dense.gate_proj, self.ws.normed.ptr(), self.ws.ffn_gate.ptr(), m, 0)?;
-                    self.launch_linear(&dense.up_proj, self.ws.normed.ptr(), self.ws.ffn_up.ptr(), m, 0)?;
+                    self.launch_linear_preq(&dense.gate_proj, self.ws.normed.ptr(), self.ws.ffn_gate.ptr(), m, 0)?;
+                    self.launch_linear_preq(&dense.up_proj, self.ws.normed.ptr(), self.ws.ffn_up.ptr(), m, 0)?;
                     let mut swa = Glm5ClampedSwigluArgs {
                         gate: self.ws.ffn_gate.ptr(),
                         up: self.ws.ffn_up.ptr(),
@@ -1187,11 +1307,11 @@ impl Glm5Runner {
                     if prof { let _ = self.stream.synchronize(); t_dense += tdf.elapsed().as_secs_f64(); }
                 }
                 Glm5FfnGpu::MoE(moe) => {
-                    // Shared expert (BF16)
+                    // Shared expert (reuses pre-quantized ws.normed -> x_q8!)
                     let tsh = mark();
                     let sh_inter = moe.shared_gate.rows;
-                    self.launch_linear(&moe.shared_gate, self.ws.normed.ptr(), self.ws.moe_shared_g.ptr(), m, 0)?;
-                    self.launch_linear(&moe.shared_up, self.ws.normed.ptr(), self.ws.moe_shared_u.ptr(), m, 0)?;
+                    self.launch_linear_preq(&moe.shared_gate, self.ws.normed.ptr(), self.ws.moe_shared_g.ptr(), m, 0)?;
+                    self.launch_linear_preq(&moe.shared_up, self.ws.normed.ptr(), self.ws.moe_shared_u.ptr(), m, 0)?;
                     let mut sswa = Glm5ClampedSwigluArgs {
                         gate: self.ws.moe_shared_g.ptr(),
                         up: self.ws.moe_shared_u.ptr(),
@@ -1212,6 +1332,12 @@ impl Glm5Runner {
                     // Router logits (BF16 GEMM -> FP32) + top-k sigmoid routing
                     let trt = mark();
                     self.launch_linear(&moe.router_w, self.ws.normed.ptr(), self.ws.moe_logits.ptr(), m, 1)?;
+                    if moe.qsc_moe.is_some() {
+                        // shared_down overwrote x_q8 when dense_q8 is active; re-quantize ws.normed once for QscMoe
+                        if normed_needs_q8 {
+                            self.prequant_x_q8(self.ws.normed.ptr(), m, d)?;
+                        }
+                    }
                     let mut rta = Glm5MoeRouterArgs {
                         logits: self.ws.moe_logits.ptr(),
                         bias: moe.router_bias.ptr(),
@@ -1259,7 +1385,7 @@ impl Glm5Runner {
                         } else {
                             2
                         };
-                        qmoe.launch(
+                        qmoe.launch_prequant(
                             &self.kernels,
                             &self.stream,
                             self.ws.normed.ptr(),
@@ -1805,25 +1931,71 @@ impl Glm5Runner {
 
     pub fn commit_verify_local(&mut self, n_accept: usize, accepted_toks: &[u32]) -> Result<()> {
         ensure!((1..=8).contains(&n_accept) && accepted_toks.len() == n_accept);
-        if n_accept < 8 {
-            let slot = n_accept - 1;
-            let snaps = self.verify_snaps.as_ref().ok_or_else(|| anyhow!("missing verify_snaps"))?;
-            for (st, sp) in self.states.iter().zip(snaps.iter()) {
-                match (st, sp) {
-                    (LayerStateGpu::Kda(k), VerifyLayerSnap::Kda { conv_snap, state_snap }) => {
+        let snaps = self.verify_snaps.as_ref().ok_or_else(|| anyhow!("missing verify_snaps"))?;
+        for (st, sp) in self.states.iter().zip(snaps.iter()) {
+            match (st, sp) {
+                (
+                    LayerStateGpu::Kda(k),
+                    VerifyLayerSnap::Kda {
+                        conv_snap,
+                        state_snap,
+                        replay_q,
+                        replay_k,
+                        replay_v,
+                        replay_g,
+                        replay_beta,
+                        n_heads_local,
+                        head_dim,
+                    },
+                ) => {
+                    if n_accept < 8 {
+                        let slot = n_accept - 1;
                         let c_len = k.conv_state.len();
-                        let s_len = k.state.len();
                         copy_dtod_async(k.conv_state.ptr(), conv_snap.ptr() + (slot * c_len) as u64, c_len, &self.stream)?;
-                        copy_dtod_async(k.state.ptr(), state_snap.ptr() + (slot * s_len) as u64, s_len, &self.stream)?;
                     }
-                    (LayerStateGpu::Dsa(d), VerifyLayerSnap::Dsa { tail_k_snap, tail_g_snap }) => {
+                    if *head_dim == 128 {
+                        // Advance live KDA state S by exactly n_accept tokens in registers (0 state_snap traffic!)
+                        let mut ra = Glm5KdaRecurArgs {
+                            q: replay_q.as_ref().unwrap().ptr(),
+                            k: replay_k.as_ref().unwrap().ptr(),
+                            v: replay_v.as_ref().unwrap().ptr(),
+                            g: replay_g.as_ref().unwrap().ptr(),
+                            beta: replay_beta.as_ref().unwrap().ptr(),
+                            state: k.state.ptr(),
+                            out: self.ws.kda_rout.ptr(),
+                            num_tokens: n_accept as i32,
+                            n_heads: *n_heads_local as i32,
+                            head_dim: 128,
+                            _pad: 0,
+                        };
+                        unsafe {
+                            self.kernels.launch(
+                                "glm5_kda_prefill_reg128",
+                                &LaunchConfig::new([*n_heads_local as u32, 8, 1], [128, 1, 1], &self.stream),
+                                &mut ra,
+                            )?;
+                        }
+                    } else if n_accept < 8 {
+                        let slot = n_accept - 1;
+                        let s_len = k.state.len();
+                        copy_dtod_async(
+                            k.state.ptr(),
+                            state_snap.as_ref().unwrap().ptr() + (slot * s_len) as u64,
+                            s_len,
+                            &self.stream,
+                        )?;
+                    }
+                }
+                (LayerStateGpu::Dsa(d), VerifyLayerSnap::Dsa { tail_k_snap, tail_g_snap }) => {
+                    if n_accept < 8 {
+                        let slot = n_accept - 1;
                         let tk_len = d.tail_k.len();
                         let tg_len = d.tail_g.len();
                         copy_dtod_async(d.tail_k.ptr(), tail_k_snap.ptr() + (slot * tk_len) as u64, tk_len, &self.stream)?;
                         copy_dtod_async(d.tail_g.ptr(), tail_g_snap.ptr() + (slot * tg_len) as u64, tg_len, &self.stream)?;
                     }
-                    _ => unreachable!(),
                 }
+                _ => unreachable!(),
             }
         }
         let p0 = self.pos;

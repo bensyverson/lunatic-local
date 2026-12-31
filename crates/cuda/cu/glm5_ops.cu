@@ -2374,7 +2374,8 @@ extern "C" __global__ void glm5_moe_reduce_partials_add(Glm5MoeReduceArgs a) {
 //    + 8-token batched MLA per-head projection (absorb_q / project_v)
 // ============================================================================
 
-extern "C" __global__ void glm5_kda_prefill_reg128(Glm5KdaRecurArgs a) {
+template <bool WRITE_BACK>
+__device__ void glm5_kda_prefill_reg128_impl(const Glm5KdaRecurArgs& a) {
     // Grid: (n_heads, 8, 1), Block: 128 (k_grp = tid >> 4 in 0..7, v_local = tid & 15 in 0..15)
     int h = blockIdx.x;
     int v_blk = blockIdx.y;
@@ -2454,10 +2455,20 @@ extern "C" __global__ void glm5_kda_prefill_reg128(Glm5KdaRecurArgs a) {
         __syncthreads();
     }
 
-    #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-        S[(k0 + i) * 128 + v_idx] = r_S[i];
+    if constexpr (WRITE_BACK) {
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            S[(k0 + i) * 128 + v_idx] = r_S[i];
+        }
     }
+}
+
+extern "C" __global__ void glm5_kda_prefill_reg128(Glm5KdaRecurArgs a) {
+    glm5_kda_prefill_reg128_impl<true>(a);
+}
+
+extern "C" __global__ void glm5_kda_verify_reg128(Glm5KdaRecurArgs a) {
+    glm5_kda_prefill_reg128_impl<false>(a);
 }
 
 extern "C" __global__ void glm5_mla_per_head_batched(Glm5MlaAbsorbArgs a) {
