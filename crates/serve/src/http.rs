@@ -140,15 +140,18 @@ impl SseSender {
     }
 }
 
-/// pre-rendered SSE lines -> streaming response body (marks `cancel = true` immediately when Hyper drops the stream!)
+/// pre-rendered SSE lines -> streaming response body (marks `cancel = true` if Hyper drops the stream before EOF)
 struct SseStream {
     rx: mpsc::Receiver<String>,
     cancel: Arc<AtomicBool>,
+    finished: bool,
 }
 
 impl Drop for SseStream {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
+        if !self.finished {
+            self.cancel.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -162,7 +165,10 @@ impl futures_core::Stream for SseStream {
             std::task::Poll::Ready(Some(s)) => {
                 std::task::Poll::Ready(Some(Ok(Frame::data(Bytes::from(s)))))
             }
-            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+            std::task::Poll::Ready(None) => {
+                self.finished = true;
+                std::task::Poll::Ready(None)
+            }
             std::task::Poll::Pending => std::task::Poll::Pending,
         }
     }
@@ -178,7 +184,7 @@ fn sse_channel(cancel: Arc<AtomicBool>) -> (SseSender, Response<Body>) {
     let resp = Response::builder()
         .header("content-type", "text/event-stream")
         .header("cache-control", "no-cache")
-        .body(StreamBody::new(SseStream { rx, cancel }).boxed())
+        .body(StreamBody::new(SseStream { rx, cancel, finished: false }).boxed())
         .unwrap();
     (sender, resp)
 }

@@ -128,7 +128,7 @@ impl Drop for JobSenderInner {
             || self.error_out.as_ref().is_some_and(|e| e.lock().map_or(false, |g| g.is_some()));
         if failed {
             self.status.failed.fetch_add(1, Ordering::Relaxed);
-        } else if self.tx.is_closed() || self.cancel.load(Ordering::Acquire) {
+        } else if self.cancel.load(Ordering::Acquire) {
             self.status.cancelled.fetch_add(1, Ordering::Relaxed);
         } else {
             self.status.completed.fetch_add(1, Ordering::Relaxed);
@@ -188,14 +188,15 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_whose_receiver_left_counts_as_cancelled() {
+    fn stopping_early_on_receiver_without_cancel_still_counts_as_completed() {
+        // Matches stop-string / Inkling / Mistral early exit: handler disarms cancel and drops rx.
         let (status, tx, rx, _, _) = setup();
         assert_eq!(tx.send(1), Ok(()));
         drop(rx);
         assert!(tx.send(2).is_err(), "nothing left to receive it");
         drop(tx);
         let s = status.snapshot();
-        assert_eq!((s.completed, s.cancelled, s.failed), (0, 1, 0));
+        assert_eq!((s.completed, s.cancelled, s.failed), (1, 0, 0));
         assert_eq!(s.decode_tokens, 0, "the failed send did not write a token");
     }
 
