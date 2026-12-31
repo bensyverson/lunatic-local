@@ -42,6 +42,20 @@ fn write_safetensors(path: &Path, tensors: &[(&str, &str, Vec<usize>, Vec<u8>)])
     Ok(())
 }
 
+fn bf16_det(n: usize, seed: u64, scale: f32) -> Vec<u8> {
+    let mut s = seed ^ 0x9e37_79b9_7f4a_7c15;
+    let mut out = Vec::with_capacity(n * 2);
+    for _ in 0..n {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        let u = ((s >> 40) as f32) / ((1u32 << 24) as f32);
+        let v = (u * 2.0 - 1.0) * scale;
+        out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+    }
+    out
+}
+
 fn bf16_zeros(n: usize) -> Vec<u8> {
     vec![0u8; n * 2]
 }
@@ -162,9 +176,9 @@ fn build_synthetic_glm5_dir(dir: &Path, bad_scale: bool) -> Result<()> {
     )?;
 
     let mut t0: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
-    t0.push(("model.language_model.embed_tokens.weight".into(), "BF16", vec![vocab, d], bf16_zeros(vocab * d)));
+    t0.push(("model.language_model.embed_tokens.weight".into(), "BF16", vec![vocab, d], bf16_det(vocab * d, 1, 0.2)));
     t0.push(("model.language_model.norm.weight".into(), "BF16", vec![d], bf16_ones(d)));
-    t0.push(("lm_head.weight".into(), "BF16", vec![vocab, d], bf16_zeros(vocab * d)));
+    t0.push(("lm_head.weight".into(), "BF16", vec![vocab, d], bf16_det(vocab * d, 2, 0.2)));
     // Dummy visual and layer 45 MTP tensors that MUST be skipped cleanly
     t0.push(("model.visual.patch_embed.proj.weight".into(), "BF16", vec![4, 4], bf16_zeros(16)));
     t0.push(("model.language_model.layers.45.eh_proj.weight".into(), "BF16", vec![4, 4], bf16_zeros(16)));
@@ -178,10 +192,10 @@ fn build_synthetic_glm5_dir(dir: &Path, bad_scale: bool) -> Result<()> {
     }
     t0.push((format!("{p0}.input_layernorm.weight"), "BF16", vec![d], bf16_ones(d)));
     t0.push((format!("{p0}.post_attention_layernorm.weight"), "BF16", vec![d], bf16_ones(d)));
-    for nm in ["q_proj", "k_proj", "v_proj"] {
-        t0.push((format!("{p0}.self_attn.{nm}.weight"), "BF16", vec![qkv, d], bf16_zeros(qkv * d)));
+    for (idx_n, nm) in ["q_proj", "k_proj", "v_proj"].iter().enumerate() {
+        t0.push((format!("{p0}.self_attn.{nm}.weight"), "BF16", vec![qkv, d], bf16_det(qkv * d, 10 + idx_n as u64, 0.1)));
     }
-    t0.push((format!("{p0}.self_attn.o_proj.weight"), "BF16", vec![d, qkv], bf16_zeros(d * qkv)));
+    t0.push((format!("{p0}.self_attn.o_proj.weight"), "BF16", vec![d, qkv], bf16_det(d * qkv, 13, 0.1)));
     for nm in ["q_conv1d", "k_conv1d", "v_conv1d"] {
         t0.push((format!("{p0}.self_attn.{nm}.weight"), "F32", vec![qkv, 1, 4], f32_vals(&vec![0.1f32; qkv * 4])));
     }
@@ -209,13 +223,13 @@ fn build_synthetic_glm5_dir(dir: &Path, bad_scale: bool) -> Result<()> {
     }
     t1.push((format!("{p1}.input_layernorm.weight"), "BF16", vec![d], bf16_ones(d)));
     t1.push((format!("{p1}.post_attention_layernorm.weight"), "BF16", vec![d], bf16_ones(d)));
-    t1.push((format!("{p1}.self_attn.q_a_proj.weight"), "BF16", vec![ql, d], bf16_zeros(ql * d)));
+    t1.push((format!("{p1}.self_attn.q_a_proj.weight"), "BF16", vec![ql, d], bf16_det(ql * d, 20, 0.1)));
     t1.push((format!("{p1}.self_attn.q_a_layernorm.weight"), "BF16", vec![ql], bf16_ones(ql)));
-    t1.push((format!("{p1}.self_attn.q_b_proj.weight"), "BF16", vec![nh * qk, ql], bf16_zeros(nh * qk * ql)));
-    t1.push((format!("{p1}.self_attn.kv_a_proj_with_mqa.weight"), "BF16", vec![kvl, d], bf16_zeros(kvl * d)));
+    t1.push((format!("{p1}.self_attn.q_b_proj.weight"), "BF16", vec![nh * qk, ql], bf16_det(nh * qk * ql, 21, 0.1)));
+    t1.push((format!("{p1}.self_attn.kv_a_proj_with_mqa.weight"), "BF16", vec![kvl, d], bf16_det(kvl * d, 22, 0.1)));
     t1.push((format!("{p1}.self_attn.kv_a_layernorm.weight"), "BF16", vec![kvl], bf16_ones(kvl)));
-    t1.push((format!("{p1}.self_attn.kv_b_proj.weight"), "BF16", vec![nh * (qk + vd), kvl], bf16_zeros(nh * (qk + vd) * kvl)));
-    t1.push((format!("{p1}.self_attn.o_proj.weight"), "BF16", vec![d, nh * vd], bf16_zeros(d * nh * vd)));
+    t1.push((format!("{p1}.self_attn.kv_b_proj.weight"), "BF16", vec![nh * (qk + vd), kvl], bf16_det(nh * (qk + vd) * kvl, 23, 0.1)));
+    t1.push((format!("{p1}.self_attn.o_proj.weight"), "BF16", vec![d, nh * vd], bf16_det(d * nh * vd, 24, 0.1)));
     t1.push((format!("{p1}.self_attn.indexer.wq_b.weight"), "BF16", vec![idx_nh * idx_hd, ql], bf16_zeros(idx_nh * idx_hd * ql)));
     t1.push((format!("{p1}.self_attn.indexer.wk.weight"), "BF16", vec![idx_hd, d], bf16_zeros(idx_hd * d)));
     t1.push((format!("{p1}.self_attn.indexer.k_norm.weight"), "BF16", vec![idx_hd], bf16_ones(idx_hd)));
@@ -356,6 +370,18 @@ fn glm5_tp1_parity_and_graph_and_prefix() -> Result<()> {
         .map(|(a, b)| (a - b).abs())
         .fold(0.0f32, f32::max);
     assert!(max_diff < 5e-3, "prefix warm vs cold diff {max_diff}");
+
+    // Test 4: prefill(prompt[..9]) logits MUST match prefill(prompt[..8]) + step_decode(prompt[8])!
+    r_graph.reset()?;
+    let _ = r_graph.eval_logits(&prompt[..8])?;
+    let _ = r_graph.step_decode(prompt[8])?;
+    let logits_step = r_graph.read_local_logits()?;
+    let step_diff = logits_cold
+        .iter()
+        .zip(logits_step.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(step_diff < 2e-2, "prefill(9) vs prefill(8)+step_decode(tok8) max_diff={step_diff}");
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

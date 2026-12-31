@@ -392,6 +392,11 @@ impl Glm5Runner {
         let pos_ptr = if use_pos_ptr { self.ws.d_pos.ptr() } else { 0 };
         let start_pos = pos0 as i32;
 
+        // Advance TP step counter before the 90 AllReduces in this forward pass.
+        if let Some(ref tp) = self.tp_ep {
+            tp.launch_begin_step(&self.kernels, &self.stream)?;
+        }
+
         // 1. Embed tokens -> broadcast to 4 mHC streams [m, 4, D]
         let mut ea = Glm5EmbedArgs {
             tokens: tokens_ptr,
@@ -412,7 +417,7 @@ impl Glm5Runner {
 
         // 2. 45 Decoder layers
         let mut sync_idx: i32 = 0;
-        for (_li, (layer, state)) in self.weights.layers.iter().zip(self.states.iter()).enumerate() {
+        for (layer, state) in self.weights.layers.iter().zip(self.states.iter()) {
             // 2a. mHC prep (attn) + input_layernorm
             let mut mhc_a = Glm5MhcPrepArgs {
                 streams: self.ws.streams.ptr(),

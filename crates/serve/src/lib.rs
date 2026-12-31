@@ -722,6 +722,8 @@ pub enum ModelDialect {
     NemotronDecision,
     /// NVIDIA Dory 2.0 (`general.architecture == "dory2"`): ChatML with XML tool calls.
     Dory2,
+    /// Zhipu / NVIDIA GLM-5.3-Flash (`glm5_next`): `[gMASK]<sop><|system|>...<|user|>...<|assistant|>`.
+    Glm5,
 }
 
 /// Dialect implied by the tokenizer family once no engine graph has claimed one. The
@@ -888,7 +890,11 @@ fn split_prompt_with_images_tokens(
                 text_strs[i].push_str("<|image_start|>");
                 text_strs[i + 1].insert_str(0, "<|image_end|>");
             }
-            ModelDialect::Flint | ModelDialect::Hunyuan | ModelDialect::NemotronDecision | ModelDialect::Dory2 => {}
+            ModelDialect::Flint
+            | ModelDialect::Hunyuan
+            | ModelDialect::NemotronDecision
+            | ModelDialect::Dory2
+            | ModelDialect::Glm5 => {}
             ModelDialect::Mistral => {
                 text_strs[i].push_str("[IMG]");
             }
@@ -2002,7 +2008,14 @@ impl Engine {
                         slots == 1,
                         "GLM-5.3-Flash supports only --slots 1 (got --slots {slots})"
                     );
-                    let extra_stops = tok.extra_stops().to_vec();
+                    let mut extra_stops = tok.extra_stops().to_vec();
+                    if let Ok(gcfg) = model::glm5_config::Glm5Config::from_dir(model) {
+                        for &id in &gcfg.eos_token_ids {
+                            if !extra_stops.contains(&id) {
+                                extra_stops.push(id);
+                            }
+                        }
+                    }
                     let model_name = model
                         .file_name()
                         .and_then(|s| s.to_str())
@@ -4113,6 +4126,10 @@ impl Engine {
         #[cfg(feature = "cuda")]
         if matches!(&self.backend, Backend::Cuda { graph: CudaGraph::Dory2(_), .. }) {
             return ModelDialect::Dory2;
+        }
+        #[cfg(feature = "cuda")]
+        if matches!(&self.backend, Backend::Cuda { graph: CudaGraph::Glm5(_), .. }) {
+            return ModelDialect::Glm5;
         }
         #[cfg(all(feature = "vulkan", target_os = "macos"))]
         if matches!(self.backend, Backend::Vulkan { graph: ModelGraph::Glimmer(_), .. }) {

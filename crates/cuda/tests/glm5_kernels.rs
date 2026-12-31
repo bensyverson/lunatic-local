@@ -871,3 +871,144 @@ fn glm5_clamped_swiglu_and_moe_router_parity() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn glm5_qsc_bf16_nvfp4_and_moe_dot_parity() -> Result<()> {
+    let Some(g) = maybe_gpu() else { return Ok(()) };
+    use cuda::params::{Glm5MoeDownArgs, Glm5MoeGateUpArgs};
+    use cuda::qsc_cuda::QscLinear;
+    use quant::Canonical;
+
+    // 1. Test QscLinear Canonical::Bf16 (m=1 mode=0 bf16, m=1 mode=1 f32)
+    let rows = 64usize;
+    let cols = 128usize;
+    let w_f = bf16_round(&det_vec(rows * cols, 101, 0.3));
+    let x_f = bf16_round(&det_vec(8 * cols, 102, 0.4));
+    let q_bf16 = QscLinear::from_host_streams(&g.ctx, Canonical::Bf16, &bf16_bytes(&w_f), &[], rows, cols, None)?;
+    let d_x = upload_bytes(&g.ctx, &bf16_bytes(&x_f))?;
+    let d_out_bf16 = DeviceBuffer::alloc(&g.ctx, 8 * rows * 2)?;
+    let d_out_f32 = DeviceBuffer::alloc(&g.ctx, rows * 4)?;
+    let d_sk = DeviceBuffer::alloc(&g.ctx, 4 * 1024 * 1024)?;
+
+    q_bf16.launch_prequant_ex(&g.kernels, &g.stream, d_x.ptr(), 0, 0, d_out_bf16.ptr(), 1, 0, 0.0, 0, Some((d_sk.ptr(), d_sk.len())))?;
+    q_bf16.launch_prequant_ex(&g.kernels, &g.stream, d_x.ptr(), 0, 0, d_out_f32.ptr(), 1, 1, 0.0, 0, Some((d_sk.ptr(), d_sk.len())))?;
+    g.stream.synchronize()?;
+
+    let mut ref_m1 = vec![0.0f32; rows];
+    for r in 0..rows {
+        let mut acc = 0.0f32;
+        for c in 0..cols {
+            acc += x_f[c] * w_f[r * cols + c];
+        }
+        ref_m1[r] = acc;
+    }
+    let got_m1_bf16 = read_bf16_as_f32(&d_out_bf16, rows)?;
+    let got_m1_f32 = read_f32(&d_out_f32, rows)?;
+    let e0 = max_abs_diff(&got_m1_bf16, &ref_m1);
+    let e1 = max_abs_diff(&got_m1_f32, &ref_m1);
+    assert!(e0 < 2e-2, "QscLinear Bf16 m=1 mode=0 err {e0}");
+    assert!(e1 < 1e-3, "QscLinear Bf16 m=1 mode=1 err {e1}");
+
+    // 2. Test QscLinear Canonical::Nvfp4 + enable_nvfp4_rep_sm120 with scale_2 = 5e-5
+    let scale_2 = 5.23e-5f32;
+    let mut w_raw = vec![0u8; rows * (cols / 2)];
+    let mut s_raw = vec![0u8; rows * (cols / 16)];
+    for (i, b) in w_raw.iter_mut().enumerate() {
+        *b = (((i * 7 + 3) % 16) as u8) | ((((i * 11 + 5) % 16) as u8) << 4);
+    }
+    for (i, b) in s_raw.iter_mut().enumerate() {
+        *b = ((5 + (i % 6)) as u8) << 3 | ((i % 7) as u8);
+    }
+    let lut: [f32; 16] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0];
+    let fp8_to_f32 = |bits: u8| -> f32 {
+        let e = ((bits >> 3) & 15) as i32;
+        let m = (bits & 7) as f32;
+        let v = if e == 0 { m * 2.0f32.powi(-9) } else { (1.0 + m * 0.125) * 2.0f32.powi(e - 7) };
+        if (bits >> 7) != 0 { -v } else { v }
+    };
+    let mut ref_nv = vec![0.0f32; rows];
+    for r in 0..rows {
+        let mut acc = 0.0f32;
+        for g_i in 0..(cols / 16) {
+            let sc = fp8_to_f32(s_raw[r * (cols / 16) + g_i]) * scale_2;
+            let pg = &w_raw[r * (cols / 2) + g_i * 8..r * (cols / 2) + g_i * 8 + 8];
+            let mut gd = 0.0f32;
+            for i in 0..8 {
+                gd += x_f[g_i * 16 + 2 * i] * lut[(pg[i] & 0x0F) as usize];
+                gd += x_f[g_i * 16 + 2 * i + 1] * lut[(pg[i] >> 4) as usize];
+            }
+            acc += gd * sc;
+        }
+        ref_nv[r] = acc;
+    }
+
+    let bpr = cols / 64;
+    let mut codes = vec![0u8; rows * bpr * 32];
+    let mut params = vec![0u8; rows * bpr * 4];
+    for r in 0..rows {
+        for g_i in 0..(cols / 16) {
+            let b = r * bpr + g_i / 4;
+            let gg = g_i % 4;
+            params[b * 4 + gg] = s_raw[r * (cols / 16) + g_i] & 0x7F;
+            let pg = &w_raw[r * (cols / 2) + g_i * 8..r * (cols / 2) + g_i * 8 + 8];
+            let dst = &mut codes[b * 32 + gg * 8..b * 32 + gg * 8 + 8];
+            for j in 0..8 {
+                let sh = (j & 1) * 4;
+                let e_lo = (pg[j / 2] >> sh) & 0x0F;
+                let e_hi = (pg[4 + j / 2] >> sh) & 0x0F;
+                dst[j] = e_lo | (e_hi << 4);
+            }
+        }
+    }
+    let mut q_nv = QscLinear::from_host_streams(&g.ctx, Canonical::Nvfp4, &codes, &params, rows, cols, Some(scale_2))?;
+    let _ = q_nv.enable_nvfp4_rep_sm120(&g.ctx, &g.kernels, &g.stream)?;
+    q_nv.launch_prequant_ex(&g.kernels, &g.stream, d_x.ptr(), 0, 0, d_out_f32.ptr(), 1, 1, 0.0, 0, Some((d_sk.ptr(), d_sk.len())))?;
+    g.stream.synchronize()?;
+    let got_nv = read_f32(&d_out_f32, rows)?;
+    let e_nv = max_abs_diff(&got_nv, &ref_nv);
+    assert!(e_nv < 1e-4, "QscLinear Nvfp4 rep err {e_nv} (got[0]={} ref[0]={})", got_nv[0], ref_nv[0]);
+
+    // 3. Test glm5_moe_gate_up_swiglu (NVFP4)
+    let d_wc = upload_bytes(&g.ctx, &w_raw)?;
+    let d_wp = upload_bytes(&g.ctx, &s_raw)?;
+    let d_ws = upload_bytes(&g.ctx, bytemuck::cast_slice(&[scale_2]))?;
+    let d_tidx = upload_bytes(&g.ctx, bytemuck::cast_slice(&[0i32]))?;
+    let d_mid = DeviceBuffer::alloc(&g.ctx, rows * 2)?;
+    launch_1d(
+        &g,
+        "glm5_moe_gate_up_swiglu",
+        (rows as u32).div_ceil(4),
+        128,
+        Glm5MoeGateUpArgs {
+            x: d_x.ptr(),
+            topk_idx: d_tidx.ptr(),
+            gate_codes: d_wc.ptr(),
+            gate_params: d_wp.ptr(),
+            gate_scales: d_ws.ptr(),
+            up_codes: d_wc.ptr(),
+            up_params: d_wp.ptr(),
+            up_scales: d_ws.ptr(),
+            mid_out: d_mid.ptr(),
+            num_tokens: 1,
+            top_k: 1,
+            dim: cols as i32,
+            inter_local: rows as i32,
+            is_nvfp4: 1,
+            limit: 10.0,
+        },
+    )?;
+    g.stream.synchronize()?;
+    let got_mid = read_bf16_as_f32(&d_mid, rows)?;
+    let ref_mid: Vec<f32> = ref_nv
+        .iter()
+        .map(|&v| {
+            let g_c = v.min(10.0);
+            let u_c = v.clamp(-10.0, 10.0);
+            (g_c / (1.0 + (-g_c).exp())) * u_c
+        })
+        .collect();
+    let e_moe = max_abs_diff(&got_mid, &ref_mid);
+    assert!(e_moe < 1e-4, "glm5_moe_gate_up_swiglu NVFP4 err {e_moe} (got[0]={} ref[0]={})", got_mid[0], ref_mid[0]);
+    let _ = Glm5MoeDownArgs::default();
+    Ok(())
+}

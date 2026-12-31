@@ -97,7 +97,7 @@ fn main() -> Result<()> {
             text.push_str(filler);
         }
         text.push_str("\nQuestion: What is the secret passkey for the vault?<|assistant|><think></think>");
-        let mut ids = tok.encode(&text)?;
+        let mut ids = tok.tokenize_protocol_segment(&text)?;
         if ids.len() > niah_len {
             ids.truncate(niah_len);
         }
