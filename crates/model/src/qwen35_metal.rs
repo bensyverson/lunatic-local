@@ -152,7 +152,8 @@ impl GpuHistoryCache {
     }
 
     /// Evict cold interior anchors / LRU banks until `total_bytes + needed <= max_bytes` and `total_anchors < max_anchors`.
-    fn make_room(&mut self, needed_bytes: usize, need_anchor_slot: bool, pin_bank: Option<usize>) {
+    /// Return the pinned bank's index after eviction.
+    fn make_room(&mut self, needed_bytes: usize, need_anchor_slot: bool, mut pin_bank: usize) -> usize {
         // 1. Evict oldest non-sole anchors first (preserving every bank's latest anchor when possible).
         while (need_anchor_slot && self.total_anchors() >= self.max_anchors)
             || (self.total_bytes + needed_bytes > self.max_bytes && self.total_anchors() > self.banks.len())
@@ -177,21 +178,23 @@ impl GpuHistoryCache {
         }
 
         // 2. If still over byte budget, evict cold unpinned banks.
-        while self.total_bytes + needed_bytes > self.max_bytes && self.banks.len() > usize::from(pin_bank.is_some()) {
+        while self.total_bytes + needed_bytes > self.max_bytes && self.banks.len() > 1 {
             let victim = self
                 .banks
                 .iter()
                 .enumerate()
-                .filter(|(bi, _)| Some(*bi) != pin_bank)
+                .filter(|(bi, _)| *bi != pin_bank)
                 .min_by_key(|(_, b)| b.last_used_tick)
                 .map(|(bi, _)| bi);
             if let Some(v) = victim {
                 self.banks.remove(v);
+                pin_bank -= usize::from(v < pin_bank);
                 self.recompute_bytes();
             } else {
                 break;
             }
         }
+        pin_bank
     }
 }
 
@@ -885,14 +888,8 @@ impl Qwen35MetalEngine {
         if grow_bytes + anchor_bytes > self.cache.max_bytes {
             return Ok(());
         }
-        let banks_before = self.cache.banks.len();
-        self.cache
-            .make_room(grow_bytes + anchor_bytes, existing_ai.is_none(), Some(bi));
-        if self.cache.banks.len() != banks_before {
-            // Re-locate `bi` in case an earlier bank index was removed.
-            bi = bi.min(self.cache.banks.len() - 1);
-            self.active_bank = Some(bi);
-        }
+        bi = self.cache.make_room(grow_bytes + anchor_bytes, existing_ai.is_none(), bi);
+        self.active_bank = Some(bi);
 
         let common = common_prefix_len(&self.cache.banks[bi].tokens, tokens);
         if common < self.cache.banks[bi].tokens.len() {
@@ -2285,5 +2282,39 @@ impl Qwen35MetalEngine {
         }
 
         Ok((emitted, cached_tokens))
+    }
+}
+
+#[cfg(test)]
+mod history_cache_tests {
+    use super::{GpuHistoryBank, GpuHistoryCache};
+
+    #[test]
+    fn bank_eviction_tracks_the_pinned_conversation() {
+        // Token IDs double as LRU ticks. Pin 2. After removing 1 in the
+        // second case, a stale index would protect 4 and evict 2 next.
+        for (ticks, pin, expected) in [
+            (&[1, 2, 3][..], 1, 0),
+            (&[1, 3, 2, 4][..], 2, 0),
+            (&[3, 2, 1][..], 1, 1),
+        ] {
+            let mut cache = GpuHistoryCache::new(ticks.len(), 2, ticks.len());
+            for &id in ticks {
+                cache.banks.push(GpuHistoryBank {
+                    tokens: vec![id],
+                    cap_rows: 1,
+                    kv_bufs: Vec::new(),
+                    df_kv_bufs: Vec::new(),
+                    anchors: Vec::new(),
+                    kv_bytes: 1,
+                    last_used_tick: u64::from(id),
+                });
+            }
+            cache.recompute_bytes();
+            let moved = cache.make_room(ticks.len() - 2, false, pin);
+            assert_eq!(moved, expected);
+            assert_eq!(cache.banks[moved].tokens, [2]);
+            assert_eq!(cache.total_bytes, 2);
+        }
     }
 }
