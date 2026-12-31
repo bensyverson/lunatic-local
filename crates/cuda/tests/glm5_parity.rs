@@ -3,7 +3,9 @@
 
 use anyhow::Result;
 use cuda::glm5_config::Glm5Config;
+use cuda::glm5_runner::Glm5Runner;
 use cuda::glm5_weights::{Glm5TpShard, Glm5Weights};
+use cuda::runner::{CudaOpts, CudaSampleCfg};
 use cuda::runtime::{init, Context, Device, Kernels, Sm, Stream};
 use half::bf16;
 use std::collections::BTreeMap;
@@ -289,5 +291,72 @@ fn glm5_weights_loader() -> Result<()> {
 
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&bad_dir);
+    Ok(())
+}
+
+#[test]
+fn glm5_tp1_parity_and_graph_and_prefix() -> Result<()> {
+    if init().is_err() {
+        return Ok(());
+    }
+    let dir = std::env::temp_dir().join(format!("glm5_synth_run_{}", std::process::id()));
+    build_synthetic_glm5_dir(&dir, false)?;
+
+    // Test 1: TP=1 prefill + 16 greedy decode steps across kpool=4 boundary (prompt len 9 + 16 = 25 > index_topk 16)
+    let prompt: Vec<u32> = vec![1, 5, 12, 33, 7, 19, 42, 3, 21];
+    let mut r_graph = Glm5Runner::open_rank(
+        &dir,
+        128,
+        8,
+        CudaOpts::fast(false),
+        Device::get(0)?,
+        Glm5TpShard::single(),
+        None,
+    )?;
+    let logits_cold = r_graph.eval_logits(&prompt)?;
+    assert_eq!(logits_cold.len(), 256);
+    assert!(logits_cold.iter().all(|x| x.is_finite()), "non-finite logits");
+
+    let mut toks_graph = Vec::new();
+    r_graph.reset()?;
+    r_graph.generate_stream(&prompt, 16, CudaSampleCfg::default(), |tok| {
+        toks_graph.push(tok);
+        true
+    })?;
+    assert_eq!(toks_graph.len(), 16);
+
+    // Test 2: Ungraphed decode matches graphed decode bit-for-bit
+    unsafe { std::env::set_var("GLM5_NO_GRAPH", "1") };
+    let mut r_nograph = Glm5Runner::open_rank(
+        &dir,
+        128,
+        8,
+        CudaOpts::fast(false),
+        Device::get(0)?,
+        Glm5TpShard::single(),
+        None,
+    )?;
+    let mut toks_nograph = Vec::new();
+    r_nograph.generate_stream(&prompt, 16, CudaSampleCfg::default(), |tok| {
+        toks_nograph.push(tok);
+        true
+    })?;
+    unsafe { std::env::remove_var("GLM5_NO_GRAPH") };
+    assert_eq!(toks_graph, toks_nograph, "graphed vs ungraphed decode mismatch");
+
+    // Test 3: Prefix cache hit matches cold prefill
+    r_graph.reset()?;
+    let primed = r_graph.prime_prefix(&prompt[..5])?;
+    assert_eq!(primed, 5);
+    let logits_warm = r_graph.eval_logits(&prompt)?;
+    assert_eq!(r_graph.last_prefix_hit(), 5);
+    let max_diff = logits_cold
+        .iter()
+        .zip(logits_warm.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_diff < 5e-3, "prefix warm vs cold diff {max_diff}");
+
+    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

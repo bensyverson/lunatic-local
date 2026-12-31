@@ -11,6 +11,97 @@
 // ABI-verified C mirror structs (must match `crates/cuda/src/params.rs`)
 // ============================================================================
 
+struct Glm5EmbedArgs {
+    const int32_t* tokens;
+    const bf16_t* embed_w;
+    bf16_t* streams_out;
+    int32_t num_tokens;
+    int32_t dim;
+    int32_t vocab_size;
+    int32_t _pad;
+};
+static_assert(sizeof(Glm5EmbedArgs) == 40, "Glm5EmbedArgs layout");
+
+struct Glm5NormArgs {
+    const bf16_t* inp;
+    const bf16_t* weight;
+    const bf16_t* bias;
+    bf16_t* out;
+    int32_t rows;
+    int32_t dim;
+    float eps;
+    int32_t _pad;
+};
+static_assert(sizeof(Glm5NormArgs) == 48, "Glm5NormArgs layout");
+
+struct Glm5KvWriteArgs {
+    const bf16_t* src;
+    bf16_t* cache;
+    const int32_t* pos_ptr;
+    int32_t start_pos;
+    int32_t num_tokens;
+    int32_t kv_rank;
+    int32_t _pad;
+};
+static_assert(sizeof(Glm5KvWriteArgs) == 40, "Glm5KvWriteArgs layout");
+
+struct Glm5RouterLogitsArgs {
+    const bf16_t* x;
+    const float* router_w;
+    float* logits_out;
+    int32_t num_tokens;
+    int32_t n_experts;
+    int32_t dim;
+    int32_t _pad;
+};
+static_assert(sizeof(Glm5RouterLogitsArgs) == 40, "Glm5RouterLogitsArgs layout");
+
+struct Glm5MoeGateUpArgs {
+    const bf16_t* x;
+    const int32_t* topk_idx;
+    const uint8_t* gate_codes;
+    const uint8_t* gate_params;
+    const float* gate_scales;
+    const uint8_t* up_codes;
+    const uint8_t* up_params;
+    const float* up_scales;
+    bf16_t* mid_out;
+    int32_t num_tokens;
+    int32_t top_k;
+    int32_t dim;
+    int32_t inter_local;
+    int32_t is_nvfp4;
+    float limit;
+};
+static_assert(sizeof(Glm5MoeGateUpArgs) == 96, "Glm5MoeGateUpArgs layout");
+
+struct Glm5MoeDownArgs {
+    const bf16_t* mid;
+    const int32_t* topk_idx;
+    const float* topk_w;
+    const uint8_t* down_codes;
+    const uint8_t* down_params;
+    const float* down_scales;
+    const bf16_t* shared_out;
+    bf16_t* out;
+    int32_t num_tokens;
+    int32_t top_k;
+    int32_t dim;
+    int32_t inter_local;
+    int32_t is_nvfp4;
+    int32_t _pad;
+};
+static_assert(sizeof(Glm5MoeDownArgs) == 88, "Glm5MoeDownArgs layout");
+
+struct Glm5ArgmaxArgs {
+    const float* logits;
+    float* out_val;
+    int32_t* out_idx;
+    int32_t vocab_local;
+    int32_t vocab_start;
+};
+static_assert(sizeof(Glm5ArgmaxArgs) == 32, "Glm5ArgmaxArgs layout");
+
 struct Glm5MhcPrepArgs {
     const bf16_t* streams;
     const float* fn_w;
@@ -880,5 +971,273 @@ extern "C" __global__ void glm5_moe_router_topk(Glm5MoeRouterArgs a) {
             idx_dst[k] = s_top_idx[k];
             w_dst[k] = (s_top_raw[k] / denom) * a.scaling_factor;
         }
+    }
+}
+
+// ============================================================================
+// 5. Embed broadcast, Norms, KV write, Router GEMV, Routed MoE (NVFP4/BF16), Argmax
+// ============================================================================
+
+extern "C" __global__ void glm5_embed_broadcast(Glm5EmbedArgs a) {
+    int tok = blockIdx.x;
+    if (tok >= a.num_tokens) return;
+    int tid = threadIdx.x;
+    int bdim = blockDim.x;
+    int id = a.tokens[tok];
+    if (id < 0 || id >= a.vocab_size) id = 0;
+    const bf16_t* src = a.embed_w + (size_t)id * a.dim;
+    bf16_t* dst = a.streams_out + (size_t)tok * 4 * a.dim;
+    for (int j = tid; j < a.dim; j += bdim) {
+        bf16_t v = src[j];
+        dst[0 * a.dim + j] = v;
+        dst[1 * a.dim + j] = v;
+        dst[2 * a.dim + j] = v;
+        dst[3 * a.dim + j] = v;
+    }
+}
+
+extern "C" __global__ void glm5_rmsnorm_bf16(Glm5NormArgs a) {
+    int r = blockIdx.x;
+    if (r >= a.rows) return;
+    int tid = threadIdx.x;
+    int bdim = blockDim.x;
+    __shared__ float smem[32];
+    const bf16_t* x = a.inp + (size_t)r * a.dim;
+    bf16_t* y = a.out + (size_t)r * a.dim;
+    float ss = 0.0f;
+    for (int j = tid; j < a.dim; j += bdim) {
+        float v = bf16_to_f32(x[j]);
+        ss += v * v;
+    }
+    float inv = rsqrtf(glm5_block_sum(ss, smem) / (float)a.dim + a.eps);
+    for (int j = tid; j < a.dim; j += bdim) {
+        float n = bf16_to_f32(f32_to_bf16(bf16_to_f32(x[j]) * inv));
+        y[j] = f32_to_bf16(n * bf16_to_f32(a.weight[j]));
+    }
+}
+
+extern "C" __global__ void glm5_layernorm_bf16(Glm5NormArgs a) {
+    int r = blockIdx.x;
+    if (r >= a.rows) return;
+    int tid = threadIdx.x;
+    int bdim = blockDim.x;
+    __shared__ float smem[32];
+    const bf16_t* x = a.inp + (size_t)r * a.dim;
+    bf16_t* y = a.out + (size_t)r * a.dim;
+    float sum = 0.0f;
+    for (int j = tid; j < a.dim; j += bdim) {
+        sum += bf16_to_f32(x[j]);
+    }
+    float mean = glm5_block_sum(sum, smem) / (float)a.dim;
+    float var = 0.0f;
+    for (int j = tid; j < a.dim; j += bdim) {
+        float d = bf16_to_f32(x[j]) - mean;
+        var += d * d;
+    }
+    float inv = rsqrtf(glm5_block_sum(var, smem) / (float)a.dim + a.eps);
+    for (int j = tid; j < a.dim; j += bdim) {
+        float n = (bf16_to_f32(x[j]) - mean) * inv;
+        float w = bf16_to_f32(a.weight[j]);
+        float b = a.bias ? bf16_to_f32(a.bias[j]) : 0.0f;
+        y[j] = f32_to_bf16(n * w + b);
+    }
+}
+
+extern "C" __global__ void glm5_kv_write_bf16(Glm5KvWriteArgs a) {
+    int tok = blockIdx.x;
+    if (tok >= a.num_tokens) return;
+    int p0 = a.pos_ptr ? *a.pos_ptr : a.start_pos;
+    int pos = p0 + tok;
+    const bf16_t* src = a.src + (size_t)tok * a.kv_rank;
+    bf16_t* dst = a.cache + (size_t)pos * a.kv_rank;
+    for (int j = threadIdx.x; j < a.kv_rank; j += blockDim.x) {
+        dst[j] = src[j];
+    }
+}
+
+extern "C" __global__ void glm5_router_logits_f32(Glm5RouterLogitsArgs a) {
+    // Grid: num_tokens * n_experts, Block: 32 (1 warp per (tok, expert))
+    int idx = blockIdx.x;
+    if (idx >= a.num_tokens * a.n_experts) return;
+    int e = idx % a.n_experts;
+    int tok = idx / a.n_experts;
+    int lane = threadIdx.x;
+    const bf16_t* x = a.x + (size_t)tok * a.dim;
+    const float* w = a.router_w + (size_t)e * a.dim;
+    float acc = 0.0f;
+    for (int j = lane; j < a.dim; j += 32) {
+        acc += bf16_to_f32(x[j]) * w[j];
+    }
+    acc = glm5_warp_sum(acc);
+    if (lane == 0) a.logits_out[(size_t)tok * a.n_experts + e] = acc;
+}
+
+__device__ __forceinline__ float glm5_e2m1_lut(uint32_t nib) {
+    static constexpr float LUT[16] = {
+         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    return LUT[nib & 15u];
+}
+
+__device__ __forceinline__ float glm5_fp8_e4m3_to_f32(uint8_t bits) {
+    uint32_t sign = (bits >> 7) & 1u;
+    uint32_t exp = (bits >> 3) & 15u;
+    uint32_t mant = bits & 7u;
+    float val;
+    if (exp == 0) {
+        val = ldexpf((float)mant, -9);
+    } else if (exp == 15 && mant == 7) {
+        val = 0.0f;
+    } else {
+        val = ldexpf(1.0f + (float)mant * 0.125f, (int)exp - 7);
+    }
+    return sign ? -val : val;
+}
+
+__device__ __forceinline__ float glm5_dot_nvfp4_row(
+    const bf16_t* x,
+    const uint8_t* w_row,
+    const uint8_t* s_row,
+    float scale_2,
+    int cols,
+    int lane
+) {
+    // ModelOpt NVFP4: 16 elems per group, 8 bytes per group (elem 2i in lo nibble, 2i+1 in hi nibble)
+    int n_groups = cols >> 4;
+    float acc = 0.0f;
+    for (int g = lane; g < n_groups; g += 32) {
+        float sc = glm5_fp8_e4m3_to_f32(s_row[g]) * scale_2;
+        const uint8_t* pg = w_row + (g << 3);
+        const bf16_t* xg = x + (g << 4);
+        float gdot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            uint8_t b = pg[i];
+            gdot += bf16_to_f32(xg[2 * i + 0]) * glm5_e2m1_lut(b & 0x0Fu);
+            gdot += bf16_to_f32(xg[2 * i + 1]) * glm5_e2m1_lut(b >> 4);
+        }
+        acc += gdot * sc;
+    }
+    return glm5_warp_sum(acc);
+}
+
+__device__ __forceinline__ float glm5_dot_bf16_row(
+    const bf16_t* x,
+    const bf16_t* w_row,
+    int cols,
+    int lane
+) {
+    float acc = 0.0f;
+    for (int j = lane; j < cols; j += 32) {
+        acc += bf16_to_f32(x[j]) * bf16_to_f32(w_row[j]);
+    }
+    return glm5_warp_sum(acc);
+}
+
+extern "C" __global__ void glm5_moe_gate_up_swiglu(Glm5MoeGateUpArgs a) {
+    // Grid: (num_tokens * top_k * inter_local + 3) / 4, Block: 128 (4 warps per block, 1 warp per output elem)
+    int warp_global = blockIdx.x * 4 + (threadIdx.x >> 5);
+    int total = a.num_tokens * a.top_k * a.inter_local;
+    if (warp_global >= total) return;
+
+    int row = warp_global % a.inter_local;
+    int pair = warp_global / a.inter_local;
+    int tok = pair / a.top_k;
+    int lane = threadIdx.x & 31;
+
+    int e = a.topk_idx[pair];
+    const bf16_t* x = a.x + (size_t)tok * a.dim;
+    float g_val, u_val;
+    if (a.is_nvfp4) {
+        size_t w_e_stride = (size_t)a.inter_local * (a.dim >> 1);
+        size_t s_e_stride = (size_t)a.inter_local * (a.dim >> 4);
+        const uint8_t* gw = a.gate_codes + (size_t)e * w_e_stride + (size_t)row * (a.dim >> 1);
+        const uint8_t* gs = a.gate_params + (size_t)e * s_e_stride + (size_t)row * (a.dim >> 4);
+        const uint8_t* uw = a.up_codes + (size_t)e * w_e_stride + (size_t)row * (a.dim >> 1);
+        const uint8_t* us = a.up_params + (size_t)e * s_e_stride + (size_t)row * (a.dim >> 4);
+        g_val = glm5_dot_nvfp4_row(x, gw, gs, a.gate_scales[e], a.dim, lane);
+        u_val = glm5_dot_nvfp4_row(x, uw, us, a.up_scales[e], a.dim, lane);
+    } else {
+        size_t e_stride = (size_t)a.inter_local * a.dim;
+        const bf16_t* gw = reinterpret_cast<const bf16_t*>(a.gate_codes) + (size_t)e * e_stride + (size_t)row * a.dim;
+        const bf16_t* uw = reinterpret_cast<const bf16_t*>(a.up_codes) + (size_t)e * e_stride + (size_t)row * a.dim;
+        g_val = glm5_dot_bf16_row(x, gw, a.dim, lane);
+        u_val = glm5_dot_bf16_row(x, uw, a.dim, lane);
+    }
+    if (lane == 0) {
+        if (g_val > a.limit) g_val = a.limit;
+        if (u_val > a.limit) u_val = a.limit;
+        if (u_val < -a.limit) u_val = -a.limit;
+        float y = (g_val * glm5_sigmoid(g_val)) * u_val;
+        a.mid_out[(size_t)pair * a.inter_local + row] = f32_to_bf16(y);
+    }
+}
+
+extern "C" __global__ void glm5_moe_down_add(Glm5MoeDownArgs a) {
+    // Grid: (num_tokens * dim + 3) / 4, Block: 128 (4 warps per block, 1 warp per (tok, r))
+    int warp_global = blockIdx.x * 4 + (threadIdx.x >> 5);
+    int total = a.num_tokens * a.dim;
+    if (warp_global >= total) return;
+
+    int r = warp_global % a.dim;
+    int tok = warp_global / a.dim;
+    int lane = threadIdx.x & 31;
+
+    float sum = 0.0f;
+    for (int k = 0; k < a.top_k; ++k) {
+        int pair = tok * a.top_k + k;
+        int e = a.topk_idx[pair];
+        float w_route = a.topk_w[pair];
+        const bf16_t* mid = a.mid + (size_t)pair * a.inter_local;
+        float d_val;
+        if (a.is_nvfp4) {
+            size_t w_e_stride = (size_t)a.dim * (a.inter_local >> 1);
+            size_t s_e_stride = (size_t)a.dim * (a.inter_local >> 4);
+            const uint8_t* dw = a.down_codes + (size_t)e * w_e_stride + (size_t)r * (a.inter_local >> 1);
+            const uint8_t* ds = a.down_params + (size_t)e * s_e_stride + (size_t)r * (a.inter_local >> 4);
+            d_val = glm5_dot_nvfp4_row(mid, dw, ds, a.down_scales[e], a.inter_local, lane);
+        } else {
+            size_t e_stride = (size_t)a.dim * a.inter_local;
+            const bf16_t* dw = reinterpret_cast<const bf16_t*>(a.down_codes) + (size_t)e * e_stride + (size_t)r * a.inter_local;
+            d_val = glm5_dot_bf16_row(mid, dw, a.inter_local, lane);
+        }
+        sum += w_route * d_val;
+    }
+    if (lane == 0) {
+        float sh = a.shared_out ? bf16_to_f32(a.shared_out[(size_t)tok * a.dim + r]) : 0.0f;
+        a.out[(size_t)tok * a.dim + r] = f32_to_bf16(sum + sh);
+    }
+}
+
+extern "C" __global__ void glm5_argmax_f32(Glm5ArgmaxArgs a) {
+    int tid = threadIdx.x;
+    int bdim = blockDim.x;
+    __shared__ float s_val[256];
+    __shared__ int s_idx[256];
+    float bv = -1e38f;
+    int bi = 0;
+    for (int i = tid; i < a.vocab_local; i += bdim) {
+        float v = a.logits[i];
+        if (v > bv) {
+            bv = v;
+            bi = i;
+        }
+    }
+    s_val[tid] = bv;
+    s_idx[tid] = bi;
+    __syncthreads();
+    for (int s = bdim >> 1; s > 0; s >>= 1) {
+        if (tid < s) {
+            if (s_val[tid + s] > s_val[tid] || (s_val[tid + s] == s_val[tid] && s_idx[tid + s] < s_idx[tid])) {
+                s_val[tid] = s_val[tid + s];
+                s_idx[tid] = s_idx[tid + s];
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        *a.out_val = s_val[0];
+        *a.out_idx = s_idx[0] + a.vocab_start;
     }
 }

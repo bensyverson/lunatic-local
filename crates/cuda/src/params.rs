@@ -3766,7 +3766,126 @@ pub struct Glm5MoeRouterArgs {
 }
 const _: () = assert!(std::mem::size_of::<Glm5MoeRouterArgs>() == 56);
 
+/// `glm5_embed_broadcast`: embed `tokens [T]` and broadcast to 4 mHC streams `[T, 4, D]`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5EmbedArgs {
+    pub tokens: DPtr,
+    pub embed_w: DPtr,
+    pub streams_out: DPtr,
+    pub num_tokens: i32,
+    pub dim: i32,
+    pub vocab_size: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5EmbedArgs>() == 40);
+
+/// `glm5_rmsnorm_bf16` / `glm5_layernorm_bf16`: per-row norm on `[rows, dim]` bf16.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5NormArgs {
+    pub inp: DPtr,
+    pub weight: DPtr,
+    pub bias: DPtr, // null for RMSNorm
+    pub out: DPtr,
+    pub rows: i32,
+    pub dim: i32,
+    pub eps: f32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5NormArgs>() == 48);
+
+/// `glm5_kv_write_bf16`: write `[num_tokens, kv_rank]` bf16 into `c_kv_cache[pos0..]`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5KvWriteArgs {
+    pub src: DPtr,
+    pub cache: DPtr,
+    pub pos_ptr: DPtr,
+    pub start_pos: i32,
+    pub num_tokens: i32,
+    pub kv_rank: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5KvWriteArgs>() == 40);
+
+/// `glm5_router_logits_f32`: `logits[t, e] = dot(x[t], router_w[e])` in FP32.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5RouterLogitsArgs {
+    pub x: DPtr,
+    pub router_w: DPtr,
+    pub logits_out: DPtr,
+    pub num_tokens: i32,
+    pub n_experts: i32,
+    pub dim: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5RouterLogitsArgs>() == 40);
+
+/// `glm5_moe_gate_up_swiglu`: routed expert gate+up projection + clamped SwiGLU (NVFP4 or BF16).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5MoeGateUpArgs {
+    pub x: DPtr,
+    pub topk_idx: DPtr,
+    pub gate_codes: DPtr,
+    pub gate_params: DPtr,
+    pub gate_scales: DPtr,
+    pub up_codes: DPtr,
+    pub up_params: DPtr,
+    pub up_scales: DPtr,
+    pub mid_out: DPtr,
+    pub num_tokens: i32,
+    pub top_k: i32,
+    pub dim: i32,
+    pub inter_local: i32,
+    pub is_nvfp4: i32,
+    pub limit: f32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5MoeGateUpArgs>() == 96);
+
+/// `glm5_moe_down_add`: routed expert down projection weighted sum + shared expert add.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5MoeDownArgs {
+    pub mid: DPtr,
+    pub topk_idx: DPtr,
+    pub topk_w: DPtr,
+    pub down_codes: DPtr,
+    pub down_params: DPtr,
+    pub down_scales: DPtr,
+    pub shared_out: DPtr,
+    pub out: DPtr,
+    pub num_tokens: i32,
+    pub top_k: i32,
+    pub dim: i32,
+    pub inter_local: i32,
+    pub is_nvfp4: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5MoeDownArgs>() == 88);
+
+/// `glm5_argmax_f32`: local vocab argmax returning `(max_val, global_tok_id)`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5ArgmaxArgs {
+    pub logits: DPtr,
+    pub out_val: DPtr,
+    pub out_idx: DPtr,
+    pub vocab_local: i32,
+    pub vocab_start: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5ArgmaxArgs>() == 32);
+
 impl_kargs!(
+    Glm5EmbedArgs,
+    Glm5NormArgs,
+    Glm5KvWriteArgs,
+    Glm5RouterLogitsArgs,
+    Glm5MoeGateUpArgs,
+    Glm5MoeDownArgs,
+    Glm5ArgmaxArgs,
     Glm5MhcPrepArgs,
     Glm5MhcCombineArgs,
     Glm5MhcHeadArgs,
