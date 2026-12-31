@@ -1078,6 +1078,7 @@ fn alone_cold_prefill_yields_to_short_waiter_and_resumes_from_checkpoint() {
         let mut q = s.queue.lock().unwrap();
         let make = |prompt: &[u32], max_new: usize| {
             let (tx, rx) = unbounded_channel();
+            let tx = crate::status::JobSender::untracked(tx);
             let c = Client {
                 prompt: prompt.to_vec(),
                 max_new,
@@ -1171,6 +1172,7 @@ fn warm_long_turn_is_not_preempted_by_shorter_total_cold_turn() {
         let mut q = s.queue.lock().unwrap();
         let make = |prompt: &[u32], max_new: usize| {
             let (tx, rx) = unbounded_channel();
+            let tx = crate::status::JobSender::untracked(tx);
             let c = Client {
                 prompt: prompt.to_vec(),
                 max_new,
@@ -1245,6 +1247,7 @@ fn alone_cold_prefill_cancels_mid_prefill_when_client_drops() {
         let mut q = s.queue.lock().unwrap();
         let make = |prompt: &[u32], max_new: usize| {
             let (tx, rx) = unbounded_channel();
+            let tx = crate::status::JobSender::untracked(tx);
             let c = Client {
                 prompt: prompt.to_vec(),
                 max_new,

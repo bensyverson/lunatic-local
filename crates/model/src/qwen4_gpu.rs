@@ -3171,7 +3171,7 @@ impl Qwen4Gpu {
         #[cfg(target_os = "macos")]
         let lanes = {
             let ok = lanes > 1
-                && slots <= lanes::MAX_LANES
+                && lanes <= lanes::MAX_LANES
                 && replay_ssm
                 && gdn_f16
                 && (8..=lanes::PASS_ROWS).contains(&m_cap)
