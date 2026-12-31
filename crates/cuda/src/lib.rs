@@ -5,6 +5,7 @@ include!(concat!(env!("OUT_DIR"), "/cubins.rs"));
 
 pub mod config;
 pub mod host;
+pub use model::glm5_config;
 pub use model::nemochonk_config;
 pub mod qwen4_config;
 #[cfg(feature = "cuda")]
