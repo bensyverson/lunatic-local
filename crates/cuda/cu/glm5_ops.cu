@@ -477,6 +477,63 @@ struct Glm5MoeReduceArgs {
 };
 static_assert(sizeof(Glm5MoeReduceArgs) == 40, "Glm5MoeReduceArgs layout");
 
+struct Glm5EmbedMmArgs {
+    const int32_t* tokens;    // >= 0: vocab id; < 0: mm_embeds[(-tok - 1)]
+    const bf16_t* embed_w;
+    const bf16_t* mm_embeds;  // [n_mm, dim]
+    bf16_t* streams_out;      // [num_tokens, 4, dim]
+    int32_t num_tokens;
+    int32_t dim;
+    int32_t vocab_size;
+    int32_t n_mm;
+};
+static_assert(sizeof(Glm5EmbedMmArgs) == 48, "Glm5EmbedMmArgs layout");
+
+struct Glm5VitBiasResArgs {
+    const bf16_t* bias;       // [dim] (nullable)
+    const bf16_t* res;        // [rows, dim] (nullable)
+    bf16_t* x;                // [rows, dim] in-place
+    int32_t rows;
+    int32_t dim;
+};
+static_assert(sizeof(Glm5VitBiasResArgs) == 32, "Glm5VitBiasResArgs layout");
+
+struct Glm5VitQkRopeArgs {
+    const bf16_t* qkv;        // [n_patches, 3 * nh * hd]
+    const bf16_t* qkv_bias;   // [3 * nh * hd]
+    const bf16_t* q_norm_w;   // [hd]
+    const bf16_t* k_norm_w;   // [hd]
+    const float* cos_tbl;     // [n_patches, hd]
+    const float* sin_tbl;     // [n_patches, hd]
+    bf16_t* q_out;            // [n_patches, nh, hd]
+    bf16_t* k_out;            // [n_patches, nh, hd]
+    bf16_t* v_out;            // [n_patches, nh, hd]
+    int32_t n_patches;
+    int32_t n_heads;
+    int32_t head_dim;
+    float eps;
+};
+static_assert(sizeof(Glm5VitQkRopeArgs) == 88, "Glm5VitQkRopeArgs layout");
+
+struct Glm5VitAttnArgs {
+    const bf16_t* q;          // [n_patches, nh, hd]
+    const bf16_t* k;          // [n_patches, nh, hd]
+    const bf16_t* v;          // [n_patches, nh, hd]
+    bf16_t* out;              // [n_patches, nh, hd]
+    int32_t n_patches;
+    int32_t n_heads;
+    int32_t head_dim;
+    float scale;
+};
+static_assert(sizeof(Glm5VitAttnArgs) == 48, "Glm5VitAttnArgs layout");
+
+struct Glm5VitGeluArgs {
+    bf16_t* x;
+    int32_t n_elems;
+    int32_t _pad;
+};
+static_assert(sizeof(Glm5VitGeluArgs) == 16, "Glm5VitGeluArgs layout");
+
 // ============================================================================
 // Device helpers
 // ============================================================================
@@ -2609,4 +2666,124 @@ extern "C" __global__ void glm5_mla_prefill_tiled4(Glm5MlaAttnArgs a) {
             }
         }
     }
+}
+
+// ============================================================================
+// 9. GLM-5 Multimodal Vision (24L ViT + 2D Axial RoPE) & MM Embed Splice
+// ============================================================================
+
+extern "C" __global__ void glm5_embed_broadcast_mm(Glm5EmbedMmArgs a) {
+    int tok = blockIdx.x;
+    if (tok >= a.num_tokens) return;
+    int tid = a.tokens[tok];
+    const bf16_t* src;
+    if (tid < 0) {
+        int mm_idx = -tid - 1;
+        if (mm_idx >= a.n_mm) mm_idx = 0;
+        src = a.mm_embeds + (size_t)mm_idx * a.dim;
+    } else {
+        if (tid >= a.vocab_size) tid = 0;
+        src = a.embed_w + (size_t)tid * a.dim;
+    }
+    bf16_t* dst = a.streams_out + (size_t)tok * 4 * a.dim;
+    for (int j = threadIdx.x; j < a.dim; j += blockDim.x) {
+        bf16_t v = src[j];
+        dst[0 * a.dim + j] = v;
+        dst[1 * a.dim + j] = v;
+        dst[2 * a.dim + j] = v;
+        dst[3 * a.dim + j] = v;
+    }
+}
+
+extern "C" __global__ void glm5_vit_bias_res_bf16(Glm5VitBiasResArgs a) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = a.rows * a.dim;
+    if (i >= total) return;
+    int c = i % a.dim;
+    float v = bf16_to_f32(a.x[i]);
+    if (a.bias) v += bf16_to_f32(a.bias[c]);
+    if (a.res) v += bf16_to_f32(a.res[i]);
+    a.x[i] = f32_to_bf16(v);
+}
+
+extern "C" __global__ void glm5_vit_qk_norm_rope_2d(Glm5VitQkRopeArgs a) {
+    // Grid: (n_patches, n_heads, 1), Block: 64 (head_dim == 64)
+    int p = blockIdx.x;
+    int h = blockIdx.y;
+    int j = threadIdx.x;
+    int hd = a.head_dim;
+    if (p >= a.n_patches || h >= a.n_heads || j >= hd) return;
+
+    int qkv_stride = 3 * a.n_heads * hd;
+    int q_off = (0 * a.n_heads + h) * hd + j;
+    int k_off = (1 * a.n_heads + h) * hd + j;
+    int v_off = (2 * a.n_heads + h) * hd + j;
+    const bf16_t* row = a.qkv + (size_t)p * qkv_stride;
+
+    float qv = bf16_to_f32(row[q_off]) + (a.qkv_bias ? bf16_to_f32(a.qkv_bias[q_off]) : 0.f);
+    float kv = bf16_to_f32(row[k_off]) + (a.qkv_bias ? bf16_to_f32(a.qkv_bias[k_off]) : 0.f);
+    float vv = bf16_to_f32(row[v_off]) + (a.qkv_bias ? bf16_to_f32(a.qkv_bias[v_off]) : 0.f);
+
+    __shared__ float s_q[64];
+    __shared__ float s_k[64];
+    __shared__ float smem[32];
+
+    float q_ss = glm5_block_sum(qv * qv, smem);
+    float k_ss = glm5_block_sum(kv * kv, smem);
+    qv = qv * rsqrtf(q_ss / (float)hd + a.eps) * bf16_to_f32(a.q_norm_w[j]);
+    kv = kv * rsqrtf(k_ss / (float)hd + a.eps) * bf16_to_f32(a.k_norm_w[j]);
+    s_q[j] = qv;
+    s_k[j] = kv;
+    __syncthreads();
+
+    int half_hd = hd >> 1;
+    float q_rot = (j < half_hd) ? -s_q[j + half_hd] : s_q[j - half_hd];
+    float k_rot = (j < half_hd) ? -s_k[j + half_hd] : s_k[j - half_hd];
+    float c = a.cos_tbl[(size_t)p * hd + j];
+    float s = a.sin_tbl[(size_t)p * hd + j];
+
+    size_t dst_off = ((size_t)p * a.n_heads + h) * hd + j;
+    a.q_out[dst_off] = f32_to_bf16(qv * c + q_rot * s);
+    a.k_out[dst_off] = f32_to_bf16(kv * c + k_rot * s);
+    a.v_out[dst_off] = f32_to_bf16(vv);
+}
+
+extern "C" __global__ void glm5_vit_bidir_attn(Glm5VitAttnArgs a) {
+    // Grid: (n_patches, n_heads, 1), Block: 64 (1 thread per head_dim elem, hd == 64)
+    int q_pos = blockIdx.x;
+    int h = blockIdx.y;
+    int j = threadIdx.x;
+    int hd = a.head_dim;
+    if (q_pos >= a.n_patches || h >= a.n_heads || j >= hd) return;
+
+    __shared__ float smem[32];
+    size_t stride = (size_t)a.n_heads * hd;
+    float qv = bf16_to_f32(a.q[(size_t)q_pos * stride + (size_t)h * hd + j]);
+
+    float m_run = -1e30f;
+    float l_run = 0.0f;
+    float acc = 0.0f;
+    for (int k_pos = 0; k_pos < a.n_patches; ++k_pos) {
+        size_t koff = (size_t)k_pos * stride + (size_t)h * hd + j;
+        float kv = bf16_to_f32(a.k[koff]);
+        float vv = bf16_to_f32(a.v[koff]);
+        float score = glm5_block_sum(qv * kv, smem) * a.scale;
+        float m_new = fmaxf(m_run, score);
+        float alpha = expf(m_run - m_new);
+        float p = expf(score - m_new);
+        l_run = l_run * alpha + p;
+        m_run = m_new;
+        acc = fmaf(p, vv, acc * alpha);
+    }
+    float inv_l = (l_run > 0.f) ? (1.0f / l_run) : 0.f;
+    a.out[(size_t)q_pos * stride + (size_t)h * hd + j] = f32_to_bf16(acc * inv_l);
+}
+
+extern "C" __global__ void glm5_vit_gelu_bf16(Glm5VitGeluArgs a) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= a.n_elems) return;
+    float x = bf16_to_f32(a.x[i]);
+    // Exact erf GELU (PyTorch nn.GELU default)
+    float y = 0.5f * x * (1.0f + erff(x * 0.7071067811865475f));
+    a.x[i] = f32_to_bf16(y);
 }

@@ -595,8 +595,13 @@ impl CudaGraph {
     pub fn eval_logits_mm(&mut self, segs: &[model::vision::InputSegment<'_>]) -> Result<(Vec<f32>, usize)> {
         match self {
             Self::Engine(r) => r.eval_logits_mm(segs),
-            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glm5(_) => {
+            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) => {
                 bail!("multimodal vision input is not yet supported for this safetensors engine; use GGUF + mmproj")
+            }
+            Self::Glm5(r) => {
+                let (ids, mm_bytes) = glm5_pack_mm_segs(segs);
+                let logits = r.eval_logits_mm(&ids, &mm_bytes)?;
+                Ok((logits, 0))
             }
             Self::Glimmer(r) => r.eval_logits_mm(segs),
             Self::NemotronH { .. } => bail!("Nemotron-H is text-only and does not support vision"),
@@ -616,8 +621,21 @@ impl CudaGraph {
         let max_new = max_new.min(self.slot_ctx_cap());
         match self {
             Self::Engine(r) => r.chat_stream_mm(segs, max_new, sample, sink),
-            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glm5(_) => {
+            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) => {
                 bail!("multimodal vision input is not yet supported for this safetensors engine; use GGUF + mmproj")
+            }
+            Self::Glm5(r) => {
+                let (ids, mm_bytes) = glm5_pack_mm_segs(segs);
+                let mut scfg = cuda::CudaSampleCfg::default();
+                if let Some((c, _seed)) = sample {
+                    scfg = *c;
+                }
+                let mut toks = Vec::new();
+                let stats = r.generate_stream_mm(&ids, &mm_bytes, max_new, scfg, |t| {
+                    toks.push(t);
+                    sink(t)
+                })?;
+                Ok((toks, stats))
             }
             Self::Glimmer(r) => r.chat_stream_mm(segs, max_new, sample, sink),
             Self::NemotronH { .. } => bail!("Nemotron-H is text-only and does not support vision"),
@@ -897,8 +915,11 @@ fn split_prompt_with_images_tokens(
             ModelDialect::Flint
             | ModelDialect::Hunyuan
             | ModelDialect::NemotronDecision
-            | ModelDialect::Dory2
-            | ModelDialect::Glm5 => {}
+            | ModelDialect::Dory2 => {}
+            ModelDialect::Glm5 => {
+                text_strs[i].push_str("<|begin_of_image|>");
+                text_strs[i + 1].insert_str(0, "<|end_of_image|>");
+            }
             ModelDialect::Mistral => {
                 text_strs[i].push_str("[IMG]");
             }
@@ -1012,6 +1033,43 @@ pub enum CudaVisionSlot {
         path: std::path::PathBuf,
         device_ordinal: Option<usize>,
     },
+    Glm5Lazy {
+        dir: std::path::PathBuf,
+    },
+    Glm5Loaded {
+        ctx: cuda::runtime::Context,
+        stream: cuda::runtime::Stream,
+        kernels: cuda::runtime::Kernels,
+        enc: cuda::glm5_vision::Glm5VisionCuda,
+    },
+}
+
+#[cfg(feature = "cuda")]
+fn glm5_pack_mm_segs(segs: &[model::vision::InputSegment<'_>]) -> (Vec<i32>, Vec<u8>) {
+    let mut ids = Vec::new();
+    let mut mm_bytes = Vec::new();
+    let mut mm_row: i32 = 0;
+    for seg in segs {
+        match seg {
+            model::vision::InputSegment::Text(ts) => {
+                for &t in *ts {
+                    ids.push(t as i32);
+                }
+            }
+            model::vision::InputSegment::Image(img) => {
+                for _ in 0..img.n_tokens {
+                    mm_row += 1;
+                    ids.push(-mm_row);
+                }
+                mm_bytes.reserve(img.embds.len() * 2);
+                for &v in &img.embds {
+                    let b = ((v.to_bits().wrapping_add(0x7fff + ((v.to_bits() >> 16) & 1))) >> 16) as u16;
+                    mm_bytes.extend_from_slice(&b.to_le_bytes());
+                }
+            }
+        }
+    }
+    (ids, mm_bytes)
 }
 
 #[cfg(feature = "vulkan")]
@@ -2016,7 +2074,7 @@ impl Engine {
                     );
                     anyhow::ensure!(
                         mmproj_path.is_none(),
-                        "GLM-5.3-Flash v1 is text only (vision deferred)"
+                        "GLM-5.3-Flash uses its embedded vision tower (do not pass --mmproj)"
                     );
                     anyhow::ensure!(
                         slots == 1,
@@ -2057,10 +2115,17 @@ impl Engine {
                         runner.attach_dflash2(dp)?;
                     }
                     let max_model_len = runner.slot_ctx_cap() as u32;
+                    let glm5_vision = if !no_mmproj && runner.has_vision() {
+                        Some(std::sync::Mutex::new(CudaVisionSlot::Glm5Lazy {
+                            dir: model.to_path_buf(),
+                        }))
+                    } else {
+                        None
+                    };
                     return Ok(Self {
                         backend: Backend::Cuda {
                             graph: CudaGraph::Glm5(Box::new(runner)),
-                            vision: None,
+                            vision: glm5_vision,
                         },
                         tok,
                         model_name,
@@ -4411,8 +4476,38 @@ impl Engine {
                 );
                 *guard = CudaVisionSlot::Loaded(enc);
             }
+            if let CudaVisionSlot::Glm5Lazy { dir } = &*guard {
+                let t0 = std::time::Instant::now();
+                let dev = cuda::runtime::Device::get(0)?;
+                let sm = cuda::runtime::Sm::from_cc(dev.compute_capability()?);
+                let ctx = cuda::runtime::Context::primary(&dev)?;
+                let stream = cuda::runtime::Stream::new(&ctx, 0)?;
+                let kernels = cuda::runtime::Kernels::load_auto(&ctx, sm)?;
+                let enc = cuda::glm5_vision::Glm5VisionCuda::load(&ctx, dir)?;
+                eprintln!(
+                    "lunatic-local: materialized lazy GLM-5 24L CUDA vision tower in {:.2}s",
+                    t0.elapsed().as_secs_f64()
+                );
+                *guard = CudaVisionSlot::Glm5Loaded { ctx, stream, kernels, enc };
+            }
             if let CudaVisionSlot::Loaded(v) = &mut *guard {
                 return v.encode_image_bytes(bytes);
+            }
+            if let CudaVisionSlot::Glm5Loaded { ctx, stream, kernels, enc } = &*guard {
+                let t0 = std::time::Instant::now();
+                let (bf16_bytes, n_tokens) = enc.encode_image_bytes(ctx, kernels, stream, bytes)?;
+                let embds: Vec<f32> = bf16_bytes
+                    .chunks_exact(2)
+                    .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
+                    .collect();
+                return Ok(model::vision::EncodedImage {
+                    embds,
+                    nx: n_tokens,
+                    ny: 1,
+                    n_tokens,
+                    is_mrope: false,
+                    encode_ms: t0.elapsed().as_secs_f64() * 1e3,
+                });
             }
         }
         anyhow::bail!("no vision encoder (mmproj) loaded")

@@ -233,6 +233,9 @@ pub struct Glm5Runner {
     model_dir: PathBuf,
     dflash2: Option<Glm5DFlash2State>,
     verify_snaps: Option<Vec<VerifyLayerSnap>>,
+    has_vision: bool,
+    vision: Option<crate::glm5_vision::Glm5VisionCuda>,
+    d_mm_embeds: Option<DeviceBuffer>,
     pub(crate) tp_ep: Option<TpRankEndpoints>,
 }
 
@@ -396,6 +399,9 @@ impl Glm5Runner {
             model_dir: dir.to_path_buf(),
             dflash2: None,
             verify_snaps: None,
+            has_vision: crate::glm5_vision::has_glm5_vision(dir),
+            vision: None,
+            d_mm_embeds: None,
             tp_ep,
         };
 
@@ -467,6 +473,22 @@ impl Glm5Runner {
 
     pub fn has_dflash2(&self) -> bool {
         self.dflash2.is_some()
+    }
+
+    pub fn has_vision(&self) -> bool {
+        self.has_vision
+    }
+
+    pub fn encode_image_bytes(&mut self, img_bytes: &[u8]) -> Result<(Vec<u8>, usize)> {
+        ensure!(self.has_vision, "GLM-5 checkpoint has no vision tower");
+        if self.vision.is_none() {
+            let t0 = std::time::Instant::now();
+            let v = crate::glm5_vision::Glm5VisionCuda::load(&self.ctx, &self.model_dir)?;
+            eprintln!("glm5: lazy-loaded 24L vision tower in {:.2}s", t0.elapsed().as_secs_f64());
+            self.vision = Some(v);
+        }
+        let v = self.vision.as_ref().unwrap();
+        v.encode_image_bytes(&self.ctx, &self.kernels, &self.stream, img_bytes)
     }
 
     fn ensure_verify_snaps(&mut self) -> Result<()> {
@@ -719,6 +741,7 @@ impl Glm5Runner {
         use_pos_ptr: bool,
         logits_mode: LogitsMode,
         save_verify_snaps: bool,
+        mm_embeds: Option<(u64, usize)>,
     ) -> Result<()> {
         let d = self.cfg.hidden_size;
         let pos_ptr = if use_pos_ptr { self.ws.d_pos.ptr() } else { 0 };
@@ -729,22 +752,42 @@ impl Glm5Runner {
             tp.launch_begin_step(&self.kernels, &self.stream)?;
         }
 
-        // 1. Embed tokens -> broadcast to 4 mHC streams [m, 4, D]
-        let mut ea = Glm5EmbedArgs {
-            tokens: tokens_ptr,
-            embed_w: self.weights.embed_tokens.ptr(),
-            streams_out: self.ws.streams.ptr(),
-            num_tokens: m as i32,
-            dim: d as i32,
-            vocab_size: self.cfg.vocab_size as i32,
-            _pad: 0,
-        };
-        unsafe {
-            self.kernels.launch(
-                "glm5_embed_broadcast",
-                &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream),
-                &mut ea,
-            )?;
+        // 1. Embed tokens (or splice multimodal embeddings when tok < 0) -> broadcast to 4 mHC streams [m, 4, D]
+        if let Some((mm_ptr, n_mm)) = mm_embeds {
+            let mut ea = Glm5EmbedMmArgs {
+                tokens: tokens_ptr,
+                embed_w: self.weights.embed_tokens.ptr(),
+                mm_embeds: mm_ptr,
+                streams_out: self.ws.streams.ptr(),
+                num_tokens: m as i32,
+                dim: d as i32,
+                vocab_size: self.cfg.vocab_size as i32,
+                n_mm: n_mm as i32,
+            };
+            unsafe {
+                self.kernels.launch(
+                    "glm5_embed_broadcast_mm",
+                    &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream),
+                    &mut ea,
+                )?;
+            }
+        } else {
+            let mut ea = Glm5EmbedArgs {
+                tokens: tokens_ptr,
+                embed_w: self.weights.embed_tokens.ptr(),
+                streams_out: self.ws.streams.ptr(),
+                num_tokens: m as i32,
+                dim: d as i32,
+                vocab_size: self.cfg.vocab_size as i32,
+                _pad: 0,
+            };
+            unsafe {
+                self.kernels.launch(
+                    "glm5_embed_broadcast",
+                    &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream),
+                    &mut ea,
+                )?;
+            }
         }
 
         // 2. 45 Decoder layers
@@ -1827,7 +1870,7 @@ impl Glm5Runner {
             let i32s: Vec<i32> = prefix[off..off + m].iter().map(|&t| t as i32).collect();
             self.ws.d_tok_in.write(0, bytemuck::cast_slice(&i32s))?;
             let p0 = self.pos;
-            self.forward_chunk_impl(self.ws.d_tok_in.ptr(), m, p0, false, LogitsMode::None, false)?;
+            self.forward_chunk_impl(self.ws.d_tok_in.ptr(), m, p0, false, LogitsMode::None, false, None)?;
             if let Some(ref mut df) = self.dflash2 {
                 if df.df_pos == p0 {
                     df.df2.commit_ctx_async(&self.stream, &self.kernels, df.taps.ptr(), m, p0, 0, 0, None)?;
@@ -1862,6 +1905,7 @@ impl Glm5Runner {
                 false,
                 if is_last { LogitsMode::Last } else { LogitsMode::None },
                 false,
+                None,
             )?;
             if let Some(ref mut df) = self.dflash2 {
                 if df.df_pos == p0 {
@@ -1882,6 +1926,65 @@ impl Glm5Runner {
 
     pub fn eval_logits(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
         self.prefill_to_logits_local(ids)
+    }
+
+    /// Multimodal prefill: negative entries in `ids` index into `mm_bytes` (`-1 -> row 0`, `-2 -> row 1`, ...).
+    pub fn prefill_mm_to_logits_local(&mut self, ids: &[i32], mm_bytes: &[u8]) -> Result<Vec<f32>> {
+        ensure!(!ids.is_empty(), "empty multimodal prompt");
+        ensure!(ids.len() <= self.ctx_len, "prompt {} exceeds ctx {}", ids.len(), self.ctx_len);
+        self.reset()?;
+        if let Some(ref mut df) = self.dflash2 {
+            df.df2.reset(&self.stream)?;
+            df.df_pos = 0;
+        }
+        let d = self.cfg.hidden_size;
+        let row_bytes = d * 2;
+        ensure!(mm_bytes.len() % row_bytes == 0, "mm_bytes len {} not multiple of row_bytes {row_bytes}", mm_bytes.len());
+        let n_mm = mm_bytes.len() / row_bytes;
+        let mm_arg = if n_mm > 0 {
+            let need = mm_bytes.len();
+            if self.d_mm_embeds.as_ref().is_none_or(|b| b.len() < need) {
+                self.d_mm_embeds = Some(DeviceBuffer::alloc(&self.ctx, need)?);
+            }
+            let buf = self.d_mm_embeds.as_ref().unwrap();
+            buf.write(0, mm_bytes)?;
+            Some((buf.ptr(), n_mm))
+        } else {
+            None
+        };
+        let mut off = 0usize;
+        while off < ids.len() {
+            let m = (ids.len() - off).min(self.chunk_size);
+            let is_last = off + m == ids.len();
+            self.ws.d_tok_in.write(0, bytemuck::cast_slice(&ids[off..off + m]))?;
+            let p0 = self.pos;
+            self.forward_chunk_impl(
+                self.ws.d_tok_in.ptr(),
+                m,
+                p0,
+                false,
+                if is_last { LogitsMode::Last } else { LogitsMode::None },
+                false,
+                mm_arg,
+            )?;
+            if let Some(ref mut df) = self.dflash2 {
+                if df.df_pos == p0 {
+                    df.df2.commit_ctx_async(&self.stream, &self.kernels, df.taps.ptr(), m, p0, 0, 0, None)?;
+                    let note_ids: Vec<u32> = ids[off..off + m].iter().filter(|&&t| t >= 0).map(|&t| t as u32).collect();
+                    if !note_ids.is_empty() {
+                        df.df2.note_tokens_async(&self.stream, &self.kernels, &df.dummy_lm_head, &note_ids)?;
+                    }
+                    df.df_pos = p0 + m;
+                }
+            }
+            self.pos += m;
+            self.hist.extend(ids[off..off + m].iter().map(|&t| if t >= 0 { t as u32 } else { 0 }));
+            off += m;
+        }
+        self.stream.synchronize()?;
+        let mut out = vec![0.0f32; self.weights.vocab_local];
+        self.ws.logits.read(0, bytemuck::cast_slice_mut(&mut out))?;
+        Ok(out)
     }
 
     pub fn read_local_argmax(&self) -> Result<(f32, u32)> {
@@ -1923,14 +2026,14 @@ impl Glm5Runner {
         if !self.no_graph {
             if self.decode_graph.is_none() {
                 let cap = Graph::begin_capture_relaxed(&self.stream)?;
-                let cap_res = self.forward_chunk_impl(self.ws.d_tok_in.ptr(), 1, 0, true, LogitsMode::Last, false);
+                let cap_res = self.forward_chunk_impl(self.ws.d_tok_in.ptr(), 1, 0, true, LogitsMode::Last, false, None);
                 let g = cap.end()?;
                 cap_res?;
                 self.decode_graph = Some(g.instantiate(0)?);
             }
             self.decode_graph.as_ref().unwrap().launch(&self.stream)?;
         } else {
-            self.forward_chunk_impl(self.ws.d_tok_in.ptr(), 1, self.pos, false, LogitsMode::Last, false)?;
+            self.forward_chunk_impl(self.ws.d_tok_in.ptr(), 1, self.pos, false, LogitsMode::Last, false, None)?;
         }
         self.stream.synchronize()?;
         self.pos += 1;
@@ -2008,6 +2111,7 @@ impl Glm5Runner {
                     true,
                     LogitsMode::All,
                     true,
+                    None,
                 );
                 let g = cap.end()?;
                 cap_res?;
@@ -2022,6 +2126,7 @@ impl Glm5Runner {
                 false,
                 LogitsMode::All,
                 true,
+                None,
             )?;
         }
         self.stream.synchronize()?;
@@ -2117,6 +2222,88 @@ impl Glm5Runner {
 
     pub fn step_decode(&mut self, tok: u32) -> Result<u32> {
         Ok(self.step_decode_local(tok)?.1)
+    }
+
+    pub fn generate_stream_mm<F>(
+        &mut self,
+        prompt: &[i32],
+        mm_bytes: &[u8],
+        max_new: usize,
+        sample: CudaSampleCfg,
+        mut sink: F,
+    ) -> Result<CudaSpecStats>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        let mut stats = CudaSpecStats::default();
+        if max_new == 0 {
+            return Ok(stats);
+        }
+        let logits = self.prefill_mm_to_logits_local(prompt, mm_bytes)?;
+        let mut tok = sample_logits_cpu(&logits, &sample, self.pos);
+        if !sink(tok) {
+            return Ok(stats);
+        }
+        let mut emitted = 1usize;
+        if self.dflash_ready() {
+            let inv_t = if sample.is_greedy() { 1.0 } else { 1.0 / sample.temp.max(1e-6) };
+            while emitted < max_new && self.pos + 8 <= self.ctx_len {
+                let (draft, m_verify) = self.propose_block_adaptive(tok)?;
+                let preds = self.verify_block_local(&draft, m_verify)?;
+                let (n_accept, next_tok) = if sample.is_greedy() {
+                    let mut na = 1usize;
+                    while na < m_verify && draft[na] == preds[na - 1].1 {
+                        na += 1;
+                    }
+                    (na, preds[na - 1].1)
+                } else {
+                    let sums = self.extract_local_row_summaries(m_verify, inv_t)?;
+                    verify_sampled_rows(&sums, None, &draft, m_verify, &sample, self.pos)
+                };
+                self.commit_verify_local(n_accept, m_verify, &draft[..n_accept])?;
+                stats.rounds += 1;
+                stats.accepted += n_accept.saturating_sub(1);
+                stats.drafted += m_verify - 1;
+                let mut keep = true;
+                for k in 1..n_accept {
+                    if emitted >= max_new {
+                        keep = false;
+                        break;
+                    }
+                    emitted += 1;
+                    if !sink(draft[k]) {
+                        keep = false;
+                        break;
+                    }
+                }
+                if keep && emitted < max_new {
+                    emitted += 1;
+                    if !sink(next_tok) {
+                        keep = false;
+                    }
+                }
+                tok = next_tok;
+                if !keep {
+                    break;
+                }
+            }
+            return Ok(stats);
+        }
+        while emitted < max_new && self.pos < self.ctx_len {
+            let (_, greedy_tok) = self.step_decode_local(tok)?;
+            tok = if sample.is_greedy() {
+                greedy_tok
+            } else {
+                let l = self.read_local_logits()?;
+                sample_logits_cpu(&l, &sample, self.pos)
+            };
+            stats.rounds += 1;
+            emitted += 1;
+            if !sink(tok) {
+                break;
+            }
+        }
+        Ok(stats)
     }
 
     pub fn generate_stream<F>(
@@ -2492,8 +2679,19 @@ enum Glm5WireCmd {
     EvalLogits {
         ids: Vec<u32>,
     },
+    EvalLogitsMm {
+        ids: Vec<i32>,
+    },
     Generate {
         prompt: Vec<u32>,
+        max_new: usize,
+        greedy: bool,
+        use_dflash: bool,
+        inv_t: f32,
+        epoch: u64,
+    },
+    GenerateMm {
+        prompt: Vec<i32>,
         max_new: usize,
         greedy: bool,
         use_dflash: bool,
@@ -2800,6 +2998,10 @@ impl Glm5Tp2 {
     }
 
     fn send_remote(&self, cmd: &Glm5WireCmd) -> Result<()> {
+        self.send_remote_with_bytes(cmd, &[])
+    }
+
+    fn send_remote_with_bytes(&self, cmd: &Glm5WireCmd, extra: &[u8]) -> Result<()> {
         let Glm5PeerLink::Remote { master, .. } = &self.peer else {
             unreachable!()
         };
@@ -2810,7 +3012,7 @@ impl Glm5Tp2 {
                 op: "glm5".to_string(),
                 payload_json,
             },
-            &[],
+            extra,
         )
     }
 
@@ -3144,6 +3346,173 @@ impl Glm5Tp2 {
         }
     }
 
+    fn eval_logits_mm(&mut self, ids: &[i32], mm_bytes: &[u8]) -> Result<Vec<f32>> {
+        match &self.peer {
+            Glm5PeerLink::Local { .. } => bail!("GLM-5 multimodal eval_logits_mm requires TP=1 or --peer TP=2"),
+            Glm5PeerLink::Remote { .. } => {
+                self.send_remote_with_bytes(&Glm5WireCmd::EvalLogitsMm { ids: ids.to_vec() }, mm_bytes)?;
+                let mut l0 = self.rank0.prefill_mm_to_logits_local(ids, mm_bytes)?;
+                let a1 = self.recv_remote()?;
+                match a1 {
+                    Glm5WireAck::Logits(l1) => {
+                        l0.extend_from_slice(&l1);
+                        Ok(l0)
+                    }
+                    Glm5WireAck::Err(e) => bail!("remote rank 1 eval_logits_mm error: {e}"),
+                    _ => bail!("unexpected remote ack"),
+                }
+            }
+        }
+    }
+
+    fn generate_stream_mm<F>(
+        &mut self,
+        prompt: &[i32],
+        mm_bytes: &[u8],
+        max_new: usize,
+        sample: CudaSampleCfg,
+        mut sink: F,
+    ) -> Result<CudaSpecStats>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        let mut stats = CudaSpecStats::default();
+        if max_new == 0 {
+            return Ok(stats);
+        }
+        let greedy = sample.is_greedy();
+        match &self.peer {
+            Glm5PeerLink::Local { .. } => bail!("GLM-5 multimodal generate_stream_mm requires TP=1 or --peer TP=2"),
+            Glm5PeerLink::Remote {
+                mailbox, next_epoch, ..
+            } => {
+                let epoch = next_epoch.fetch_add(1, Ordering::AcqRel);
+                let mut seq = epoch << 24;
+                let inv_t = if greedy { 1.0 } else { 1.0 / sample.temp.max(1e-6) };
+                let want_dflash = self.rank0.has_dflash2();
+                self.send_remote_with_bytes(
+                    &Glm5WireCmd::GenerateMm {
+                        prompt: prompt.to_vec(),
+                        max_new,
+                        greedy,
+                        use_dflash: want_dflash,
+                        inv_t,
+                        epoch,
+                    },
+                    mm_bytes,
+                )?;
+
+                let _l0 = self.rank0.prefill_mm_to_logits_local(prompt, mm_bytes)?;
+                let mut tok = if greedy {
+                    let (v0, i0) = self.rank0.read_local_argmax()?;
+                    let raw = mailbox.recv_bytes(seq).ok_or_else(|| anyhow!("RDMA mailbox closed"))?;
+                    seq += 1;
+                    let (v1, i1) = unpack_argmax(&raw)?;
+                    pick_best_argmax(v0, i0, v1, i1)
+                } else {
+                    let s0 = self.rank0.extract_local_row_summaries(1, inv_t)?;
+                    let raw = mailbox.recv_bytes(seq).ok_or_else(|| anyhow!("RDMA mailbox closed"))?;
+                    seq += 1;
+                    let s1 = unpack_row_summaries(&raw, 1)?;
+                    let probs = merged_target_probs(&s0[0], Some(&s1[0]), &sample);
+                    let u = draw_uniform(self.rank0.pos, 0);
+                    sample_from_probs(&probs, u, None)
+                };
+                let use_dflash_now = want_dflash && self.rank0.dflash_ready();
+                let mut keep = sink(tok) && max_new > 1 && self.rank0.pos < self.rank0.ctx_len;
+                if want_dflash {
+                    mailbox.send_bytes(seq, &[u8::from(use_dflash_now), u8::from(keep), 0, 0, 0, 0, 0, 0])?;
+                    seq += 1;
+                    if !use_dflash_now {
+                        mailbox.send_bytes(seq, &pack_step_reply(tok, keep))?;
+                        seq += 1;
+                    }
+                } else {
+                    mailbox.send_bytes(seq, &pack_step_reply(tok, keep))?;
+                    seq += 1;
+                }
+
+                let mut emitted = 1usize;
+                if use_dflash_now {
+                    while keep && emitted < max_new && self.rank0.pos + 8 <= self.rank0.ctx_len {
+                        let (draft, m_verify) = self.rank0.propose_block_adaptive(tok)?;
+                        mailbox.send_bytes(seq, &pack_draft_var(&draft, m_verify))?;
+                        seq += 1;
+
+                        let p0 = self.rank0.verify_block_local(&draft, m_verify)?;
+                        let (n_accept, next_tok) = if greedy {
+                            let raw = mailbox.recv_bytes(seq).ok_or_else(|| anyhow!("RDMA mailbox closed"))?;
+                            seq += 1;
+                            let p1 = unpack_argmax8(&raw)?;
+                            let preds: [u32; 8] = std::array::from_fn(|k| {
+                                if k < m_verify { pick_best_argmax(p0[k].0, p0[k].1, p1[k].0, p1[k].1) } else { 0 }
+                            });
+                            let mut na = 1usize;
+                            while na < m_verify && draft[na] == preds[na - 1] {
+                                na += 1;
+                            }
+                            (na, preds[na - 1])
+                        } else {
+                            let s0 = self.rank0.extract_local_row_summaries(m_verify, inv_t)?;
+                            let raw = mailbox.recv_bytes(seq).ok_or_else(|| anyhow!("RDMA mailbox closed"))?;
+                            seq += 1;
+                            let s1 = unpack_row_summaries(&raw, m_verify)?;
+                            verify_sampled_rows(&s0, Some(&s1), &draft, m_verify, &sample, self.rank0.pos)
+                        };
+                        stats.rounds += 1;
+                        stats.accepted += n_accept.saturating_sub(1);
+                        stats.drafted += m_verify - 1;
+                        for k in 1..n_accept {
+                            if emitted >= max_new { keep = false; break; }
+                            emitted += 1;
+                            if !sink(draft[k]) { keep = false; break; }
+                        }
+                        if keep && emitted < max_new {
+                            emitted += 1;
+                            if !sink(next_tok) { keep = false; }
+                        }
+                        if emitted >= max_new || self.rank0.pos + n_accept + 8 > self.rank0.ctx_len {
+                            keep = false;
+                        }
+                        mailbox.send_bytes(seq, &pack_step_reply(n_accept as u32, keep))?;
+                        seq += 1;
+                        self.rank0.commit_verify_local(n_accept, m_verify, &draft[..n_accept])?;
+                        tok = next_tok;
+                    }
+                } else {
+                    while keep && emitted < max_new && self.rank0.pos < self.rank0.ctx_len {
+                        let (v0, i0) = self.rank0.step_decode_local(tok)?;
+                        tok = if greedy {
+                            let raw = mailbox.recv_bytes(seq).ok_or_else(|| anyhow!("RDMA mailbox closed"))?;
+                            seq += 1;
+                            let (v1, i1) = unpack_argmax(&raw)?;
+                            pick_best_argmax(v0, i0, v1, i1)
+                        } else {
+                            let s0 = self.rank0.extract_local_row_summaries(1, inv_t)?;
+                            let raw = mailbox.recv_bytes(seq).ok_or_else(|| anyhow!("RDMA mailbox closed"))?;
+                            seq += 1;
+                            let s1 = unpack_row_summaries(&raw, 1)?;
+                            let probs = merged_target_probs(&s0[0], Some(&s1[0]), &sample);
+                            let u = draw_uniform(self.rank0.pos, 0);
+                            sample_from_probs(&probs, u, None)
+                        };
+                        stats.rounds += 1;
+                        emitted += 1;
+                        keep = sink(tok) && emitted < max_new && self.rank0.pos < self.rank0.ctx_len;
+                        mailbox.send_bytes(seq, &pack_step_reply(tok, keep))?;
+                        seq += 1;
+                    }
+                }
+
+                let a1 = self.recv_remote()?;
+                if let Glm5WireAck::Err(e) = a1 {
+                    bail!("remote rank 1 generate_mm error: {e}");
+                }
+                Ok(stats)
+            }
+        }
+    }
+
     fn shutdown(&mut self) {
         match &mut self.peer {
             Glm5PeerLink::Local { cmd_tx, handle, .. } => {
@@ -3396,6 +3765,44 @@ impl Glm5Engine {
         }
     }
 
+    pub fn has_vision(&self) -> bool {
+        match self {
+            Self::Single(r) => r.has_vision(),
+            Self::Tp2(t) => t.rank0.has_vision(),
+        }
+    }
+
+    pub fn encode_image_bytes(&mut self, img_bytes: &[u8]) -> Result<(Vec<u8>, usize)> {
+        match self {
+            Self::Single(r) => r.encode_image_bytes(img_bytes),
+            Self::Tp2(t) => t.rank0.encode_image_bytes(img_bytes),
+        }
+    }
+
+    pub fn eval_logits_mm(&mut self, ids: &[i32], mm_bytes: &[u8]) -> Result<Vec<f32>> {
+        match self {
+            Self::Single(r) => r.prefill_mm_to_logits_local(ids, mm_bytes),
+            Self::Tp2(t) => t.eval_logits_mm(ids, mm_bytes),
+        }
+    }
+
+    pub fn generate_stream_mm<F>(
+        &mut self,
+        prompt: &[i32],
+        mm_bytes: &[u8],
+        max_new: usize,
+        sample: CudaSampleCfg,
+        sink: F,
+    ) -> Result<CudaSpecStats>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        match self {
+            Self::Single(r) => r.generate_stream_mm(prompt, mm_bytes, max_new, sample, sink),
+            Self::Tp2(t) => t.generate_stream_mm(prompt, mm_bytes, max_new, sample, sink),
+        }
+    }
+
     pub fn generate_stream<F>(
         &mut self,
         prompt: &[u32],
@@ -3469,7 +3876,7 @@ pub fn run_glm5_worker(
     )?;
 
     loop {
-        let (cmd, _) = match conn.recv_frame::<ClusterCmd>() {
+        let (cmd, extra_bytes) = match conn.recv_frame::<ClusterCmd>() {
             Ok(v) => v,
             Err(_) => break,
         };
@@ -3499,6 +3906,103 @@ pub fn run_glm5_worker(
                 Ok(l) => Glm5WireAck::Logits(l),
                 Err(e) => Glm5WireAck::Err(e.to_string()),
             },
+            Glm5WireCmd::EvalLogitsMm { ids } => match r1.prefill_mm_to_logits_local(&ids, &extra_bytes) {
+                Ok(l) => Glm5WireAck::Logits(l),
+                Err(e) => Glm5WireAck::Err(e.to_string()),
+            },
+            Glm5WireCmd::GenerateMm {
+                prompt,
+                max_new,
+                greedy,
+                use_dflash,
+                inv_t,
+                epoch,
+            } => {
+                let res: Result<()> = (|| {
+                    if max_new == 0 {
+                        return Ok(());
+                    }
+                    let mut seq = epoch << 24;
+                    let _l = r1.prefill_mm_to_logits_local(&prompt, &extra_bytes)?;
+                    if greedy {
+                        let (v, idx) = r1.read_local_argmax()?;
+                        mailbox.send_bytes(seq, &pack_argmax(v, idx))?;
+                    } else {
+                        let s1 = r1.extract_local_row_summaries(1, inv_t)?;
+                        mailbox.send_bytes(seq, &pack_row_summaries(&s1))?;
+                    }
+                    seq += 1;
+
+                    let mut run_dflash = false;
+                    let mut keep;
+                    let mut tok = 0u32;
+                    if use_dflash {
+                        let hdr = mailbox.recv_bytes(seq).ok_or_else(|| anyhow!("RDMA mailbox closed"))?;
+                        seq += 1;
+                        run_dflash = hdr.first().copied().unwrap_or(0) != 0;
+                        keep = hdr.get(1).copied().unwrap_or(0) != 0;
+                        if !run_dflash {
+                            let raw = mailbox.recv_bytes(seq).ok_or_else(|| anyhow!("RDMA mailbox closed"))?;
+                            seq += 1;
+                            let (t, k) = unpack_step_reply(&raw)?;
+                            tok = t;
+                            keep = k;
+                        }
+                    } else {
+                        let raw = mailbox.recv_bytes(seq).ok_or_else(|| anyhow!("RDMA mailbox closed"))?;
+                        seq += 1;
+                        let (t, k) = unpack_step_reply(&raw)?;
+                        tok = t;
+                        keep = k;
+                    }
+
+                    let mut emitted = 1usize;
+                    if run_dflash {
+                        while keep && emitted < max_new && r1.pos + 8 <= r1.ctx_len {
+                            let raw_d = mailbox.recv_bytes(seq).ok_or_else(|| anyhow!("RDMA mailbox closed"))?;
+                            seq += 1;
+                            let (draft, m_verify) = unpack_draft_var(&raw_d)?;
+                            let p1 = r1.verify_block_local(&draft, m_verify)?;
+                            if greedy {
+                                mailbox.send_bytes(seq, &pack_argmax8(&p1))?;
+                            } else {
+                                let s1 = r1.extract_local_row_summaries(m_verify, inv_t)?;
+                                mailbox.send_bytes(seq, &pack_row_summaries(&s1))?;
+                            }
+                            seq += 1;
+                            let raw_c = mailbox.recv_bytes(seq).ok_or_else(|| anyhow!("RDMA mailbox closed"))?;
+                            seq += 1;
+                            let (n_acc_u32, nk) = unpack_step_reply(&raw_c)?;
+                            let n_acc = n_acc_u32 as usize;
+                            r1.commit_verify_local(n_acc, m_verify, &draft[..n_acc])?;
+                            keep = nk;
+                            emitted += n_acc;
+                        }
+                    } else {
+                        while keep && emitted < max_new && r1.pos < r1.ctx_len {
+                            let (v, idx) = r1.step_decode_local(tok)?;
+                            if greedy {
+                                mailbox.send_bytes(seq, &pack_argmax(v, idx))?;
+                            } else {
+                                let s1 = r1.extract_local_row_summaries(1, inv_t)?;
+                                mailbox.send_bytes(seq, &pack_row_summaries(&s1))?;
+                            }
+                            seq += 1;
+                            let raw = mailbox.recv_bytes(seq).ok_or_else(|| anyhow!("RDMA mailbox closed"))?;
+                            seq += 1;
+                            let (nt, nk) = unpack_step_reply(&raw)?;
+                            tok = nt;
+                            keep = nk;
+                            emitted += 1;
+                        }
+                    }
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => Glm5WireAck::Ok,
+                    Err(e) => Glm5WireAck::Err(e.to_string()),
+                }
+            }
             Glm5WireCmd::Generate {
                 prompt,
                 max_new,

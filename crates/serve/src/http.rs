@@ -2187,28 +2187,39 @@ pub fn prepare_prompt(
                     tool_calls: Vec::new(),
                 });
             }
-            if let Some(raw_msgs) = raw_body.and_then(|v| v.get("messages")).and_then(|v| v.as_array()) {
-                for m in raw_msgs {
-                    let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
-                    let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let mut tcs = Vec::new();
-                    if let Some(arr) = m.get("tool_calls").and_then(|v| v.as_array()) {
-                        for tc in arr {
-                            if let Some(f) = tc.get("function") {
-                                let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                let args = f.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}").to_string();
-                                if !name.is_empty() {
-                                    tcs.push(crate::glm5_chat::Glm5ToolCall { name, arguments_json: args });
+            if images.is_empty() {
+                if let Some(raw_msgs) = raw_body.and_then(|v| v.get("messages")).and_then(|v| v.as_array()) {
+                    for m in raw_msgs {
+                        let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
+                        let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let mut tcs = Vec::new();
+                        if let Some(arr) = m.get("tool_calls").and_then(|v| v.as_array()) {
+                            for tc in arr {
+                                if let Some(f) = tc.get("function") {
+                                    let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                    let args = f.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}").to_string();
+                                    if !name.is_empty() {
+                                        tcs.push(crate::glm5_chat::Glm5ToolCall { name, arguments_json: args });
+                                    }
                                 }
                             }
                         }
+                        msgs.push(crate::glm5_chat::Glm5Message {
+                            role,
+                            content,
+                            reasoning: m.get("reasoning_content").and_then(|v| v.as_str()).map(str::to_string),
+                            tool_calls: tcs,
+                        });
                     }
-                    msgs.push(crate::glm5_chat::Glm5Message {
-                        role,
-                        content,
-                        reasoning: m.get("reasoning_content").and_then(|v| v.as_str()).map(str::to_string),
-                        tool_calls: tcs,
-                    });
+                } else {
+                    for (role, content) in &req.messages {
+                        msgs.push(crate::glm5_chat::Glm5Message {
+                            role: role.clone(),
+                            content: content.clone(),
+                            reasoning: None,
+                            tool_calls: Vec::new(),
+                        });
+                    }
                 }
             } else {
                 for (role, content) in &req.messages {
