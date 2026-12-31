@@ -3043,6 +3043,41 @@ async fn drive_openai_chat_stream_core(
     use crate::glimmer_chat::{GlimmerEvent, GlimmerSpecialIds};
     use crate::inkling_chat::{InklingBlock, InklingPhase, InklingStep};
     use crate::mistral_chat::{MistralBlock, MistralPhase, MistralStep};
+    let is_glm5 = tok.special_id("[gMASK]").is_some();
+    let glm5_filter = std::sync::Mutex::new(is_glm5.then(crate::glm5_chat::Glm5ToolStreamFilter::default));
+    let glm5_tc_count = std::sync::atomic::AtomicUsize::new(0);
+    let mut wrapped_emit = |delta: OpenAiDelta| -> bool {
+        if let OpenAiDelta::Content(ref s) = delta {
+            if is_glm5 {
+                let events = {
+                    let mut guard = glm5_filter.lock().unwrap();
+                    guard.as_mut().unwrap().push(s)
+                };
+                for ev in events {
+                    match ev {
+                        crate::glm5_chat::Glm5StreamOut::Text(t) => {
+                            if !emit(OpenAiDelta::Content(t)) {
+                                return false;
+                            }
+                        }
+                        crate::glm5_chat::Glm5StreamOut::ToolCall(tc) => {
+                            let idx = glm5_tc_count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                            if !emit(OpenAiDelta::ToolCall {
+                                index: idx,
+                                name: tc.name,
+                                arguments: tc.arguments_json,
+                            }) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+        }
+        emit(delta)
+    };
+    let emit = &mut wrapped_emit;
     // Dory 2.0's tokenizer is Tekken too, but it speaks the Qwen-style tool protocol.
     let is_mistral = tok.is_tekken() && !tok.is_dory2();
     let parse_tool_call: fn(&str) -> Option<(String, serde_json::Map<String, Value>)> = if tok.is_dory2() {
@@ -3831,6 +3866,21 @@ async fn drive_openai_chat_stream_core(
                 let _ = sx.flush().await;
             }
         }
+    }
+    if is_glm5 {
+        let tail_events = {
+            let mut guard = glm5_filter.lock().unwrap();
+            guard.as_mut().map_or_else(Vec::new, |f| f.finish())
+        };
+        for ev in tail_events {
+            if let crate::glm5_chat::Glm5StreamOut::Text(t) = ev {
+                let _ = emit(OpenAiDelta::Content(t));
+            }
+        }
+        if let Some(sx) = sx_opt {
+            let _ = sx.flush().await;
+        }
+        tc_count += glm5_tc_count.load(std::sync::atomic::Ordering::Acquire);
     }
     // `matched` outranks `tc_count`, which outranks the budget: a matched client stop is the
     // turn's own end, and `tool_calls` describes a turn that produced calls — the surfaces that
