@@ -2022,7 +2022,7 @@ impl Engine {
                         .unwrap_or("GLM-5.3-Flash-NVFP4")
                         .to_string();
                     let eff_chunk = chunk.unwrap_or(1024);
-                    let runner = if let Some(ref spec) = peer_spec {
+                    let mut runner = if let Some(ref spec) = peer_spec {
                         cuda::Glm5Engine::open_cluster(model, ctx_usize, eff_chunk, opts, spec)?
                     } else {
                         let devs: Option<Vec<i32>> = devices_spec.map(|s| {
@@ -2039,6 +2039,9 @@ impl Engine {
                             devs.as_deref(),
                         )?
                     };
+                    if let Some(dp) = draft_path {
+                        runner.attach_dflash2(dp)?;
+                    }
                     let max_model_len = runner.slot_ctx_cap() as u32;
                     return Ok(Self {
                         backend: Backend::Cuda {

@@ -3998,6 +3998,85 @@ pub struct Glm5MlaSplitkArgs {
 }
 const _: () = assert!(std::mem::size_of::<Glm5MlaSplitkArgs>() == 88);
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5MhcTapArgs {
+    pub streams: DPtr,
+    pub taps_out: DPtr,
+    pub num_tokens: i32,
+    pub dim: i32,
+    pub n_taps: i32,
+    pub tap_idx: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5MhcTapArgs>() == 32);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5KdaConvSnapArgs {
+    pub q_in: DPtr,
+    pub k_in: DPtr,
+    pub v_in: DPtr,
+    pub conv_w: DPtr,
+    pub conv_state: DPtr,
+    pub snap_conv_out: DPtr,
+    pub q_out: DPtr,
+    pub k_out: DPtr,
+    pub v_out: DPtr,
+    pub num_tokens: i32,
+    pub qkv_local: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5KdaConvSnapArgs>() == 80);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5KdaRecurSnapArgs {
+    pub q: DPtr,
+    pub k: DPtr,
+    pub v: DPtr,
+    pub g: DPtr,
+    pub beta: DPtr,
+    pub state: DPtr,
+    pub snap_state_out: DPtr,
+    pub out: DPtr,
+    pub num_tokens: i32,
+    pub n_heads: i32,
+    pub head_dim: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5KdaRecurSnapArgs>() == 80);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5KpoolSnapArgs {
+    pub k_in: DPtr,
+    pub gate_in: DPtr,
+    pub ape: DPtr,
+    pub tail_k: DPtr,
+    pub tail_g: DPtr,
+    pub snap_tail_k_out: DPtr,
+    pub snap_tail_g_out: DPtr,
+    pub k_pool: DPtr,
+    pub pos_ptr: DPtr,
+    pub start_pos: i32,
+    pub num_tokens: i32,
+    pub head_dim: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5KpoolSnapArgs>() == 88);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5ArgmaxBatchArgs {
+    pub logits: DPtr,
+    pub out_vals: DPtr,
+    pub out_idxs: DPtr,
+    pub num_rows: i32,
+    pub vocab_local: i32,
+    pub vocab_start: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5ArgmaxBatchArgs>() == 40);
+
 impl_kargs!(
     Glm5EmbedArgs,
     Glm5NormArgs,
@@ -4013,6 +4092,11 @@ impl_kargs!(
     Glm5MoeGroupedDnArgs,
     Glm5CastArgs,
     Glm5MlaSplitkArgs,
+    Glm5MhcTapArgs,
+    Glm5KdaConvSnapArgs,
+    Glm5KdaRecurSnapArgs,
+    Glm5KpoolSnapArgs,
+    Glm5ArgmaxBatchArgs,
     Glm5MhcPrepArgs,
     Glm5MhcCombineArgs,
     Glm5MhcHeadArgs,

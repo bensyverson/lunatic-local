@@ -386,6 +386,75 @@ struct Glm5MlaSplitkArgs {
 };
 static_assert(sizeof(Glm5MlaSplitkArgs) == 88, "Glm5MlaSplitkArgs layout");
 
+struct Glm5MhcTapArgs {
+    const bf16_t* streams;  // [num_tokens, 4, dim]
+    bf16_t* taps_out;       // [num_tokens, n_taps, dim]
+    int32_t num_tokens;
+    int32_t dim;
+    int32_t n_taps;
+    int32_t tap_idx;
+};
+static_assert(sizeof(Glm5MhcTapArgs) == 32, "Glm5MhcTapArgs layout");
+
+struct Glm5KdaConvSnapArgs {
+    const bf16_t* q_in;
+    const bf16_t* k_in;
+    const bf16_t* v_in;
+    const float* conv_w;
+    float* conv_state;
+    float* snap_conv_out;   // [num_tokens - 1, 3 * qkv_local, 3]
+    float* q_out;
+    float* k_out;
+    float* v_out;
+    int32_t num_tokens;
+    int32_t qkv_local;
+};
+static_assert(sizeof(Glm5KdaConvSnapArgs) == 80, "Glm5KdaConvSnapArgs layout");
+
+struct Glm5KdaRecurSnapArgs {
+    const float* q;
+    const float* k;
+    const float* v;
+    const float* g;
+    const float* beta;
+    float* state;
+    float* snap_state_out;  // [num_tokens - 1, n_heads, hd, hd]
+    float* out;
+    int32_t num_tokens;
+    int32_t n_heads;
+    int32_t head_dim;
+    int32_t _pad;
+};
+static_assert(sizeof(Glm5KdaRecurSnapArgs) == 80, "Glm5KdaRecurSnapArgs layout");
+
+struct Glm5KpoolSnapArgs {
+    const bf16_t* k_in;
+    const bf16_t* gate_in;
+    const float* ape;
+    float* tail_k;
+    float* tail_g;
+    float* snap_tail_k_out; // [num_tokens - 1, 3, head_dim]
+    float* snap_tail_g_out; // [num_tokens - 1, 3, head_dim]
+    bf16_t* k_pool;
+    const int32_t* pos_ptr;
+    int32_t start_pos;
+    int32_t num_tokens;
+    int32_t head_dim;
+    int32_t _pad;
+};
+static_assert(sizeof(Glm5KpoolSnapArgs) == 88, "Glm5KpoolSnapArgs layout");
+
+struct Glm5ArgmaxBatchArgs {
+    const float* logits;    // [num_rows, vocab_local]
+    float* out_vals;        // [num_rows]
+    int32_t* out_idxs;      // [num_rows]
+    int32_t num_rows;
+    int32_t vocab_local;
+    int32_t vocab_start;
+    int32_t _pad;
+};
+static_assert(sizeof(Glm5ArgmaxBatchArgs) == 40, "Glm5ArgmaxBatchArgs layout");
+
 // ============================================================================
 // Device helpers
 // ============================================================================
@@ -2018,4 +2087,199 @@ extern "C" __global__ void glm5_f32_to_bf16(Glm5CastArgs a) {
     const float* src = reinterpret_cast<const float*>(a.src);
     bf16_t* dst = reinterpret_cast<bf16_t*>(a.dst);
     dst[i] = f32_to_bf16(src[i]);
+}
+
+// ============================================================================
+// 7. DFlash-2 tap contraction, verify snapshots, and batched argmax
+// ============================================================================
+
+extern "C" __global__ void glm5_mhc_mean_tap(Glm5MhcTapArgs a) {
+    // Grid: num_tokens, Block: 256
+    int tok = blockIdx.x;
+    if (tok >= a.num_tokens) return;
+    int d = a.dim;
+    const bf16_t* s = a.streams + (size_t)tok * 4 * d;
+    bf16_t* dst = a.taps_out + ((size_t)tok * a.n_taps + a.tap_idx) * d;
+    for (int j = threadIdx.x; j < d; j += blockDim.x) {
+        float m = 0.25f * (bf16_to_f32(s[0 * d + j])
+                         + bf16_to_f32(s[1 * d + j])
+                         + bf16_to_f32(s[2 * d + j])
+                         + bf16_to_f32(s[3 * d + j]));
+        dst[j] = f32_to_bf16(m);
+    }
+}
+
+extern "C" __global__ void glm5_kda_conv_silu_snap(Glm5KdaConvSnapArgs a) {
+    int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    int total_ch = 3 * a.qkv_local;
+    if (ch >= total_ch) return;
+
+    int part = ch / a.qkv_local;
+    int c = ch - part * a.qkv_local;
+    const bf16_t* src = (part == 0) ? a.q_in : ((part == 1) ? a.k_in : a.v_in);
+    float* dst = (part == 0) ? a.q_out : ((part == 1) ? a.k_out : a.v_out);
+
+    const float* w = a.conv_w + (size_t)ch * 4;
+    float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+    float* st = a.conv_state + (size_t)ch * 3;
+    float s0 = st[0], s1 = st[1], s2 = st[2];
+    size_t snap_stride = (size_t)total_ch * 3;
+
+    for (int tok = 0; tok < a.num_tokens; ++tok) {
+        float x = bf16_to_f32(src[(size_t)tok * a.qkv_local + c]);
+        float acc = s0 * w0 + s1 * w1 + s2 * w2 + x * w3;
+        s0 = s1;
+        s1 = s2;
+        s2 = x;
+        dst[(size_t)tok * a.qkv_local + c] = acc * glm5_sigmoid(acc);
+        if (tok + 1 < a.num_tokens) {
+            float* sp = a.snap_conv_out + (size_t)tok * snap_stride + (size_t)ch * 3;
+            sp[0] = s0;
+            sp[1] = s1;
+            sp[2] = s2;
+        }
+    }
+    st[0] = s0;
+    st[1] = s1;
+    st[2] = s2;
+}
+
+extern "C" __global__ void glm5_kda_prefill_snap(Glm5KdaRecurSnapArgs a) {
+    int h = blockIdx.x;
+    if (h >= a.n_heads) return;
+    int v = threadIdx.x;
+    int hd = a.head_dim;
+    if (v >= hd) return;
+
+    __shared__ float s_q[128];
+    __shared__ float s_k[128];
+    __shared__ float s_eg[128];
+    __shared__ float smem[32];
+
+    float* S = a.state + (size_t)h * hd * hd;
+    size_t layer_stride = (size_t)a.n_heads * hd * hd;
+    float q_scale = rsqrtf((float)hd);
+
+    for (int tok = 0; tok < a.num_tokens; ++tok) {
+        size_t off = (size_t)tok * (a.n_heads * hd) + (size_t)h * hd;
+        float qv = a.q[off + v];
+        float kv = a.k[off + v];
+        float vv = a.v[off + v];
+        float gv = a.g[off + v];
+        float beta = a.beta[(size_t)tok * a.n_heads + h];
+
+        float q_ss = glm5_block_sum(qv * qv, smem);
+        float k_ss = glm5_block_sum(kv * kv, smem);
+        s_q[v] = (qv * rsqrtf(q_ss + 1e-6f)) * q_scale;
+        s_k[v] = kv * rsqrtf(k_ss + 1e-6f);
+        s_eg[v] = expf(gv);
+        __syncthreads();
+
+        float kv_mem = 0.0f;
+        for (int k = 0; k < hd; ++k) {
+            kv_mem += (S[k * hd + v] * s_eg[k]) * s_k[k];
+        }
+        float delta = (vv - kv_mem) * beta;
+        float out_v = 0.0f;
+        float* S_snap = (tok + 1 < a.num_tokens)
+            ? (a.snap_state_out + (size_t)tok * layer_stride + (size_t)h * hd * hd)
+            : nullptr;
+        for (int k = 0; k < hd; ++k) {
+            float ns = S[k * hd + v] * s_eg[k] + s_k[k] * delta;
+            S[k * hd + v] = ns;
+            if (S_snap) S_snap[k * hd + v] = ns;
+            out_v += ns * s_q[k];
+        }
+        a.out[off + v] = out_v;
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void glm5_dsa_kpool_compress_snap(Glm5KpoolSnapArgs a) {
+    int d = threadIdx.x;
+    int hd = a.head_dim;
+    if (d >= hd) return;
+
+    int p0 = a.pos_ptr ? *a.pos_ptr : a.start_pos;
+    float ape0 = a.ape[0 * hd + d];
+    float ape1 = a.ape[1 * hd + d];
+    float ape2 = a.ape[2 * hd + d];
+    float ape3 = a.ape[3 * hd + d];
+    size_t tail_stride = (size_t)3 * hd;
+
+    for (int tok = 0; tok < a.num_tokens; ++tok) {
+        int pos = p0 + tok;
+        int slot = pos & 3;
+        float kv = bf16_to_f32(a.k_in[(size_t)tok * hd + d]);
+        float gv = bf16_to_f32(a.gate_in[(size_t)tok * hd + d]);
+
+        if (slot < 3) {
+            a.tail_k[slot * hd + d] = kv;
+            a.tail_g[slot * hd + d] = gv;
+        } else {
+            float k0 = a.tail_k[0 * hd + d];
+            float k1 = a.tail_k[1 * hd + d];
+            float k2 = a.tail_k[2 * hd + d];
+            float g0 = a.tail_g[0 * hd + d] + ape0;
+            float g1 = a.tail_g[1 * hd + d] + ape1;
+            float g2 = a.tail_g[2 * hd + d] + ape2;
+            float g3 = gv + ape3;
+            float mx = fmaxf(fmaxf(g0, g1), fmaxf(g2, g3));
+            float w0 = expf(g0 - mx);
+            float w1 = expf(g1 - mx);
+            float w2 = expf(g2 - mx);
+            float w3 = expf(g3 - mx);
+            float inv = 1.0f / (w0 + w1 + w2 + w3);
+            float kc = (w0 * inv) * k0 + (w1 * inv) * k1 + (w2 * inv) * k2 + (w3 * inv) * kv;
+            int grp = pos >> 2;
+            a.k_pool[(size_t)grp * hd + d] = f32_to_bf16(kc);
+        }
+        if (tok + 1 < a.num_tokens) {
+            float* sk = a.snap_tail_k_out + (size_t)tok * tail_stride;
+            float* sg = a.snap_tail_g_out + (size_t)tok * tail_stride;
+            sk[0 * hd + d] = a.tail_k[0 * hd + d];
+            sk[1 * hd + d] = a.tail_k[1 * hd + d];
+            sk[2 * hd + d] = a.tail_k[2 * hd + d];
+            sg[0 * hd + d] = a.tail_g[0 * hd + d];
+            sg[1 * hd + d] = a.tail_g[1 * hd + d];
+            sg[2 * hd + d] = a.tail_g[2 * hd + d];
+        }
+    }
+}
+
+extern "C" __global__ void glm5_argmax_batch_f32(Glm5ArgmaxBatchArgs a) {
+    // Grid: num_rows, Block: 256
+    int row = blockIdx.x;
+    if (row >= a.num_rows) return;
+    int tid = threadIdx.x;
+    int bdim = blockDim.x;
+    const float* lrow = a.logits + (size_t)row * a.vocab_local;
+
+    __shared__ float s_val[256];
+    __shared__ int s_idx[256];
+    float bv = -1e38f;
+    int bi = 0;
+    for (int i = tid; i < a.vocab_local; i += bdim) {
+        float v = lrow[i];
+        if (v > bv) {
+            bv = v;
+            bi = i;
+        }
+    }
+    s_val[tid] = bv;
+    s_idx[tid] = bi;
+    __syncthreads();
+    for (int s = bdim >> 1; s > 0; s >>= 1) {
+        if (tid < s) {
+            if (s_val[tid + s] > s_val[tid] || (s_val[tid + s] == s_val[tid] && s_idx[tid + s] < s_idx[tid])) {
+                s_val[tid] = s_val[tid + s];
+                s_idx[tid] = s_idx[tid + s];
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        a.out_vals[row] = s_val[0];
+        a.out_idxs[row] = s_idx[0] + a.vocab_start;
+    }
 }

@@ -23,6 +23,8 @@ fn main() -> Result<()> {
     let mut niah_len: usize = 0;
     let mut prefix_test = false;
     let mut agentic_ctxs: Vec<usize> = Vec::new();
+    let mut draft_dir: Option<PathBuf> = None;
+    let mut no_draft = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -38,6 +40,8 @@ fn main() -> Result<()> {
             "--prompt" => { i += 1; prompt_text = args[i].clone(); }
             "--niah" => { i += 1; niah_len = args[i].parse()?; }
             "--prefix-test" => { prefix_test = true; }
+            "--draft" => { i += 1; draft_dir = Some(PathBuf::from(&args[i])); }
+            "--no-draft" => { no_draft = true; }
             "--agentic-bench" => {
                 i += 1;
                 agentic_ctxs = args[i]
@@ -53,15 +57,19 @@ fn main() -> Result<()> {
     let model_dir = model_dir.ok_or_else(|| anyhow::anyhow!("--model <dir> required"))?;
     let t_load = Instant::now();
     let tok = Tokenizer::from_hf_dir(&model_dir)?;
+    let opts = CudaOpts::fast(!no_draft);
     let mut engine = if let Some(ref p) = peer_str {
         let spec = PeerSpec::parse(p)?;
-        Glm5Engine::open_cluster(&model_dir, ctx_len, chunk, CudaOpts::fast(false), &spec)?
+        Glm5Engine::open_cluster(&model_dir, ctx_len, chunk, opts, &spec)?
     } else {
         let devs: Option<Vec<i32>> = devices_str.as_ref().map(|s| {
             s.split(',').filter_map(|x| x.trim().parse().ok()).collect()
         });
-        Glm5Engine::open(&model_dir, ctx_len, chunk, CudaOpts::fast(false), tp_size, devs.as_deref())?
+        Glm5Engine::open(&model_dir, ctx_len, chunk, opts, tp_size, devs.as_deref())?
     };
+    if let Some(ref dd) = draft_dir {
+        engine.attach_dflash2(dd)?;
+    }
     eprintln!(
         "Loaded {} in {:.2}s (ctx={ctx_len}, chunk={chunk})",
         engine.backend_summary(),
@@ -199,7 +207,7 @@ fn main() -> Result<()> {
         let t0 = Instant::now();
         let mut first_t = None;
         let mut out_ids = Vec::new();
-        let _ = engine.generate_stream(&ids, n_gen, CudaSampleCfg::default(), |t| {
+        let stats = engine.generate_stream(&ids, n_gen, CudaSampleCfg::default(), |t| {
             if first_t.is_none() {
                 first_t = Some(t0.elapsed().as_secs_f64());
             }
@@ -210,8 +218,13 @@ fn main() -> Result<()> {
         let ttft = first_t.unwrap_or(total);
         let dec_t = (total - ttft).max(1e-6);
         let dec_toks = out_ids.len().saturating_sub(1);
+        let accept_str = if stats.drafted > 0 && stats.rounds > 0 {
+            format!(", accept={:.2} tok/rnd ({} rounds)", 1.0 + stats.accepted as f64 / stats.rounds as f64, stats.rounds)
+        } else {
+            String::new()
+        };
         println!(
-            "tg{}: {:.2} tok/s (ttft={:.1} ms, {} tokens)",
+            "tg{}: {:.2} tok/s (ttft={:.1} ms, {} tokens{accept_str})",
             out_ids.len(),
             dec_toks as f64 / dec_t,
             ttft * 1e3,

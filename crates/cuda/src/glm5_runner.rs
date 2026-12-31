@@ -10,6 +10,8 @@ use crate::glm5_weights::{Glm5FfnGpu, Glm5MixerGpu, Glm5TpShard, Glm5Weights};
 use crate::host::inkling_sample_seed;
 use crate::params::*;
 use crate::qsc_cuda::QscLinear;
+use crate::qwen4_config::DFlash2Config;
+use crate::qwen4_dflash2::Qwen4DFlash2;
 use crate::rdma_proxy::RdmaMailbox;
 use crate::runner::{env_flag, CudaOpts, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{
@@ -17,9 +19,10 @@ use crate::runtime::{
     LaunchConfig, Sm, Stream,
 };
 use crate::tp::{resolve_tp_devices, Tp2Comm, TpBulkMode, TpRankEndpoints};
+use crate::weights::LinearWeight;
 use anyhow::{anyhow, bail, ensure, Result};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
@@ -50,6 +53,75 @@ enum PrefixLayerSnap {
         tail_k: DeviceBuffer,
         tail_g: DeviceBuffer,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LogitsMode {
+    None,
+    Last,
+    All,
+}
+
+enum VerifyLayerSnap {
+    Kda {
+        conv_snap: DeviceBuffer,  // [7, 3 * qkv_local, 3] f32
+        state_snap: DeviceBuffer, // [7, nh_local, hd, hd] f32
+    },
+    Dsa {
+        tail_k_snap: DeviceBuffer, // [7, 3, index_head_dim] f32
+        tail_g_snap: DeviceBuffer, // [7, 3, index_head_dim] f32
+    },
+}
+
+struct Glm5DFlash2State {
+    df2: Qwen4DFlash2,
+    target_layers: Vec<usize>,
+    taps: DeviceBuffer,          // [chunk, n_taps, D] bf16
+    dummy_lm_head: LinearWeight, // unused when shortlist is active
+    d_pos: DeviceBuffer,         // [1] i32
+    d_anchor: DeviceBuffer,      // [1] i32
+    d_draft: DeviceBuffer,       // [8] i32
+    df_pos: usize,
+    prefix_df_pos: Option<usize>,
+}
+
+fn discover_glm5_dflash2(model_dir: &Path, opts: CudaOpts) -> Option<PathBuf> {
+    if !opts.load_mtp || env_flag("GLM5_NO_DRAFT") {
+        return None;
+    }
+    if let Ok(p) = std::env::var("LUNATIC_GLM5_DFLASH") {
+        let pb = PathBuf::from(p);
+        if pb.join("config.json").is_file() && DFlash2Config::load(&pb).is_ok() {
+            return Some(pb);
+        }
+    }
+    let mut cands = Vec::new();
+    for parent in [Some(model_dir), model_dir.parent()] {
+        let Some(p) = parent else { continue };
+        let Ok(rd) = std::fs::read_dir(p) else { continue };
+        for ent in rd.flatten() {
+            let path = ent.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = ent.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.contains("dflash")
+                && (name.contains("glm-5.3") || name.contains("glm5") || p == model_dir)
+                && path.join("config.json").is_file()
+            {
+                cands.push(path);
+            }
+        }
+    }
+    cands.sort();
+    for c in cands {
+        if let Ok(dc) = DFlash2Config::load(&c) {
+            if dc.block_size == 8 && dc.hidden_size == 4096 {
+                return Some(c);
+            }
+        }
+    }
+    None
 }
 
 struct Glm5PrefixCache {
@@ -147,6 +219,9 @@ pub struct Glm5Runner {
     last_prefix_hit: usize,
     decode_graph: Option<GraphExec>,
     no_graph: bool,
+    model_dir: PathBuf,
+    dflash2: Option<Glm5DFlash2State>,
+    verify_snaps: Option<Vec<VerifyLayerSnap>>,
     pub(crate) tp_ep: Option<TpRankEndpoints>,
 }
 
@@ -220,8 +295,8 @@ impl Glm5Runner {
             hc_comb: DeviceBuffer::alloc(&ctx, eff_chunk * 16 * 4)?,
             normed: DeviceBuffer::alloc(&ctx, eff_chunk * d * 2)?,
             sub_out: DeviceBuffer::alloc(&ctx, eff_chunk * d * 2)?,
-            head_in: DeviceBuffer::alloc(&ctx, d * 2)?,
-            logits: DeviceBuffer::alloc(&ctx, weights.vocab_local * 4)?,
+            head_in: DeviceBuffer::alloc(&ctx, 8 * d * 2)?,
+            logits: DeviceBuffer::alloc(&ctx, 8 * weights.vocab_local * 4)?,
             x_q8: DeviceBuffer::alloc(&ctx, eff_chunk * max_k)?,
             x_ds: DeviceBuffer::alloc(&ctx, eff_chunk * (max_k.div_ceil(16)) * 4)?,
             splitk: DeviceBuffer::alloc(&ctx, (eff_chunk * max_k * 4).max(32 * 1024 * 1024))?,
@@ -276,11 +351,11 @@ impl Glm5Runner {
             moe_acc_f32: DeviceBuffer::alloc(&ctx, eff_chunk * d * 4)?,
             d_tok_in: DeviceBuffer::alloc(&ctx, eff_chunk * 4)?,
             d_pos: alloc_zero(&ctx, 4)?,
-            d_argmax_val: DeviceBuffer::alloc(&ctx, 4)?,
-            d_argmax_idx: DeviceBuffer::alloc(&ctx, 4)?,
+            d_argmax_val: DeviceBuffer::alloc(&ctx, 8 * 4)?,
+            d_argmax_idx: DeviceBuffer::alloc(&ctx, 8 * 4)?,
         };
 
-        Ok(Self {
+        let mut runner = Self {
             ctx,
             stream,
             kernels,
@@ -298,8 +373,99 @@ impl Glm5Runner {
             last_prefix_hit: 0,
             decode_graph: None,
             no_graph: env_flag("GLM5_NO_GRAPH"),
+            model_dir: dir.to_path_buf(),
+            dflash2: None,
+            verify_snaps: None,
             tp_ep,
-        })
+        };
+
+        if shard.rank == 0 {
+            if let Some(df_dir) = discover_glm5_dflash2(dir, _opts) {
+                match runner.attach_dflash2(&df_dir) {
+                    Ok(()) => eprintln!("glm5: loaded DFlash-2 drafter from {}", df_dir.display()),
+                    Err(e) => eprintln!("glm5: skipping DFlash-2 drafter {}: {e}", df_dir.display()),
+                }
+            }
+        }
+        Ok(runner)
+    }
+
+    pub fn attach_dflash2(&mut self, draft_dir: &Path) -> Result<()> {
+        let df_cfg = DFlash2Config::load(draft_dir)?;
+        ensure!(df_cfg.block_size == 8, "GLM-5 DFlash-2 requires block_size=8 (got {})", df_cfg.block_size);
+        ensure!(df_cfg.hidden_size == self.cfg.hidden_size, "DFlash-2 hidden_size mismatch");
+        let st = crate::safetensors::Safetensors::open_dir(&self.model_dir)?;
+        let emb_name = if st.has("model.language_model.embed_tokens.weight") {
+            "model.language_model.embed_tokens.weight"
+        } else {
+            "model.embed_tokens.weight"
+        };
+        let embed_bytes = st.get(
+            emb_name,
+            crate::safetensors::Dtype::Bf16,
+            &[self.cfg.vocab_size, self.cfg.hidden_size],
+        )?;
+        let dummy_lm_head = LinearWeight::Bf16(DeviceBuffer::alloc(&self.ctx, 4)?);
+        let n_taps = df_cfg.target_layer_ids.len();
+        let target_layers = df_cfg.target_layer_ids.clone();
+        let df2 = Qwen4DFlash2::load_ex(
+            &self.ctx,
+            &self.stream,
+            &self.kernels,
+            &self.model_dir,
+            draft_dir,
+            df_cfg,
+            embed_bytes,
+            &dummy_lm_head,
+            self.cfg.vocab_size,
+            self.chunk_size,
+            1,
+            true,
+            None,
+            true,
+        )?;
+        let taps = DeviceBuffer::alloc(&self.ctx, self.chunk_size * n_taps * self.cfg.hidden_size * 2)?;
+        self.dflash2 = Some(Glm5DFlash2State {
+            df2,
+            target_layers,
+            taps,
+            dummy_lm_head,
+            d_pos: alloc_zero(&self.ctx, 4)?,
+            d_anchor: alloc_zero(&self.ctx, 4)?,
+            d_draft: alloc_zero(&self.ctx, 8 * 4)?,
+            df_pos: 0,
+            prefix_df_pos: None,
+        });
+        Ok(())
+    }
+
+    pub fn has_dflash2(&self) -> bool {
+        self.dflash2.is_some()
+    }
+
+    fn ensure_verify_snaps(&mut self) -> Result<()> {
+        if self.verify_snaps.is_some() {
+            return Ok(());
+        }
+        let mut snaps = Vec::with_capacity(self.states.len());
+        for st in &self.states {
+            match st {
+                LayerStateGpu::Kda(k) => {
+                    snaps.push(VerifyLayerSnap::Kda {
+                        conv_snap: DeviceBuffer::alloc(&self.ctx, 7 * k.conv_state.len())?,
+                        state_snap: DeviceBuffer::alloc(&self.ctx, 7 * k.state.len())?,
+                    });
+                }
+                LayerStateGpu::Dsa(d) => {
+                    snaps.push(VerifyLayerSnap::Dsa {
+                        tail_k_snap: DeviceBuffer::alloc(&self.ctx, 7 * d.tail_k.len())?,
+                        tail_g_snap: DeviceBuffer::alloc(&self.ctx, 7 * d.tail_g.len())?,
+                    });
+                }
+            }
+        }
+        self.verify_snaps = Some(snaps);
+        Ok(())
     }
 
     pub fn cfg(&self) -> &Glm5Config {
@@ -333,6 +499,10 @@ impl Glm5Runner {
                     d.tail_g.zero()?;
                 }
             }
+        }
+        if let Some(ref mut df) = self.dflash2 {
+            df.df2.reset(&self.stream)?;
+            df.df_pos = 0;
         }
         Ok(())
     }
@@ -451,7 +621,8 @@ impl Glm5Runner {
         m: usize,
         pos0: usize,
         use_pos_ptr: bool,
-        compute_logits: bool,
+        logits_mode: LogitsMode,
+        save_verify_snaps: bool,
     ) -> Result<()> {
         let d = self.cfg.hidden_size;
         let pos_ptr = if use_pos_ptr { self.ws.d_pos.ptr() } else { 0 };
@@ -501,7 +672,7 @@ impl Glm5Runner {
             std::time::Instant::now()
         };
         let mut sync_idx: i32 = 0;
-        for (layer, state) in self.weights.layers.iter().zip(self.states.iter()) {
+        for (li, (layer, state)) in self.weights.layers.iter().zip(self.states.iter()).enumerate() {
             let t0 = mark();
             // 2a. mHC prep (attn) + input_layernorm
             self.launch_mhc_prep(&layer.hc_attn, &layer.input_layernorm, m)?;
@@ -518,24 +689,52 @@ impl Glm5Runner {
                     if prof { let _ = self.stream.synchronize(); t_kda_proj += tp0.elapsed().as_secs_f64(); }
                     let tc0 = mark();
 
-                    let mut ca = Glm5KdaConvArgs {
-                        q_in: self.ws.kda_q_bf16.ptr(),
-                        k_in: self.ws.kda_k_bf16.ptr(),
-                        v_in: self.ws.kda_v_bf16.ptr(),
-                        conv_w: kda.conv_w.ptr(),
-                        conv_state: kst.conv_state.ptr(),
-                        q_out: self.ws.kda_q_f32.ptr(),
-                        k_out: self.ws.kda_k_f32.ptr(),
-                        v_out: self.ws.kda_v_f32.ptr(),
-                        num_tokens: m as i32,
-                        qkv_local: qkv_loc as i32,
-                    };
-                    unsafe {
-                        self.kernels.launch(
-                            "glm5_kda_conv_silu",
-                            &LaunchConfig::new([((3 * qkv_loc) as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream),
-                            &mut ca,
-                        )?;
+                    if save_verify_snaps {
+                        let VerifyLayerSnap::Kda { conv_snap, .. } =
+                            &self.verify_snaps.as_ref().expect("verify_snaps")[li]
+                        else {
+                            unreachable!("KDA snap kind mismatch");
+                        };
+                        let mut ca = Glm5KdaConvSnapArgs {
+                            q_in: self.ws.kda_q_bf16.ptr(),
+                            k_in: self.ws.kda_k_bf16.ptr(),
+                            v_in: self.ws.kda_v_bf16.ptr(),
+                            conv_w: kda.conv_w.ptr(),
+                            conv_state: kst.conv_state.ptr(),
+                            snap_conv_out: conv_snap.ptr(),
+                            q_out: self.ws.kda_q_f32.ptr(),
+                            k_out: self.ws.kda_k_f32.ptr(),
+                            v_out: self.ws.kda_v_f32.ptr(),
+                            num_tokens: m as i32,
+                            qkv_local: qkv_loc as i32,
+                        };
+                        unsafe {
+                            self.kernels.launch(
+                                "glm5_kda_conv_silu_snap",
+                                &LaunchConfig::new([((3 * qkv_loc) as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream),
+                                &mut ca,
+                            )?;
+                        }
+                    } else {
+                        let mut ca = Glm5KdaConvArgs {
+                            q_in: self.ws.kda_q_bf16.ptr(),
+                            k_in: self.ws.kda_k_bf16.ptr(),
+                            v_in: self.ws.kda_v_bf16.ptr(),
+                            conv_w: kda.conv_w.ptr(),
+                            conv_state: kst.conv_state.ptr(),
+                            q_out: self.ws.kda_q_f32.ptr(),
+                            k_out: self.ws.kda_k_f32.ptr(),
+                            v_out: self.ws.kda_v_f32.ptr(),
+                            num_tokens: m as i32,
+                            qkv_local: qkv_loc as i32,
+                        };
+                        unsafe {
+                            self.kernels.launch(
+                                "glm5_kda_conv_silu",
+                                &LaunchConfig::new([((3 * qkv_loc) as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream),
+                                &mut ca,
+                            )?;
+                        }
                     }
 
                     // Forget gate + beta
@@ -563,26 +762,55 @@ impl Glm5Runner {
                     }
 
                     // KDA recurrence
-                    let mut ra = Glm5KdaRecurArgs {
-                        q: self.ws.kda_q_f32.ptr(),
-                        k: self.ws.kda_k_f32.ptr(),
-                        v: self.ws.kda_v_f32.ptr(),
-                        g: self.ws.kda_g.ptr(),
-                        beta: self.ws.kda_beta.ptr(),
-                        state: kst.state.ptr(),
-                        out: self.ws.kda_rout.ptr(),
-                        num_tokens: m as i32,
-                        n_heads: kda.n_heads_local as i32,
-                        head_dim: kda.head_dim as i32,
-                        _pad: 0,
-                    };
-                    let kname = if m == 1 { "glm5_kda_step_m1" } else { "glm5_kda_prefill" };
-                    unsafe {
-                        self.kernels.launch(
-                            kname,
-                            &LaunchConfig::new([kda.n_heads_local as u32, 1, 1], [kda.head_dim as u32, 1, 1], &self.stream),
-                            &mut ra,
-                        )?;
+                    if save_verify_snaps {
+                        let VerifyLayerSnap::Kda { state_snap, .. } =
+                            &self.verify_snaps.as_ref().expect("verify_snaps")[li]
+                        else {
+                            unreachable!("KDA snap kind mismatch");
+                        };
+                        let mut ra = Glm5KdaRecurSnapArgs {
+                            q: self.ws.kda_q_f32.ptr(),
+                            k: self.ws.kda_k_f32.ptr(),
+                            v: self.ws.kda_v_f32.ptr(),
+                            g: self.ws.kda_g.ptr(),
+                            beta: self.ws.kda_beta.ptr(),
+                            state: kst.state.ptr(),
+                            snap_state_out: state_snap.ptr(),
+                            out: self.ws.kda_rout.ptr(),
+                            num_tokens: m as i32,
+                            n_heads: kda.n_heads_local as i32,
+                            head_dim: kda.head_dim as i32,
+                            _pad: 0,
+                        };
+                        unsafe {
+                            self.kernels.launch(
+                                "glm5_kda_prefill_snap",
+                                &LaunchConfig::new([kda.n_heads_local as u32, 1, 1], [kda.head_dim as u32, 1, 1], &self.stream),
+                                &mut ra,
+                            )?;
+                        }
+                    } else {
+                        let mut ra = Glm5KdaRecurArgs {
+                            q: self.ws.kda_q_f32.ptr(),
+                            k: self.ws.kda_k_f32.ptr(),
+                            v: self.ws.kda_v_f32.ptr(),
+                            g: self.ws.kda_g.ptr(),
+                            beta: self.ws.kda_beta.ptr(),
+                            state: kst.state.ptr(),
+                            out: self.ws.kda_rout.ptr(),
+                            num_tokens: m as i32,
+                            n_heads: kda.n_heads_local as i32,
+                            head_dim: kda.head_dim as i32,
+                            _pad: 0,
+                        };
+                        let kname = if m == 1 { "glm5_kda_step_m1" } else { "glm5_kda_prefill" };
+                        unsafe {
+                            self.kernels.launch(
+                                kname,
+                                &LaunchConfig::new([kda.n_heads_local as u32, 1, 1], [kda.head_dim as u32, 1, 1], &self.stream),
+                                &mut ra,
+                            )?;
+                        }
                     }
                     if prof { let _ = self.stream.synchronize(); t_kda_core += tc0.elapsed().as_secs_f64(); }
                     let tp1 = mark();
@@ -707,25 +935,55 @@ impl Glm5Runner {
                         )?;
                     }
                     self.launch_linear(&dsa.idx_kpool_gate, self.ws.normed.ptr(), self.ws.dsa_kgate.ptr(), m, 0)?;
-                    let mut kpa = Glm5KpoolCompressArgs {
-                        k_in: self.ws.dsa_kidx_n.ptr(),
-                        gate_in: self.ws.dsa_kgate.ptr(),
-                        ape: dsa.idx_kpool_ape.ptr(),
-                        tail_k: dst.tail_k.ptr(),
-                        tail_g: dst.tail_g.ptr(),
-                        k_pool: dst.k_pool.ptr(),
-                        pos_ptr,
-                        start_pos,
-                        num_tokens: m as i32,
-                        head_dim: self.cfg.index_head_dim as i32,
-                        _pad: 0,
-                    };
-                    unsafe {
-                        self.kernels.launch(
-                            "glm5_dsa_kpool_compress",
-                            &LaunchConfig::new([1, 1, 1], [self.cfg.index_head_dim as u32, 1, 1], &self.stream),
-                            &mut kpa,
-                        )?;
+                    if save_verify_snaps {
+                        let VerifyLayerSnap::Dsa { tail_k_snap, tail_g_snap } =
+                            &self.verify_snaps.as_ref().expect("verify_snaps")[li]
+                        else {
+                            unreachable!("DSA snap kind mismatch");
+                        };
+                        let mut kpa = Glm5KpoolSnapArgs {
+                            k_in: self.ws.dsa_kidx_n.ptr(),
+                            gate_in: self.ws.dsa_kgate.ptr(),
+                            ape: dsa.idx_kpool_ape.ptr(),
+                            tail_k: dst.tail_k.ptr(),
+                            tail_g: dst.tail_g.ptr(),
+                            snap_tail_k_out: tail_k_snap.ptr(),
+                            snap_tail_g_out: tail_g_snap.ptr(),
+                            k_pool: dst.k_pool.ptr(),
+                            pos_ptr,
+                            start_pos,
+                            num_tokens: m as i32,
+                            head_dim: self.cfg.index_head_dim as i32,
+                            _pad: 0,
+                        };
+                        unsafe {
+                            self.kernels.launch(
+                                "glm5_dsa_kpool_compress_snap",
+                                &LaunchConfig::new([1, 1, 1], [self.cfg.index_head_dim as u32, 1, 1], &self.stream),
+                                &mut kpa,
+                            )?;
+                        }
+                    } else {
+                        let mut kpa = Glm5KpoolCompressArgs {
+                            k_in: self.ws.dsa_kidx_n.ptr(),
+                            gate_in: self.ws.dsa_kgate.ptr(),
+                            ape: dsa.idx_kpool_ape.ptr(),
+                            tail_k: dst.tail_k.ptr(),
+                            tail_g: dst.tail_g.ptr(),
+                            k_pool: dst.k_pool.ptr(),
+                            pos_ptr,
+                            start_pos,
+                            num_tokens: m as i32,
+                            head_dim: self.cfg.index_head_dim as i32,
+                            _pad: 0,
+                        };
+                        unsafe {
+                            self.kernels.launch(
+                                "glm5_dsa_kpool_compress",
+                                &LaunchConfig::new([1, 1, 1], [self.cfg.index_head_dim as u32, 1, 1], &self.stream),
+                                &mut kpa,
+                            )?;
+                        }
                     }
                     self.launch_linear(&dsa.idx_weights_proj, self.ws.normed.ptr(), self.ws.dsa_widx.ptr(), m, 0)?;
                     let mut sta = Glm5DsaScoreTopkArgs {
@@ -1118,18 +1376,41 @@ impl Glm5Runner {
                     &mut cf,
                 )?;
             }
+            if let Some(ref df) = self.dflash2 {
+                if let Some(tap_idx) = df.target_layers.iter().position(|&t| t == li) {
+                    let mut ta = Glm5MhcTapArgs {
+                        streams: self.ws.streams.ptr(),
+                        taps_out: df.taps.ptr(),
+                        num_tokens: m as i32,
+                        dim: d as i32,
+                        n_taps: df.target_layers.len() as i32,
+                        tap_idx: tap_idx as i32,
+                    };
+                    unsafe {
+                        self.kernels.launch(
+                            "glm5_mhc_mean_tap",
+                            &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream),
+                            &mut ta,
+                        )?;
+                    }
+                }
+            }
             if prof { let _ = self.stream.synchronize(); t_mhc += tm2.elapsed().as_secs_f64(); }
         }
 
-        // 3. Final HyperHead mean + RMSNorm + lm_head (last token only)
-        if compute_logits {
+        // 3. Final HyperHead mean + RMSNorm + lm_head
+        if logits_mode != LogitsMode::None {
             let th0 = mark();
-            let last_streams = self.ws.streams.ptr() + ((m - 1) * 4 * d * 2) as u64;
+            let (head_rows, head_streams) = if logits_mode == LogitsMode::All {
+                (m, self.ws.streams.ptr())
+            } else {
+                (1, self.ws.streams.ptr() + ((m - 1) * 4 * d * 2) as u64)
+            };
             let mut ha = Glm5MhcHeadArgs {
-                streams: last_streams,
+                streams: head_streams,
                 norm_w: self.weights.final_norm.ptr(),
                 out: self.ws.head_in.ptr(),
-                num_tokens: 1,
+                num_tokens: head_rows as i32,
                 dim: d as i32,
                 eps: self.cfg.rms_norm_eps,
                 _pad: 0,
@@ -1137,24 +1418,43 @@ impl Glm5Runner {
             unsafe {
                 self.kernels.launch(
                     "glm5_mhc_head_mean_rmsnorm",
-                    &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream),
+                    &LaunchConfig::new([head_rows as u32, 1, 1], [256, 1, 1], &self.stream),
                     &mut ha,
                 )?;
             }
-            self.launch_linear(&self.weights.lm_head, self.ws.head_in.ptr(), self.ws.logits.ptr(), 1, 1)?;
-            let mut am = Glm5ArgmaxArgs {
-                logits: self.ws.logits.ptr(),
-                out_val: self.ws.d_argmax_val.ptr(),
-                out_idx: self.ws.d_argmax_idx.ptr(),
-                vocab_local: self.weights.vocab_local as i32,
-                vocab_start: self.weights.vocab_start as i32,
-            };
-            unsafe {
-                self.kernels.launch(
-                    "glm5_argmax_f32",
-                    &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream),
-                    &mut am,
-                )?;
+            self.launch_linear(&self.weights.lm_head, self.ws.head_in.ptr(), self.ws.logits.ptr(), head_rows, 1)?;
+            if head_rows == 1 {
+                let mut am = Glm5ArgmaxArgs {
+                    logits: self.ws.logits.ptr(),
+                    out_val: self.ws.d_argmax_val.ptr(),
+                    out_idx: self.ws.d_argmax_idx.ptr(),
+                    vocab_local: self.weights.vocab_local as i32,
+                    vocab_start: self.weights.vocab_start as i32,
+                };
+                unsafe {
+                    self.kernels.launch(
+                        "glm5_argmax_f32",
+                        &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream),
+                        &mut am,
+                    )?;
+                }
+            } else {
+                let mut amb = Glm5ArgmaxBatchArgs {
+                    logits: self.ws.logits.ptr(),
+                    out_vals: self.ws.d_argmax_val.ptr(),
+                    out_idxs: self.ws.d_argmax_idx.ptr(),
+                    num_rows: head_rows as i32,
+                    vocab_local: self.weights.vocab_local as i32,
+                    vocab_start: self.weights.vocab_start as i32,
+                    _pad: 0,
+                };
+                unsafe {
+                    self.kernels.launch(
+                        "glm5_argmax_batch_f32",
+                        &LaunchConfig::new([head_rows as u32, 1, 1], [256, 1, 1], &self.stream),
+                        &mut amb,
+                    )?;
+                }
             }
             if prof { let _ = self.stream.synchronize(); t_head += th0.elapsed().as_secs_f64(); }
         }
@@ -1201,6 +1501,15 @@ impl Glm5Runner {
         self.pos = n;
         self.hist = snap.tokens.clone();
         self.last_prefix_hit = n;
+        if let Some(ref mut df) = self.dflash2 {
+            // If the draft ring has not wrapped past the saved prefix, keep DFlash-2 synced!
+            if df.prefix_df_pos == Some(n) && df.df_pos >= n && (df.df_pos - n) < df.df2.cfg.sliding_window {
+                df.df_pos = n;
+            } else {
+                df.df2.reset(&self.stream)?;
+                df.df_pos = 0;
+            }
+        }
         Ok(n)
     }
 
@@ -1232,6 +1541,11 @@ impl Glm5Runner {
             tokens: self.hist.clone(),
             layers,
         });
+        if let Some(ref mut df) = self.dflash2 {
+            if df.df_pos == self.pos {
+                df.prefix_df_pos = Some(self.pos);
+            }
+        }
         Ok(())
     }
 
@@ -1246,7 +1560,15 @@ impl Glm5Runner {
             let m = (prefix.len() - off).min(self.chunk_size);
             let i32s: Vec<i32> = prefix[off..off + m].iter().map(|&t| t as i32).collect();
             self.ws.d_tok_in.write(0, bytemuck::cast_slice(&i32s))?;
-            self.forward_chunk_impl(self.ws.d_tok_in.ptr(), m, self.pos, false, false)?;
+            let p0 = self.pos;
+            self.forward_chunk_impl(self.ws.d_tok_in.ptr(), m, p0, false, LogitsMode::None, false)?;
+            if let Some(ref mut df) = self.dflash2 {
+                if df.df_pos == p0 {
+                    df.df2.commit_ctx_async(&self.stream, &self.kernels, df.taps.ptr(), m, p0, 0, 0, None)?;
+                    df.df2.note_tokens_async(&self.stream, &self.kernels, &df.dummy_lm_head, &prefix[off..off + m])?;
+                    df.df_pos = p0 + m;
+                }
+            }
             self.pos += m;
             self.hist.extend_from_slice(&prefix[off..off + m]);
             off += m;
@@ -1266,7 +1588,22 @@ impl Glm5Runner {
             let is_last = off + m == ids.len();
             let i32s: Vec<i32> = ids[off..off + m].iter().map(|&t| t as i32).collect();
             self.ws.d_tok_in.write(0, bytemuck::cast_slice(&i32s))?;
-            self.forward_chunk_impl(self.ws.d_tok_in.ptr(), m, self.pos, false, is_last)?;
+            let p0 = self.pos;
+            self.forward_chunk_impl(
+                self.ws.d_tok_in.ptr(),
+                m,
+                p0,
+                false,
+                if is_last { LogitsMode::Last } else { LogitsMode::None },
+                false,
+            )?;
+            if let Some(ref mut df) = self.dflash2 {
+                if df.df_pos == p0 {
+                    df.df2.commit_ctx_async(&self.stream, &self.kernels, df.taps.ptr(), m, p0, 0, 0, None)?;
+                    df.df2.note_tokens_async(&self.stream, &self.kernels, &df.dummy_lm_head, &ids[off..off + m])?;
+                    df.df_pos = p0 + m;
+                }
+            }
             self.pos += m;
             self.hist.extend_from_slice(&ids[off..off + m]);
             off += m;
@@ -1305,19 +1642,100 @@ impl Glm5Runner {
         if !self.no_graph {
             if self.decode_graph.is_none() {
                 let cap = Graph::begin_capture_relaxed(&self.stream)?;
-                let cap_res = self.forward_chunk_impl(self.ws.d_tok_in.ptr(), 1, 0, true, true);
+                let cap_res = self.forward_chunk_impl(self.ws.d_tok_in.ptr(), 1, 0, true, LogitsMode::Last, false);
                 let g = cap.end()?;
                 cap_res?;
                 self.decode_graph = Some(g.instantiate(0)?);
             }
             self.decode_graph.as_ref().unwrap().launch(&self.stream)?;
         } else {
-            self.forward_chunk_impl(self.ws.d_tok_in.ptr(), 1, self.pos, false, true)?;
+            self.forward_chunk_impl(self.ws.d_tok_in.ptr(), 1, self.pos, false, LogitsMode::Last, false)?;
         }
         self.stream.synchronize()?;
         self.pos += 1;
         self.hist.push(tok);
         self.read_local_argmax()
+    }
+
+    pub fn dflash_ready(&self) -> bool {
+        self.dflash2.as_ref().is_some_and(|df| df.df_pos == self.pos)
+    }
+
+    pub fn propose_block8(&mut self, anchor: u32) -> Result<[u32; 8]> {
+        let df = self.dflash2.as_mut().ok_or_else(|| anyhow!("DFlash-2 not attached"))?;
+        let p_i32 = [df.df_pos as i32];
+        let a_i32 = [anchor as i32];
+        df.d_pos.write(0, bytemuck::cast_slice(&p_i32))?;
+        df.d_anchor.write(0, bytemuck::cast_slice(&a_i32))?;
+        df.df2.propose_block8_async(
+            &self.stream,
+            &self.kernels,
+            self.weights.embed_tokens.ptr(),
+            &df.dummy_lm_head,
+            df.d_pos.ptr(),
+            df.d_anchor.ptr(),
+            df.d_draft.ptr(),
+        )?;
+        self.stream.synchronize()?;
+        let mut raw = [0i32; 8];
+        df.d_draft.read(0, bytemuck::cast_slice_mut(&mut raw))?;
+        let mut out = [0u32; 8];
+        for i in 0..8 {
+            out[i] = raw[i] as u32;
+        }
+        out[0] = anchor;
+        Ok(out)
+    }
+
+    pub fn verify_block8_local(&mut self, block: &[u32; 8]) -> Result<[(f32, u32); 8]> {
+        ensure!(self.pos + 8 <= self.ctx_len, "context limit {} reached", self.ctx_len);
+        self.ensure_verify_snaps()?;
+        let i32s: [i32; 8] = std::array::from_fn(|i| block[i] as i32);
+        self.ws.d_tok_in.write(0, bytemuck::cast_slice(&i32s))?;
+        self.forward_chunk_impl(self.ws.d_tok_in.ptr(), 8, self.pos, false, LogitsMode::All, true)?;
+        self.stream.synchronize()?;
+        let mut vals = [0.0f32; 8];
+        let mut idxs = [0i32; 8];
+        self.ws.d_argmax_val.read(0, bytemuck::cast_slice_mut(&mut vals))?;
+        self.ws.d_argmax_idx.read(0, bytemuck::cast_slice_mut(&mut idxs))?;
+        Ok(std::array::from_fn(|i| (vals[i], idxs[i] as u32)))
+    }
+
+    pub fn commit_verify_local(&mut self, n_accept: usize, accepted_toks: &[u32]) -> Result<()> {
+        ensure!((1..=8).contains(&n_accept) && accepted_toks.len() == n_accept);
+        if n_accept < 8 {
+            let slot = n_accept - 1;
+            let snaps = self.verify_snaps.as_ref().ok_or_else(|| anyhow!("missing verify_snaps"))?;
+            for (st, sp) in self.states.iter().zip(snaps.iter()) {
+                match (st, sp) {
+                    (LayerStateGpu::Kda(k), VerifyLayerSnap::Kda { conv_snap, state_snap }) => {
+                        let c_len = k.conv_state.len();
+                        let s_len = k.state.len();
+                        copy_dtod_async(k.conv_state.ptr(), conv_snap.ptr() + (slot * c_len) as u64, c_len, &self.stream)?;
+                        copy_dtod_async(k.state.ptr(), state_snap.ptr() + (slot * s_len) as u64, s_len, &self.stream)?;
+                    }
+                    (LayerStateGpu::Dsa(d), VerifyLayerSnap::Dsa { tail_k_snap, tail_g_snap }) => {
+                        let tk_len = d.tail_k.len();
+                        let tg_len = d.tail_g.len();
+                        copy_dtod_async(d.tail_k.ptr(), tail_k_snap.ptr() + (slot * tk_len) as u64, tk_len, &self.stream)?;
+                        copy_dtod_async(d.tail_g.ptr(), tail_g_snap.ptr() + (slot * tg_len) as u64, tg_len, &self.stream)?;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        let p0 = self.pos;
+        if let Some(ref mut df) = self.dflash2 {
+            if df.df_pos == p0 {
+                df.df2.commit_ctx_async(&self.stream, &self.kernels, df.taps.ptr(), n_accept, p0, 0, 0, None)?;
+                df.df2.note_tokens_async(&self.stream, &self.kernels, &df.dummy_lm_head, accepted_toks)?;
+                df.df_pos = p0 + n_accept;
+            }
+        }
+        self.stream.synchronize()?;
+        self.pos += n_accept;
+        self.hist.extend_from_slice(accepted_toks);
+        Ok(())
     }
 
     pub fn step_decode(&mut self, tok: u32) -> Result<u32> {
@@ -1343,10 +1761,46 @@ impl Glm5Runner {
         if !sink(tok) {
             return Ok(stats);
         }
-        for _ in 1..max_new {
-            if self.pos >= self.ctx_len {
-                break;
+        let mut emitted = 1usize;
+        if sample.is_greedy() && self.dflash_ready() {
+            while emitted < max_new && self.pos + 8 <= self.ctx_len {
+                let draft = self.propose_block8(tok)?;
+                let preds = self.verify_block8_local(&draft)?;
+                let mut n_accept = 1usize;
+                while n_accept < 8 && draft[n_accept] == preds[n_accept - 1].1 {
+                    n_accept += 1;
+                }
+                let next_tok = preds[n_accept - 1].1;
+                self.commit_verify_local(n_accept, &draft[..n_accept])?;
+                stats.rounds += 1;
+                stats.accepted += n_accept.saturating_sub(1);
+                stats.drafted += 7;
+                let mut keep = true;
+                for k in 1..n_accept {
+                    if emitted >= max_new {
+                        keep = false;
+                        break;
+                    }
+                    emitted += 1;
+                    if !sink(draft[k]) {
+                        keep = false;
+                        break;
+                    }
+                }
+                if keep && emitted < max_new {
+                    emitted += 1;
+                    if !sink(next_tok) {
+                        keep = false;
+                    }
+                }
+                tok = next_tok;
+                if !keep {
+                    break;
+                }
             }
+            return Ok(stats);
+        }
+        while emitted < max_new && self.pos < self.ctx_len {
             let (_, greedy_tok) = self.step_decode_local(tok)?;
             tok = if sample.is_greedy() {
                 greedy_tok
@@ -1355,6 +1809,7 @@ impl Glm5Runner {
                 sample_logits_cpu(&l, &sample, self.pos)
             };
             stats.rounds += 1;
+            emitted += 1;
             if !sink(tok) {
                 break;
             }
@@ -1433,6 +1888,7 @@ enum Glm5WireCmd {
         prompt: Vec<u32>,
         max_new: usize,
         greedy: bool,
+        use_dflash: bool,
         epoch: u64,
     },
     Shutdown,
@@ -1930,10 +2386,13 @@ impl Glm5Tp2 {
             } => {
                 let epoch = next_epoch.fetch_add(1, Ordering::AcqRel);
                 let mut seq = epoch << 24;
+                // Check if DFlash-2 can run on this request (greedy + rank 0 has DFlash-2)
+                let want_dflash = greedy && self.rank0.has_dflash2();
                 self.send_remote(&Glm5WireCmd::Generate {
                     prompt: prompt.to_vec(),
                     max_new,
                     greedy,
+                    use_dflash: want_dflash,
                     epoch,
                 })?;
 
@@ -1955,34 +2414,96 @@ impl Glm5Tp2 {
                     l0.extend_from_slice(l1);
                     sample_logits_cpu(&l0, &sample, self.rank0.pos)
                 };
+                let use_dflash_now = want_dflash && self.rank0.dflash_ready();
                 let mut keep = sink(tok) && max_new > 1 && self.rank0.pos < self.rank0.ctx_len;
-                mailbox.send_bytes(seq, &pack_step_reply(tok, keep))?;
-                seq += 1;
-
-                let mut emitted = 1usize;
-                while keep && emitted < max_new && self.rank0.pos < self.rank0.ctx_len {
-                    let (v0, i0) = self.rank0.step_decode_local(tok)?;
-                    tok = if greedy {
-                        let raw = mailbox
-                            .recv_bytes(seq)
-                            .ok_or_else(|| anyhow!("RDMA mailbox closed during decode"))?;
+                if want_dflash {
+                    // Encode (use_dflash_now ? 1 : 0) in keep flag? Better: send 1-byte mode before loop!
+                    mailbox.send_bytes(seq, &[u8::from(use_dflash_now), u8::from(keep), 0, 0, 0, 0, 0, 0])?;
+                    seq += 1;
+                    if !use_dflash_now {
+                        mailbox.send_bytes(seq, &pack_step_reply(tok, keep))?;
                         seq += 1;
-                        let (v1, i1) = unpack_argmax(&raw)?;
-                        pick_best_argmax(v0, i0, v1, i1)
-                    } else {
-                        let mut full = self.rank0.read_local_logits()?;
-                        let raw = mailbox
-                            .recv_bytes(seq)
-                            .ok_or_else(|| anyhow!("RDMA mailbox closed during decode"))?;
-                        seq += 1;
-                        full.extend_from_slice(bytemuck::cast_slice(&raw));
-                        sample_logits_cpu(&full, &sample, self.rank0.pos)
-                    };
-                    stats.rounds += 1;
-                    emitted += 1;
-                    keep = sink(tok) && emitted < max_new && self.rank0.pos < self.rank0.ctx_len;
+                    }
+                } else {
                     mailbox.send_bytes(seq, &pack_step_reply(tok, keep))?;
                     seq += 1;
+                }
+
+                let mut emitted = 1usize;
+                if use_dflash_now {
+                    while keep && emitted < max_new && self.rank0.pos + 8 <= self.rank0.ctx_len {
+                        let draft = self.rank0.propose_block8(tok)?;
+                        mailbox.send_bytes(seq, &pack_draft8(&draft))?;
+                        seq += 1;
+
+                        let p0 = self.rank0.verify_block8_local(&draft)?;
+                        let raw = mailbox
+                            .recv_bytes(seq)
+                            .ok_or_else(|| anyhow!("RDMA mailbox closed during DFlash-2 verify"))?;
+                        seq += 1;
+                        let p1 = unpack_argmax8(&raw)?;
+                        let preds: [u32; 8] = std::array::from_fn(|k| {
+                            pick_best_argmax(p0[k].0, p0[k].1, p1[k].0, p1[k].1)
+                        });
+                        let mut n_accept = 1usize;
+                        while n_accept < 8 && draft[n_accept] == preds[n_accept - 1] {
+                            n_accept += 1;
+                        }
+                        let next_tok = preds[n_accept - 1];
+                        stats.rounds += 1;
+                        stats.accepted += n_accept.saturating_sub(1);
+                        stats.drafted += 7;
+
+                        for k in 1..n_accept {
+                            if emitted >= max_new {
+                                keep = false;
+                                break;
+                            }
+                            emitted += 1;
+                            if !sink(draft[k]) {
+                                keep = false;
+                                break;
+                            }
+                        }
+                        if keep && emitted < max_new {
+                            emitted += 1;
+                            if !sink(next_tok) {
+                                keep = false;
+                            }
+                        }
+                        if emitted >= max_new || self.rank0.pos + n_accept + 8 > self.rank0.ctx_len {
+                            keep = false;
+                        }
+                        mailbox.send_bytes(seq, &pack_step_reply(n_accept as u32, keep))?;
+                        seq += 1;
+                        self.rank0.commit_verify_local(n_accept, &draft[..n_accept])?;
+                        tok = next_tok;
+                    }
+                } else {
+                    while keep && emitted < max_new && self.rank0.pos < self.rank0.ctx_len {
+                        let (v0, i0) = self.rank0.step_decode_local(tok)?;
+                        tok = if greedy {
+                            let raw = mailbox
+                                .recv_bytes(seq)
+                                .ok_or_else(|| anyhow!("RDMA mailbox closed during decode"))?;
+                            seq += 1;
+                            let (v1, i1) = unpack_argmax(&raw)?;
+                            pick_best_argmax(v0, i0, v1, i1)
+                        } else {
+                            let mut full = self.rank0.read_local_logits()?;
+                            let raw = mailbox
+                                .recv_bytes(seq)
+                                .ok_or_else(|| anyhow!("RDMA mailbox closed during decode"))?;
+                            seq += 1;
+                            full.extend_from_slice(bytemuck::cast_slice(&raw));
+                            sample_logits_cpu(&full, &sample, self.rank0.pos)
+                        };
+                        stats.rounds += 1;
+                        emitted += 1;
+                        keep = sink(tok) && emitted < max_new && self.rank0.pos < self.rank0.ctx_len;
+                        mailbox.send_bytes(seq, &pack_step_reply(tok, keep))?;
+                        seq += 1;
+                    }
                 }
 
                 let a1 = self.recv_remote()?;
@@ -2027,6 +2548,43 @@ impl Drop for Glm5Tp2 {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+fn pack_argmax8(pairs: &[(f32, u32); 8]) -> [u8; 64] {
+    let mut b = [0u8; 64];
+    for (i, &(v, idx)) in pairs.iter().enumerate() {
+        b[i * 8..i * 8 + 4].copy_from_slice(&v.to_le_bytes());
+        b[i * 8 + 4..i * 8 + 8].copy_from_slice(&idx.to_le_bytes());
+    }
+    b
+}
+
+fn unpack_argmax8(b: &[u8]) -> Result<[(f32, u32); 8]> {
+    ensure!(b.len() == 64, "bad argmax8 payload len {}", b.len());
+    let mut out = [(0.0f32, 0u32); 8];
+    for i in 0..8 {
+        let v = f32::from_le_bytes(b[i * 8..i * 8 + 4].try_into().unwrap());
+        let idx = u32::from_le_bytes(b[i * 8 + 4..i * 8 + 8].try_into().unwrap());
+        out[i] = (v, idx);
+    }
+    Ok(out)
+}
+
+fn pack_draft8(block: &[u32; 8]) -> [u8; 32] {
+    let mut b = [0u8; 32];
+    for (i, &t) in block.iter().enumerate() {
+        b[i * 4..i * 4 + 4].copy_from_slice(&t.to_le_bytes());
+    }
+    b
+}
+
+fn unpack_draft8(b: &[u8]) -> Result<[u32; 8]> {
+    ensure!(b.len() == 32, "bad draft8 payload len {}", b.len());
+    let mut out = [0u32; 8];
+    for i in 0..8 {
+        out[i] = u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+    }
+    Ok(out)
 }
 
 fn pick_best_argmax(v0: f32, i0: u32, v1: f32, i1: u32) -> u32 {
@@ -2165,11 +2723,23 @@ impl Glm5Engine {
         }
     }
 
-    pub fn backend_summary(&self) -> String {
+    pub fn attach_dflash2(&mut self, draft_dir: &Path) -> Result<()> {
         match self {
-            Self::Single(_) => "cuda (glm5_next TP=1)".to_string(),
-            Self::Tp2(t) if t.is_cluster => "cuda (glm5_next TP=2 RDMA)".to_string(),
-            Self::Tp2(_) => "cuda (glm5_next TP=2)".to_string(),
+            Self::Single(r) => r.attach_dflash2(draft_dir),
+            Self::Tp2(t) => t.rank0.attach_dflash2(draft_dir),
+        }
+    }
+
+    pub fn backend_summary(&self) -> String {
+        let df = match self {
+            Self::Single(r) => r.has_dflash2(),
+            Self::Tp2(t) => t.rank0.has_dflash2(),
+        };
+        let suffix = if df { "+dflash2" } else { "" };
+        match self {
+            Self::Single(_) => format!("cuda (glm5_next TP=1{suffix})"),
+            Self::Tp2(t) if t.is_cluster => format!("cuda (glm5_next TP=2 RDMA{suffix})"),
+            Self::Tp2(_) => format!("cuda (glm5_next TP=2{suffix})"),
         }
     }
 
@@ -2298,6 +2868,7 @@ pub fn run_glm5_worker(
                 prompt,
                 max_new,
                 greedy,
+                use_dflash,
                 epoch,
             } => {
                 let res: Result<()> = (|| {
@@ -2314,29 +2885,75 @@ pub fn run_glm5_worker(
                     }
                     seq += 1;
 
-                    let raw = mailbox
-                        .recv_bytes(seq)
-                        .ok_or_else(|| anyhow!("RDMA mailbox closed waiting for step reply"))?;
-                    seq += 1;
-                    let (mut tok, mut keep) = unpack_step_reply(&raw)?;
-                    let mut emitted = 1usize;
-                    while keep && emitted < max_new && r1.pos < r1.ctx_len {
-                        let (v, idx) = r1.step_decode_local(tok)?;
-                        if greedy {
-                            mailbox.send_bytes(seq, &pack_argmax(v, idx))?;
-                        } else {
-                            let l = r1.read_local_logits()?;
-                            mailbox.send_bytes(seq, bytemuck::cast_slice(&l))?;
-                        }
+                    let mut run_dflash = false;
+                    let mut keep;
+                    let mut tok = 0u32;
+                    if use_dflash {
+                        let hdr = mailbox
+                            .recv_bytes(seq)
+                            .ok_or_else(|| anyhow!("RDMA mailbox closed waiting for dflash mode"))?;
                         seq += 1;
+                        run_dflash = hdr.first().copied().unwrap_or(0) != 0;
+                        keep = hdr.get(1).copied().unwrap_or(0) != 0;
+                        if !run_dflash {
+                            let raw = mailbox
+                                .recv_bytes(seq)
+                                .ok_or_else(|| anyhow!("RDMA mailbox closed waiting for step reply"))?;
+                            seq += 1;
+                            let (t, k) = unpack_step_reply(&raw)?;
+                            tok = t;
+                            keep = k;
+                        }
+                    } else {
                         let raw = mailbox
                             .recv_bytes(seq)
-                            .ok_or_else(|| anyhow!("RDMA mailbox closed during decode"))?;
+                            .ok_or_else(|| anyhow!("RDMA mailbox closed waiting for step reply"))?;
                         seq += 1;
-                        let (nt, nk) = unpack_step_reply(&raw)?;
-                        tok = nt;
-                        keep = nk;
-                        emitted += 1;
+                        let (t, k) = unpack_step_reply(&raw)?;
+                        tok = t;
+                        keep = k;
+                    }
+
+                    let mut emitted = 1usize;
+                    if run_dflash {
+                        while keep && emitted < max_new && r1.pos + 8 <= r1.ctx_len {
+                            let raw_d = mailbox
+                                .recv_bytes(seq)
+                                .ok_or_else(|| anyhow!("RDMA mailbox closed waiting for draft8"))?;
+                            seq += 1;
+                            let draft = unpack_draft8(&raw_d)?;
+                            let p1 = r1.verify_block8_local(&draft)?;
+                            mailbox.send_bytes(seq, &pack_argmax8(&p1))?;
+                            seq += 1;
+                            let raw_c = mailbox
+                                .recv_bytes(seq)
+                                .ok_or_else(|| anyhow!("RDMA mailbox closed waiting for commit"))?;
+                            seq += 1;
+                            let (n_acc_u32, nk) = unpack_step_reply(&raw_c)?;
+                            let n_acc = n_acc_u32 as usize;
+                            r1.commit_verify_local(n_acc, &draft[..n_acc])?;
+                            keep = nk;
+                            emitted += n_acc;
+                        }
+                    } else {
+                        while keep && emitted < max_new && r1.pos < r1.ctx_len {
+                            let (v, idx) = r1.step_decode_local(tok)?;
+                            if greedy {
+                                mailbox.send_bytes(seq, &pack_argmax(v, idx))?;
+                            } else {
+                                let l = r1.read_local_logits()?;
+                                mailbox.send_bytes(seq, bytemuck::cast_slice(&l))?;
+                            }
+                            seq += 1;
+                            let raw = mailbox
+                                .recv_bytes(seq)
+                                .ok_or_else(|| anyhow!("RDMA mailbox closed during decode"))?;
+                            seq += 1;
+                            let (nt, nk) = unpack_step_reply(&raw)?;
+                            tok = nt;
+                            keep = nk;
+                            emitted += 1;
+                        }
                     }
                     Ok(())
                 })();
