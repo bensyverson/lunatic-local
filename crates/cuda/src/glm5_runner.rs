@@ -152,9 +152,7 @@ struct Glm5Workspace {
     x_ds: DeviceBuffer,       // Q8_1_16 scales
     splitk: DeviceBuffer,     // split-K / W4A4 scratch
     // KDA scratch
-    kda_q_bf16: DeviceBuffer,
-    kda_k_bf16: DeviceBuffer,
-    kda_v_bf16: DeviceBuffer,
+    kda_qkv_bf16: DeviceBuffer,
     kda_q_f32: DeviceBuffer,
     kda_k_f32: DeviceBuffer,
     kda_v_f32: DeviceBuffer,
@@ -194,8 +192,8 @@ struct Glm5Workspace {
     moe_tidx: DeviceBuffer,
     moe_tw: DeviceBuffer,
     moe_mid: DeviceBuffer,
-    moe_shared_g: DeviceBuffer,
-    moe_shared_u: DeviceBuffer,
+    moe_shared_gu: DeviceBuffer,
+    moe_shared_mid: DeviceBuffer,
     moe_shared_out: DeviceBuffer,
     moe_sorted_pairs: DeviceBuffer,
     moe_tile_exp: DeviceBuffer,
@@ -314,9 +312,7 @@ impl Glm5Runner {
             x_q8: DeviceBuffer::alloc(&ctx, eff_chunk * max_k)?,
             x_ds: DeviceBuffer::alloc(&ctx, eff_chunk * (max_k.div_ceil(16)) * 4)?,
             splitk: DeviceBuffer::alloc(&ctx, (eff_chunk * max_k * 4).max(32 * 1024 * 1024))?,
-            kda_q_bf16: DeviceBuffer::alloc(&ctx, eff_chunk * qkv_loc * 2)?,
-            kda_k_bf16: DeviceBuffer::alloc(&ctx, eff_chunk * qkv_loc * 2)?,
-            kda_v_bf16: DeviceBuffer::alloc(&ctx, eff_chunk * qkv_loc * 2)?,
+            kda_qkv_bf16: DeviceBuffer::alloc(&ctx, eff_chunk * 3 * qkv_loc * 2)?,
             kda_q_f32: DeviceBuffer::alloc(&ctx, eff_chunk * qkv_loc * 4)?,
             kda_k_f32: DeviceBuffer::alloc(&ctx, eff_chunk * qkv_loc * 4)?,
             kda_v_f32: DeviceBuffer::alloc(&ctx, eff_chunk * qkv_loc * 4)?,
@@ -354,8 +350,8 @@ impl Glm5Runner {
             moe_tidx: DeviceBuffer::alloc(&ctx, eff_chunk * cfg.num_experts_per_tok * 4)?,
             moe_tw: DeviceBuffer::alloc(&ctx, eff_chunk * cfg.num_experts_per_tok * 4)?,
             moe_mid: DeviceBuffer::alloc(&ctx, eff_chunk * cfg.num_experts_per_tok * moe_inter_loc * 2)?,
-            moe_shared_g: DeviceBuffer::alloc(&ctx, eff_chunk * shared_inter_loc * 2)?,
-            moe_shared_u: DeviceBuffer::alloc(&ctx, eff_chunk * shared_inter_loc * 2)?,
+            moe_shared_gu: DeviceBuffer::alloc(&ctx, eff_chunk * 2 * shared_inter_loc * 2)?,
+            moe_shared_mid: DeviceBuffer::alloc(&ctx, eff_chunk * shared_inter_loc * 2)?,
             moe_shared_out: DeviceBuffer::alloc(&ctx, eff_chunk * d * 2)?,
             moe_sorted_pairs: DeviceBuffer::alloc(&ctx, eff_chunk * cfg.num_experts_per_tok * 4)?,
             moe_tile_exp: DeviceBuffer::alloc(&ctx, max_moe_tiles * 4)?,
@@ -826,9 +822,7 @@ impl Glm5Runner {
                 (Glm5MixerGpu::Kda(kda), LayerStateGpu::Kda(kst)) => {
                     let tp0 = mark();
                     let qkv_loc = kda.n_heads_local * kda.head_dim;
-                    self.launch_linear_preq(&kda.q_proj, self.ws.normed.ptr(), self.ws.kda_q_bf16.ptr(), m, 0)?;
-                    self.launch_linear_preq(&kda.k_proj, self.ws.normed.ptr(), self.ws.kda_k_bf16.ptr(), m, 0)?;
-                    self.launch_linear_preq(&kda.v_proj, self.ws.normed.ptr(), self.ws.kda_v_bf16.ptr(), m, 0)?;
+                    self.launch_linear_preq(&kda.qkv_proj, self.ws.normed.ptr(), self.ws.kda_qkv_bf16.ptr(), m, 0)?;
                     if prof { let _ = self.stream.synchronize(); t_kda_proj += tp0.elapsed().as_secs_f64(); }
                     let tc0 = mark();
 
@@ -839,9 +833,9 @@ impl Glm5Runner {
                             unreachable!("KDA snap kind mismatch");
                         };
                         let mut ca = Glm5KdaConvSnapArgs {
-                            q_in: self.ws.kda_q_bf16.ptr(),
-                            k_in: self.ws.kda_k_bf16.ptr(),
-                            v_in: self.ws.kda_v_bf16.ptr(),
+                            q_in: self.ws.kda_qkv_bf16.ptr(),
+                            k_in: 0,
+                            v_in: 0,
                             conv_w: kda.conv_w.ptr(),
                             conv_state: kst.conv_state.ptr(),
                             snap_conv_out: conv_snap.ptr(),
@@ -860,9 +854,9 @@ impl Glm5Runner {
                         }
                     } else {
                         let mut ca = Glm5KdaConvArgs {
-                            q_in: self.ws.kda_q_bf16.ptr(),
-                            k_in: self.ws.kda_k_bf16.ptr(),
-                            v_in: self.ws.kda_v_bf16.ptr(),
+                            q_in: self.ws.kda_qkv_bf16.ptr(),
+                            k_in: 0,
+                            v_in: 0,
                             conv_w: kda.conv_w.ptr(),
                             conv_state: kst.conv_state.ptr(),
                             q_out: self.ws.kda_q_f32.ptr(),
@@ -1384,26 +1378,26 @@ impl Glm5Runner {
                     if prof { let _ = self.stream.synchronize(); t_dense += tdf.elapsed().as_secs_f64(); }
                 }
                 Glm5FfnGpu::MoE(moe) => {
-                    // Shared expert (reuses pre-quantized ws.normed -> x_q8!)
+                    // Shared expert (fused gate+up -> clamped SwiGLU -> down)
                     let tsh = mark();
-                    let sh_inter = moe.shared_gate.rows;
-                    self.launch_linear_preq(&moe.shared_gate, self.ws.normed.ptr(), self.ws.moe_shared_g.ptr(), m, 0)?;
-                    self.launch_linear_preq(&moe.shared_up, self.ws.normed.ptr(), self.ws.moe_shared_u.ptr(), m, 0)?;
-                    let mut sswa = Glm5ClampedSwigluArgs {
-                        gate: self.ws.moe_shared_g.ptr(),
-                        up: self.ws.moe_shared_u.ptr(),
-                        out: self.ws.moe_shared_g.ptr(), // in-place
-                        n_elems: (m * sh_inter) as i32,
+                    let sh_inter = moe.shared_gu.rows / 2;
+                    self.launch_linear_preq(&moe.shared_gu, self.ws.normed.ptr(), self.ws.moe_shared_gu.ptr(), m, 0)?;
+                    let mut sswa = Glm5ClampedSwigluFusedArgs {
+                        gu: self.ws.moe_shared_gu.ptr(),
+                        out: self.ws.moe_shared_mid.ptr(),
+                        num_tokens: m as i32,
+                        inter: sh_inter as i32,
                         limit: self.cfg.swiglu_limit,
+                        _pad: 0,
                     };
                     unsafe {
                         self.kernels.launch(
-                            "glm5_clamped_swiglu",
+                            "glm5_clamped_swiglu_fused",
                             &LaunchConfig::new([((m * sh_inter) as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream),
                             &mut sswa,
                         )?;
                     }
-                    self.launch_linear(&moe.shared_down, self.ws.moe_shared_g.ptr(), self.ws.moe_shared_out.ptr(), m, 0)?;
+                    self.launch_linear(&moe.shared_down, self.ws.moe_shared_mid.ptr(), self.ws.moe_shared_out.ptr(), m, 0)?;
                     if prof { let _ = self.stream.synchronize(); t_moe_sh += tsh.elapsed().as_secs_f64(); }
 
                     // Router logits (BF16 GEMM -> FP32) + top-k sigmoid routing

@@ -527,6 +527,16 @@ struct Glm5VitAttnArgs {
 };
 static_assert(sizeof(Glm5VitAttnArgs) == 48, "Glm5VitAttnArgs layout");
 
+struct Glm5ClampedSwigluFusedArgs {
+    const bf16_t* gu;      // [num_tokens, 2 * inter]
+    bf16_t* out;           // [num_tokens, inter]
+    int32_t num_tokens;
+    int32_t inter;
+    float limit;
+    int32_t _pad;
+};
+static_assert(sizeof(Glm5ClampedSwigluFusedArgs) == 32, "Glm5ClampedSwigluFusedArgs layout");
+
 struct Glm5VitGeluArgs {
     bf16_t* x;
     int32_t n_elems;
@@ -787,7 +797,10 @@ extern "C" __global__ void glm5_kda_conv_silu(Glm5KdaConvArgs a) {
 
     int part = ch / a.qkv_local;
     int c = ch - part * a.qkv_local;
-    const bf16_t* src = (part == 0) ? a.q_in : ((part == 1) ? a.k_in : a.v_in);
+    bool fused = (a.k_in == nullptr);
+    const bf16_t* src = fused ? a.q_in : ((part == 0) ? a.q_in : ((part == 1) ? a.k_in : a.v_in));
+    size_t row_stride = fused ? (size_t)total_ch : (size_t)a.qkv_local;
+    size_t col_off = fused ? (size_t)ch : (size_t)c;
     float* dst = (part == 0) ? a.q_out : ((part == 1) ? a.k_out : a.v_out);
 
     const float* w = a.conv_w + (size_t)ch * 4;
@@ -796,7 +809,7 @@ extern "C" __global__ void glm5_kda_conv_silu(Glm5KdaConvArgs a) {
     float s0 = st[0], s1 = st[1], s2 = st[2];
 
     for (int tok = 0; tok < a.num_tokens; ++tok) {
-        float x = bf16_to_f32(src[(size_t)tok * a.qkv_local + c]);
+        float x = bf16_to_f32(src[(size_t)tok * row_stride + col_off]);
         float acc = s0 * w0 + s1 * w1 + s2 * w2 + x * w3;
         s0 = s1;
         s1 = s2;
@@ -2195,7 +2208,10 @@ extern "C" __global__ void glm5_kda_conv_silu_snap(Glm5KdaConvSnapArgs a) {
 
     int part = ch / a.qkv_local;
     int c = ch - part * a.qkv_local;
-    const bf16_t* src = (part == 0) ? a.q_in : ((part == 1) ? a.k_in : a.v_in);
+    bool fused = (a.k_in == nullptr);
+    const bf16_t* src = fused ? a.q_in : ((part == 0) ? a.q_in : ((part == 1) ? a.k_in : a.v_in));
+    size_t row_stride = fused ? (size_t)total_ch : (size_t)a.qkv_local;
+    size_t col_off = fused ? (size_t)ch : (size_t)c;
     float* dst = (part == 0) ? a.q_out : ((part == 1) ? a.k_out : a.v_out);
 
     const float* w = a.conv_w + (size_t)ch * 4;
@@ -2205,7 +2221,7 @@ extern "C" __global__ void glm5_kda_conv_silu_snap(Glm5KdaConvSnapArgs a) {
     size_t snap_stride = (size_t)total_ch * 3;
 
     for (int tok = 0; tok < a.num_tokens; ++tok) {
-        float x = bf16_to_f32(src[(size_t)tok * a.qkv_local + c]);
+        float x = bf16_to_f32(src[(size_t)tok * row_stride + col_off]);
         float acc = s0 * w0 + s1 * w1 + s2 * w2 + x * w3;
         s0 = s1;
         s1 = s2;
@@ -2748,35 +2764,78 @@ extern "C" __global__ void glm5_vit_qk_norm_rope_2d(Glm5VitQkRopeArgs a) {
     a.v_out[dst_off] = f32_to_bf16(vv);
 }
 
+extern "C" __global__ void glm5_clamped_swiglu_fused(Glm5ClampedSwigluFusedArgs a) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = a.num_tokens * a.inter;
+    if (i >= total) return;
+    int tok = i / a.inter;
+    int col = i - tok * a.inter;
+    const bf16_t* row = a.gu + (size_t)tok * (2 * a.inter);
+    float g = bf16_to_f32(row[col]);
+    float u = bf16_to_f32(row[a.inter + col]);
+    if (g > a.limit) g = a.limit;
+    if (u > a.limit) u = a.limit;
+    if (u < -a.limit) u = -a.limit;
+    a.out[i] = f32_to_bf16((g * glm5_sigmoid(g)) * u);
+}
+
 extern "C" __global__ void glm5_vit_bidir_attn(Glm5VitAttnArgs a) {
-    // Grid: (n_patches, n_heads, 1), Block: 64 (1 thread per head_dim elem, hd == 64)
-    int q_pos = blockIdx.x;
+    // Grid: (ceil(n_patches / 4), n_heads, 1), Block: 64 (4 queries share each K/V load!)
+    int q0 = blockIdx.x * 4;
     int h = blockIdx.y;
     int j = threadIdx.x;
     int hd = a.head_dim;
-    if (q_pos >= a.n_patches || h >= a.n_heads || j >= hd) return;
+    if (q0 >= a.n_patches || h >= a.n_heads || j >= hd) return;
+    int cnt = a.n_patches - q0;
+    if (cnt > 4) cnt = 4;
 
-    __shared__ float smem[32];
+    int lane = j & 31;
+    int warp = j >> 5;
+    __shared__ float s_wdot[2][4]; // [warp][q]
     size_t stride = (size_t)a.n_heads * hd;
-    float qv = bf16_to_f32(a.q[(size_t)q_pos * stride + (size_t)h * hd + j]);
 
-    float m_run = -1e30f;
-    float l_run = 0.0f;
-    float acc = 0.0f;
+    float qv[4] = {0.f, 0.f, 0.f, 0.f};
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    float m_run[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    float l_run[4] = {0.f, 0.f, 0.f, 0.f};
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        if (t < cnt) {
+            qv[t] = bf16_to_f32(a.q[(size_t)(q0 + t) * stride + (size_t)h * hd + j]);
+        }
+    }
+
     for (int k_pos = 0; k_pos < a.n_patches; ++k_pos) {
         size_t koff = (size_t)k_pos * stride + (size_t)h * hd + j;
         float kv = bf16_to_f32(a.k[koff]);
         float vv = bf16_to_f32(a.v[koff]);
-        float score = glm5_block_sum(qv * kv, smem) * a.scale;
-        float m_new = fmaxf(m_run, score);
-        float alpha = expf(m_run - m_new);
-        float p = expf(score - m_new);
-        l_run = l_run * alpha + p;
-        m_run = m_new;
-        acc = fmaf(p, vv, acc * alpha);
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            float d = glm5_warp_sum(qv[t] * kv);
+            if (lane == 0) s_wdot[warp][t] = d;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            if (t < cnt) {
+                float score = (s_wdot[0][t] + s_wdot[1][t]) * a.scale;
+                float m_new = fmaxf(m_run[t], score);
+                float alpha = expf(m_run[t] - m_new);
+                float p = expf(score - m_new);
+                l_run[t] = l_run[t] * alpha + p;
+                m_run[t] = m_new;
+                acc[t] = fmaf(p, vv, acc[t] * alpha);
+            }
+        }
+        __syncthreads();
     }
-    float inv_l = (l_run > 0.f) ? (1.0f / l_run) : 0.f;
-    a.out[(size_t)q_pos * stride + (size_t)h * hd + j] = f32_to_bf16(acc * inv_l);
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        if (t < cnt) {
+            float inv_l = (l_run[t] > 0.f) ? (1.0f / l_run[t]) : 0.f;
+            a.out[(size_t)(q0 + t) * stride + (size_t)h * hd + j] = f32_to_bf16(acc[t] * inv_l);
+        }
+    }
 }
 
 extern "C" __global__ void glm5_vit_gelu_bf16(Glm5VitGeluArgs a) {

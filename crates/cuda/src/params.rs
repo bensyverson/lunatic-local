@@ -4163,6 +4163,18 @@ const _: () = assert!(std::mem::size_of::<Glm5VitAttnArgs>() == 48);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5ClampedSwigluFusedArgs {
+    pub gu: DPtr,
+    pub out: DPtr,
+    pub num_tokens: i32,
+    pub inter: i32,
+    pub limit: f32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5ClampedSwigluFusedArgs>() == 32);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Glm5VitGeluArgs {
     pub x: DPtr,
     pub n_elems: i32,
@@ -4196,6 +4208,7 @@ impl_kargs!(
     Glm5VitBiasResArgs,
     Glm5VitQkRopeArgs,
     Glm5VitAttnArgs,
+    Glm5ClampedSwigluFusedArgs,
     Glm5VitGeluArgs,
     Glm5MhcPrepArgs,
     Glm5MhcCombineArgs,

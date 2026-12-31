@@ -112,6 +112,16 @@ pub struct Glm5VisionCuda {
     merger_gate: QscLinear,
     merger_up: QscLinear,
     merger_down: QscLinear,
+    cache: std::sync::Mutex<std::collections::VecDeque<(u64, usize, Vec<u8>, usize)>>,
+}
+
+fn fnv1a_bytes(b: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &x in b {
+        h ^= x as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 fn read_bf16_vec(st: &Safetensors, name: &str) -> Result<Vec<u8>> {
@@ -254,6 +264,7 @@ impl Glm5VisionCuda {
             merger_gate,
             merger_up,
             merger_down,
+            cache: std::sync::Mutex::new(std::collections::VecDeque::with_capacity(8)),
         })
     }
 
@@ -340,6 +351,12 @@ impl Glm5VisionCuda {
         stream: &Stream,
         img_bytes: &[u8],
     ) -> Result<(Vec<u8>, usize)> {
+        let key = fnv1a_bytes(img_bytes);
+        if let Ok(c) = self.cache.lock() {
+            if let Some((_, _, emb, nt)) = c.iter().find(|(h, len, _, _)| *h == key && *len == img_bytes.len()) {
+                return Ok((emb.clone(), *nt));
+            }
+        }
         let (patches_b, cos_f, sin_f, n_patches, n_merged) = self.preprocess(img_bytes)?;
         let h = self.cfg.hidden_size;
         let inter = self.cfg.intermediate_size;
@@ -454,7 +471,7 @@ impl Glm5VisionCuda {
             unsafe {
                 kernels.launch(
                     "glm5_vit_bidir_attn",
-                    &LaunchConfig::new([n_patches as u32, self.cfg.num_heads as u32, 1], [self.cfg.head_dim as u32, 1, 1], stream),
+                    &LaunchConfig::new([(n_patches as u32).div_ceil(4), self.cfg.num_heads as u32, 1], [self.cfg.head_dim as u32, 1, 1], stream),
                     &mut aa,
                 )?;
             }
@@ -570,6 +587,12 @@ impl Glm5VisionCuda {
 
         let mut out_bytes = vec![0u8; n_merged * out_h * 2];
         d_out.read(0, &mut out_bytes)?;
+        if let Ok(mut c) = self.cache.lock() {
+            if c.len() >= 8 {
+                c.pop_front();
+            }
+            c.push_back((key, img_bytes.len(), out_bytes.clone(), n_merged));
+        }
         Ok((out_bytes, n_merged))
     }
 }
