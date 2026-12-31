@@ -658,7 +658,7 @@ fn inspect_model(id: &str, model: &Model) -> Result<Facts> {
         "muse-glimmer" => Ok(Facts::Text(TextFacts {
             dialect: serve::ModelDialect::Glimmer,
             is_qwen4: false,
-            supports_tools: false,
+            supports_tools: true,
             trained_ctx: meta.get_u32("muse-glimmer.context_length").unwrap_or(1_048_576),
         })),
         "hunyuan-dense" => Ok(Facts::Text(TextFacts {

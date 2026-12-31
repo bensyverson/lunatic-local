@@ -118,6 +118,15 @@ from Splash 1.9.3 (Apache-2.0). Source files:
   runtime/metal/kernels/decode/sampling.metal
   runtime/model/Runtime.cpp
 
+crates/serve/src/glimmer_chat.rs adapts incremental ATEM XML tool-call parsing,
+parameter-end lookahead (`value_ends`), XML attribute escaping, recipient/invoke
+namespace reconciliation, malformed history fallback, and schema-aware parameter
+coercion patterns from Splash 1.9.3 (Apache-2.0). Source files:
+  server/chat_format.py
+  server/output.py
+  server/tool_schema.py
+  server/chat_messages.py
+
 --------------------------------------------------------------------------------
 llama.cpp / ggml (https://github.com/ggml-org/llama.cpp)
 
