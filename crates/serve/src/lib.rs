@@ -11,6 +11,7 @@ use tokenizer::Tokenizer;
 pub mod decisions;
 pub mod dory2_chat;
 pub mod glimmer_chat;
+pub mod glm5_chat;
 pub mod http;
 pub mod inkling_chat;
 #[cfg(all(feature = "vulkan", target_os = "macos"))]
@@ -139,6 +140,7 @@ pub enum CudaGraph {
     Qwen4Hf(Box<cuda::Qwen4Cuda>),
     Qwen4HfTp2(Box<cuda::engine::Tp2Qwen4Hf>),
     NemoChonk(Box<cuda::NemoChonkEngine>),
+    Glm5(Box<cuda::Glm5Engine>),
     Glimmer(Box<cuda::GlimmerCuda>),
     NemotronH {
         runner: Box<cuda::NemotronHRunner>,
@@ -158,6 +160,7 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.reset(),
             Self::Qwen4HfTp2(r) => r.reset(),
             Self::NemoChonk(r) => r.reset(),
+            Self::Glm5(r) => r.reset(),
             Self::Glimmer(r) => r.reset(),
             Self::NemotronH { runner, .. } => runner.reset(),
             Self::NemotronDecision(_) => Ok(()),
@@ -199,6 +202,7 @@ impl CudaGraph {
             Self::Engine(r) => r.shutdown_cluster(),
             Self::Qwen4HfTp2(r) => r.shutdown_cluster(),
             Self::NemoChonk(r) => r.shutdown_cluster(),
+            Self::Glm5(r) => r.shutdown_cluster(),
             Self::Glimmer(r) => r.shutdown_cluster(),
             Self::NemotronH { runner, .. } => runner.shutdown_cluster(),
             Self::Neutrino(r) => r.shutdown_cluster(),
@@ -211,6 +215,7 @@ impl CudaGraph {
             Self::Qwen4Hf(_) => "Qwen4 HF",
             Self::Qwen4HfTp2(_) => "Qwen4 HF TP=2",
             Self::NemoChonk(_) => "NemoChonk",
+            Self::Glm5(_) => "GLM-5.3-Flash",
             Self::Glimmer(_) => "Glimmer",
             Self::NemotronH { .. } => "Nemotron-H",
             Self::NemotronDecision(_) => "Nemotron Decision",
@@ -225,6 +230,7 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.reset_seq_slot(slot),
             Self::Qwen4HfTp2(r) => r.reset_seq_slot(slot),
             Self::NemoChonk(r) => r.reset_seq_slot(slot),
+            Self::Glm5(r) => r.reset(),
             Self::Glimmer(r) => r.reset_seq_slot(slot),
             Self::NemotronH { runner, .. } => runner.reset(),
             Self::NemotronDecision(_) => Ok(()),
@@ -239,6 +245,7 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.has_draft(),
             Self::Qwen4HfTp2(r) => r.has_draft(),
             Self::NemoChonk(r) => r.has_draft(),
+            Self::Glm5(r) => r.has_draft(),
             Self::Glimmer(r) => r.has_draft(),
             Self::NemotronH { runner, use_spec } => runner.has_mtp && *use_spec,
             Self::NemotronDecision(_) => false,
@@ -270,6 +277,7 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.kv_fp8(),
             Self::Qwen4HfTp2(r) => r.kv_fp8(),
             Self::NemoChonk(r) => r.kv_fp8(),
+            Self::Glm5(r) => r.kv_fp8(),
             Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => false,
         }
     }
@@ -304,6 +312,7 @@ impl CudaGraph {
                 )
             }
             Self::NemoChonk(r) => r.backend_summary(),
+            Self::Glm5(r) => r.backend_summary(),
             Self::Glimmer(r) => r.backend_summary(),
             Self::NemotronH { runner, .. } => runner.backend_summary(),
             Self::NemotronDecision(r) => r.backend_summary(),
@@ -318,6 +327,7 @@ impl CudaGraph {
             Self::Qwen4Hf(_)
             | Self::Qwen4HfTp2(_)
             | Self::NemoChonk(_)
+            | Self::Glm5(_)
             | Self::Glimmer(_)
             | Self::NemotronH { .. }
             | Self::NemotronDecision(_)
@@ -330,7 +340,7 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.is_qwen4(),
             Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => true,
-            Self::NemoChonk(_) | Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => false,
+            Self::NemoChonk(_) | Self::Glm5(_) | Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => false,
         }
     }
     pub fn is_flint(&self) -> bool {
@@ -339,6 +349,7 @@ impl CudaGraph {
             Self::Qwen4Hf(_)
             | Self::Qwen4HfTp2(_)
             | Self::NemoChonk(_)
+            | Self::Glm5(_)
             | Self::Glimmer(_)
             | Self::NemotronH { .. }
             | Self::NemotronDecision(_)
@@ -367,6 +378,7 @@ impl CudaGraph {
             // >1 slot would only route every batched wave into a failing Arm.
             Self::Qwen4HfTp2(_) => 1,
             Self::NemoChonk(r) => r.num_slots(),
+            Self::Glm5(r) => r.num_slots(),
             Self::Glimmer(r) => r.num_slots(),
             Self::NemotronH { .. } | Self::NemotronDecision(_) => 1,
             Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => 1,
@@ -378,6 +390,7 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.slot_ctx_cap(),
             Self::Qwen4HfTp2(r) => r.slot_ctx_cap(),
             Self::NemoChonk(r) => r.slot_ctx_cap(),
+            Self::Glm5(r) => r.slot_ctx_cap(),
             Self::Glimmer(r) => r.slot_ctx_cap(),
             Self::NemotronH { runner, .. } => runner.ctx_cap,
             Self::NemotronDecision(r) => r.cfg.ctx_len as usize,
@@ -392,6 +405,7 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.cfg.max_position_embeddings,
             Self::Qwen4HfTp2(r) => r.trained_ctx_len(),
             Self::NemoChonk(r) => r.cfg().max_position_embeddings,
+            Self::Glm5(r) => r.cfg().max_position_embeddings,
             Self::Glimmer(r) => r.cfg.max_ctx as usize,
             Self::NemotronH { runner, .. } => runner.trained_ctx_len(),
             Self::NemotronDecision(r) => r.cfg.ctx_len as usize,
@@ -407,6 +421,7 @@ impl CudaGraph {
             Self::Qwen4HfTp2(r) => r.prime_prefix(prefix),
             Self::NemotronDecision(_) => Ok(0),
             Self::NemoChonk(r) => r.prime_prefix(prefix),
+            Self::Glm5(r) => r.prime_prefix(prefix),
             Self::Glimmer(r) => r.prime_prefix_with_policy(prefix, false),
             Self::NemotronH { runner, .. } => runner.prime_prefix(prefix, true),
             Self::Hunyuan(r) => r.prime_prefix(prefix),
@@ -423,6 +438,7 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.prime_prefix(prefix),
             Self::Qwen4HfTp2(_) | Self::Glimmer(_) | Self::NemotronDecision(_) => Ok(0),
             Self::NemoChonk(r) => r.prime_prefix(prefix),
+            Self::Glm5(r) => r.prime_prefix(prefix),
             Self::NemotronH { runner, .. } => runner.prime_prefix(prefix, true),
             Self::Hunyuan(r) => r.prime_prefix(prefix),
             Self::Dory2(r) => r.prime_prefix(prefix, true),
@@ -443,7 +459,7 @@ impl CudaGraph {
             Self::Dory2(r) => r.reusable_prefix_len(prompt),
             Self::Neutrino(r) => r.reusable_prefix_len(prompt),
             Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => 0,
-            Self::NemoChonk(_) | Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) => 0,
+            Self::NemoChonk(_) | Self::Glm5(_) | Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) => 0,
         }
     }
     pub fn last_prefix_hit(&self) -> usize {
@@ -453,6 +469,7 @@ impl CudaGraph {
             Self::Qwen4HfTp2(r) => r.last_prefix_hit(),
             Self::NemotronDecision(_) => 0,
             Self::NemoChonk(r) => r.last_prefix_hit(),
+            Self::Glm5(r) => r.last_prefix_hit(),
             Self::Glimmer(r) => r.last_prefix_hit(),
             Self::NemotronH { runner, .. } => runner.last_prefix_hit,
             Self::Hunyuan(r) => r.last_prefix_hit,
@@ -468,6 +485,7 @@ impl CudaGraph {
             Self::Qwen4Hf(_)
             | Self::Qwen4HfTp2(_)
             | Self::NemoChonk(_)
+            | Self::Glm5(_)
             | Self::Glimmer(_)
             | Self::NemotronH { .. }
             | Self::NemotronDecision(_)
@@ -500,6 +518,10 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, sink),
             Self::Qwen4HfTp2(r) => r.chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, sink),
             Self::NemoChonk(r) => r.chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, sink),
+            Self::Glm5(r) => {
+                let sc = sample.map(|(c, _)| *c).unwrap_or_default();
+                r.generate_stream(ids, max_new, sc, sink)
+            }
             Self::Glimmer(r) => r
                 .chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, shadow_views, sink)
                 .map(|(_, st)| st),
@@ -533,6 +555,10 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.generate_stream(ids, max_new, sample, sink),
             Self::Qwen4HfTp2(r) => r.generate_stream(ids, max_new, sample, sink),
             Self::NemoChonk(r) => r.generate_stream(ids, max_new, sample, sink),
+            Self::Glm5(r) => {
+                let sc = sample.map(|(c, _)| *c).unwrap_or_default();
+                r.generate_stream(ids, max_new, sc, sink)
+            }
             Self::Glimmer(r) => r.generate_stream(ids, max_new, sample, sink).map(|(_, st)| st),
             Self::NemotronH { runner, use_spec } => runner
                 .generate_stream(ids, max_new, sample, *use_spec, sink)
@@ -551,6 +577,7 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.eval_logits(ids).map(|v| (v, r.last_prefix_hit())),
             Self::Qwen4HfTp2(r) => r.eval_logits(ids).map(|v| (v, r.last_prefix_hit())),
             Self::NemoChonk(r) => r.eval_logits(ids).map(|v| (v, r.last_prefix_hit())),
+            Self::Glm5(r) => r.eval_logits(ids).map(|v| (v, r.last_prefix_hit())),
             Self::Glimmer(r) => r.eval_logits(ids),
             Self::NemotronH { runner, .. } => runner.eval_logits(ids),
             Self::NemotronDecision(_) => {
@@ -564,7 +591,7 @@ impl CudaGraph {
     pub fn eval_logits_mm(&mut self, segs: &[model::vision::InputSegment<'_>]) -> Result<(Vec<f32>, usize)> {
         match self {
             Self::Engine(r) => r.eval_logits_mm(segs),
-            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) => {
+            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glm5(_) => {
                 bail!("multimodal vision input is not yet supported for this safetensors engine; use GGUF + mmproj")
             }
             Self::Glimmer(r) => r.eval_logits_mm(segs),
@@ -585,7 +612,7 @@ impl CudaGraph {
         let max_new = max_new.min(self.slot_ctx_cap());
         match self {
             Self::Engine(r) => r.chat_stream_mm(segs, max_new, sample, sink),
-            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) => {
+            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glm5(_) => {
                 bail!("multimodal vision input is not yet supported for this safetensors engine; use GGUF + mmproj")
             }
             Self::Glimmer(r) => r.chat_stream_mm(segs, max_new, sample, sink),
@@ -604,7 +631,7 @@ impl CudaGraph {
             Self::Engine(r) => r.prefill_ragged_slots(reqs),
             Self::Qwen4Hf(r) => r.prefill_ragged_slots(reqs),
             Self::Glimmer(r) => r.prefill_ragged_slots(reqs),
-            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => {
+            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glm5(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => {
                 bail!("multi-slot prefill_ragged_slots not supported for this CUDA engine")
             }
         }
@@ -620,7 +647,7 @@ impl CudaGraph {
             Self::Engine(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
             Self::Qwen4Hf(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
             Self::Glimmer(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
-            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => {
+            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glm5(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => {
                 bail!("multi-slot step_batched_slots not supported for this CUDA engine")
             }
         }
@@ -629,7 +656,7 @@ impl CudaGraph {
         match self {
             Self::Qwen4Hf(r) => r.can_batched_spec(slot_ids, positions),
             Self::Glimmer(r) => r.can_batched_spec(slot_ids, positions),
-            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => false,
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glm5(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => false,
         }
     }
     pub fn can_batched_spec_with_samples(
@@ -644,7 +671,7 @@ impl CudaGraph {
                     && r.can_batched_spec(slot_ids, positions)
             }
             Self::Glimmer(r) => r.can_batched_spec_with_samples(slot_ids, positions, samples),
-            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => false,
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glm5(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => false,
         }
     }
     pub fn step_batched_spec_slots(
@@ -656,7 +683,7 @@ impl CudaGraph {
         match self {
             Self::Qwen4Hf(r) => r.step_batched_spec_slots(slot_ids, toks, positions),
             Self::Glimmer(r) => r.step_batched_spec_slots(slot_ids, toks, positions),
-            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => {
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glm5(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => {
                 anyhow::bail!("batched spec not supported for this CUDA engine")
             }
         }
@@ -677,7 +704,7 @@ impl CudaGraph {
                 r.step_batched_spec_slots(slot_ids, toks, positions)
             }
             Self::Glimmer(r) => r.step_batched_spec_slots_with_samples(slot_ids, toks, positions, samples),
-            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => {
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glm5(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => {
                 anyhow::bail!("batched spec not supported for this CUDA engine")
             }
         }
@@ -1751,6 +1778,7 @@ impl Engine {
                 && (cuda::qwen4_config::Qwen4HfConfig::is_qwen4_dir(model)
                     || cuda::qwen35_hf::is_qwen35_hf_dir(model)
                     || cuda::nemochonk_config::NemoChonkConfig::is_nemochonk_dir(model)
+                    || cuda::glm5_config::Glm5Config::is_glm5_dir(model)
                     || cuda::glimmer_hf::is_glimmer_hf_dir(model)
                     || cuda::config::Inkling2Config::load(model).is_ok()
                     || model.join("neutrino-2-mac.weights").is_file());
@@ -1960,6 +1988,55 @@ impl Engine {
                 if kv_bf16 {
                     opts.kv_fp8 = false;
                     opts.fp8_prefill_attn_auto = false;
+                }
+                if cuda::glm5_config::Glm5Config::is_glm5_dir(model) {
+                    anyhow::ensure!(
+                        matches!(tp_size, 1 | 2),
+                        "GLM-5.3-Flash CUDA supports TP=1 or TP=2, got --tp {tp_size}"
+                    );
+                    anyhow::ensure!(
+                        mmproj_path.is_none(),
+                        "GLM-5.3-Flash v1 is text only (vision deferred)"
+                    );
+                    anyhow::ensure!(
+                        slots == 1,
+                        "GLM-5.3-Flash supports only --slots 1 (got --slots {slots})"
+                    );
+                    let extra_stops = tok.extra_stops().to_vec();
+                    let model_name = model
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("GLM-5.3-Flash-NVFP4")
+                        .to_string();
+                    let eff_chunk = chunk.unwrap_or(1024);
+                    let runner = if let Some(ref spec) = peer_spec {
+                        cuda::Glm5Engine::open_cluster(model, ctx_usize, eff_chunk, opts, spec)?
+                    } else {
+                        let devs: Option<Vec<i32>> = devices_spec.map(|s| {
+                            s.split(',')
+                                .filter_map(|p| p.trim().parse::<i32>().ok())
+                                .collect()
+                        });
+                        cuda::Glm5Engine::open(
+                            model,
+                            ctx_usize,
+                            eff_chunk,
+                            opts,
+                            tp_size,
+                            devs.as_deref(),
+                        )?
+                    };
+                    let max_model_len = runner.slot_ctx_cap() as u32;
+                    return Ok(Self {
+                        backend: Backend::Cuda {
+                            graph: CudaGraph::Glm5(Box::new(runner)),
+                            vision: None,
+                        },
+                        tok,
+                        model_name,
+                        max_model_len,
+                        extra_stops,
+                    });
                 }
                 if cuda::nemochonk_config::NemoChonkConfig::is_nemochonk_dir(model) {
                     anyhow::ensure!(matches!(tp_size, 1 | 2 | 4), "NemoChonk CUDA supports TP=1, TP=2 or TP=4, got --tp {tp_size}");
