@@ -7326,7 +7326,6 @@ fn glimmer_multislot_30b_incremental_prefill_interleaved_with_dflash_parity() ->
 // ── Independent review probes (Z93cU1) ──
 
 #[test]
-#[ignore = "to file: choose_batch_ctx_for_budget fallback cliff jumps from 3072 to 46336 when budget drops 200 MiB below bank_swa_fixed, starving bank_cache"]
 fn review_probe_choose_batch_ctx_monotonic_on_tight_budget() -> Result<()> {
     let model_bytes = 15_500u64 << 20;
     let draft_bytes = 1_000u64 << 20;

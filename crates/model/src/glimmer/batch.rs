@@ -100,14 +100,16 @@ pub(super) fn choose_batch_ctx_for_budget(
     let max_cap: u64 = if kv_q8 { 131_072 } else { 65_536 };
 
     let min_fit = u64::from(ctx.min(256));
+    let bank_swa_reserve = bank_swa_fixed.min(avail / 2);
     let fit_with_banks =
-        avail.saturating_sub(bank_swa_fixed) / (per_extra_tok + bank_glob_per_tok).max(1);
+        avail.saturating_sub(bank_swa_reserve) / (per_extra_tok + bank_glob_per_tok).max(1);
     let fit_raw = if fit_with_banks >= min_fit {
         fit_with_banks
     } else {
-        // On extremely tight hosts where full bank reservation wouldn't leave 256 tokens,
-        // fall back to extra-slot sizing capped at 64K (banks remain residency-checked on demand).
-        (avail / per_extra_tok.max(1)).min(65_536)
+        // On extremely tight hosts where even half-avail bank reservation wouldn't leave 256 tokens,
+        // cap the fallback at `min_fit` so `batch_ctx` stays monotonic and never jumps upward to
+        // starve `bank_cache` when available memory drops.
+        (avail / per_extra_tok.max(1)).min(min_fit)
     };
     let fit = fit_raw.min(u64::from(ctx)).min(max_cap) as u32;
     let aligned = if ctx < 256 { fit } else { (fit / 256) * 256 };
