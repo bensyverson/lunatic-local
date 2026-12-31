@@ -25,6 +25,8 @@ fn main() -> Result<()> {
     let mut agentic_ctxs: Vec<usize> = Vec::new();
     let mut draft_dir: Option<PathBuf> = None;
     let mut no_draft = false;
+    let mut temp: f32 = 0.0;
+    let mut seed: u64 = 42;
 
     let mut i = 1;
     while i < args.len() {
@@ -42,6 +44,8 @@ fn main() -> Result<()> {
             "--prefix-test" => { prefix_test = true; }
             "--draft" => { i += 1; draft_dir = Some(PathBuf::from(&args[i])); }
             "--no-draft" => { no_draft = true; }
+            "--temp" => { i += 1; temp = args[i].parse()?; }
+            "--seed" => { i += 1; seed = args[i].parse()?; }
             "--quant" => {
                 i += 1;
                 match args[i].to_ascii_lowercase().as_str() {
@@ -215,7 +219,19 @@ fn main() -> Result<()> {
         let t0 = Instant::now();
         let mut first_t = None;
         let mut out_ids = Vec::new();
-        let stats = engine.generate_stream(&ids, n_gen, CudaSampleCfg::default(), |t| {
+        let scfg = if temp > 0.0 {
+            let _ = seed;
+            CudaSampleCfg {
+                temp,
+                top_p: 0.95,
+                top_k: 40,
+                min_p: 0.0,
+                presence_penalty: 0.0,
+            }
+        } else {
+            CudaSampleCfg::default()
+        };
+        let stats = engine.generate_stream(&ids, n_gen, scfg, |t| {
             if first_t.is_none() {
                 first_t = Some(t0.elapsed().as_secs_f64());
             }

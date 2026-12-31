@@ -1898,6 +1898,21 @@ impl Glm5Runner {
         Ok(out)
     }
 
+    pub fn read_local_logits_rows(&self, rows: usize) -> Result<Vec<f32>> {
+        let mut out = vec![0.0f32; rows * self.weights.vocab_local];
+        self.ws.logits.read(0, bytemuck::cast_slice_mut(&mut out))?;
+        Ok(out)
+    }
+
+    pub fn extract_local_row_summaries(&self, rows: usize, inv_t: f32) -> Result<Vec<RowLogitSummary>> {
+        let all = self.read_local_logits_rows(rows)?;
+        let vl = self.weights.vocab_local;
+        let v0 = self.weights.vocab_start as u32;
+        Ok((0..rows)
+            .map(|r| extract_row_summary(&all[r * vl..(r + 1) * vl], v0, inv_t))
+            .collect())
+    }
+
     pub fn step_decode_local(&mut self, tok: u32) -> Result<(f32, u32)> {
         ensure!(self.pos < self.ctx_len, "context limit {} reached", self.ctx_len);
         let t_i32 = [tok as i32];
@@ -2124,15 +2139,21 @@ impl Glm5Runner {
             return Ok(stats);
         }
         let mut emitted = 1usize;
-        if sample.is_greedy() && self.dflash_ready() {
+        if self.dflash_ready() {
+            let inv_t = if sample.is_greedy() { 1.0 } else { 1.0 / sample.temp.max(1e-6) };
             while emitted < max_new && self.pos + 8 <= self.ctx_len {
                 let (draft, m_verify) = self.propose_block_adaptive(tok)?;
                 let preds = self.verify_block_local(&draft, m_verify)?;
-                let mut n_accept = 1usize;
-                while n_accept < m_verify && draft[n_accept] == preds[n_accept - 1].1 {
-                    n_accept += 1;
-                }
-                let next_tok = preds[n_accept - 1].1;
+                let (n_accept, next_tok) = if sample.is_greedy() {
+                    let mut na = 1usize;
+                    while na < m_verify && draft[na] == preds[na - 1].1 {
+                        na += 1;
+                    }
+                    (na, preds[na - 1].1)
+                } else {
+                    let sums = self.extract_local_row_summaries(m_verify, inv_t)?;
+                    verify_sampled_rows(&sums, None, &draft, m_verify, &sample, self.pos)
+                };
                 self.commit_verify_local(n_accept, m_verify, &draft[..n_accept])?;
                 stats.rounds += 1;
                 stats.accepted += n_accept.saturating_sub(1);
@@ -2178,6 +2199,231 @@ impl Glm5Runner {
         }
         Ok(stats)
     }
+}
+
+const ROW_TOP_K: usize = 60;
+const ROW_SUMMARY_BYTES: usize = 8 + ROW_TOP_K * 8; // 488 bytes -> 8 rows = 3,904 B <= 4,080 B mailbox
+
+#[derive(Clone, Copy)]
+pub struct RowLogitSummary {
+    pub max_val: f32,
+    pub sum_exp: f32,
+    pub top: [(f32, u32); ROW_TOP_K],
+}
+
+fn extract_row_summary(logits: &[f32], vocab_start: u32, inv_t: f32) -> RowLogitSummary {
+    let mut mx = f32::NEG_INFINITY;
+    for &v in logits {
+        if v > mx {
+            mx = v;
+        }
+    }
+    // Keep top ROW_TOP_K candidates via fast threshold filter (fallback to full scan if fewer than ROW_TOP_K)
+    let mut cands: Vec<(f32, u32)> = Vec::with_capacity(256);
+    let mut sum_exp = 0.0f64;
+    let cut = mx - 14.0 / inv_t.max(1e-3);
+    for (i, &v) in logits.iter().enumerate() {
+        let s = (v - mx) * inv_t;
+        if s > -25.0 {
+            sum_exp += (s as f64).exp();
+        }
+        if v >= cut {
+            cands.push((v, vocab_start + i as u32));
+        }
+    }
+    if cands.len() < ROW_TOP_K.min(logits.len()) {
+        cands.clear();
+        for (i, &v) in logits.iter().enumerate() {
+            cands.push((v, vocab_start + i as u32));
+        }
+    }
+    if cands.len() > ROW_TOP_K {
+        cands.select_nth_unstable_by(ROW_TOP_K, |a, b| b.0.total_cmp(&a.0));
+        cands.truncate(ROW_TOP_K);
+    }
+    cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut top = [(f32::NEG_INFINITY, 0u32); ROW_TOP_K];
+    for (dst, &src) in top.iter_mut().zip(cands.iter()) {
+        *dst = src;
+    }
+    RowLogitSummary {
+        max_val: mx,
+        sum_exp: sum_exp as f32,
+        top,
+    }
+}
+
+fn pack_row_summaries(rows: &[RowLogitSummary]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rows.len() * ROW_SUMMARY_BYTES);
+    for r in rows {
+        out.extend_from_slice(&r.max_val.to_le_bytes());
+        out.extend_from_slice(&r.sum_exp.to_le_bytes());
+        for &(v, id) in &r.top {
+            out.extend_from_slice(&v.to_le_bytes());
+            out.extend_from_slice(&id.to_le_bytes());
+        }
+    }
+    out
+}
+
+fn unpack_row_summaries(b: &[u8], rows: usize) -> Result<Vec<RowLogitSummary>> {
+    ensure!(b.len() == rows * ROW_SUMMARY_BYTES, "bad row summaries len {}", b.len());
+    let mut out = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let base = r * ROW_SUMMARY_BYTES;
+        let max_val = f32::from_le_bytes(b[base..base + 4].try_into().unwrap());
+        let sum_exp = f32::from_le_bytes(b[base + 4..base + 8].try_into().unwrap());
+        let mut top = [(f32::NEG_INFINITY, 0u32); ROW_TOP_K];
+        for i in 0..ROW_TOP_K {
+            let off = base + 8 + i * 8;
+            let v = f32::from_le_bytes(b[off..off + 4].try_into().unwrap());
+            let id = u32::from_le_bytes(b[off + 4..off + 8].try_into().unwrap());
+            top[i] = (v, id);
+        }
+        out.push(RowLogitSummary { max_val, sum_exp, top });
+    }
+    Ok(out)
+}
+
+fn merged_target_probs(
+    s0: &RowLogitSummary,
+    s1: Option<&RowLogitSummary>,
+    cfg: &CudaSampleCfg,
+) -> Vec<(u32, f32)> {
+    let inv_t = 1.0 / cfg.temp.max(1e-6);
+    let mut pairs: Vec<(f32, u32)> = Vec::with_capacity(if s1.is_some() { 2 * ROW_TOP_K } else { ROW_TOP_K });
+    for &(v, id) in &s0.top {
+        if v.is_finite() {
+            pairs.push((v, id));
+        }
+    }
+    if let Some(r1) = s1 {
+        for &(v, id) in &r1.top {
+            if v.is_finite() {
+                pairs.push((v, id));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    if cfg.top_k > 0 && cfg.top_k < pairs.len() {
+        pairs.truncate(cfg.top_k);
+    }
+    if pairs.is_empty() {
+        return vec![(0, 1.0)];
+    }
+    let gmax = match s1 {
+        Some(r1) => s0.max_val.max(r1.max_val),
+        None => s0.max_val,
+    };
+    let gz = match s1 {
+        Some(r1) => {
+            (s0.sum_exp as f64) * (((s0.max_val - gmax) * inv_t) as f64).exp()
+                + (r1.sum_exp as f64) * (((r1.max_val - gmax) * inv_t) as f64).exp()
+        }
+        None => s0.sum_exp as f64,
+    };
+    let mut probs: Vec<(u32, f32)> = pairs
+        .iter()
+        .map(|&(v, id)| (id, (((v - gmax) * inv_t) as f64).exp() as f32))
+        .collect();
+    // Normalize over full vocab Z first for min_p / top_p, then renormalize after filtering
+    let z_f = if cfg.top_k > 0 {
+        probs.iter().map(|x| x.1).sum::<f32>().max(1e-30)
+    } else {
+        (gz as f32).max(probs.iter().map(|x| x.1).sum::<f32>()).max(1e-30)
+    };
+    for p in &mut probs {
+        p.1 /= z_f;
+    }
+    if cfg.min_p > 0.0 && !probs.is_empty() {
+        let cut = probs[0].1 * cfg.min_p;
+        probs.retain(|x| x.1 >= cut);
+    }
+    if cfg.top_p > 0.0 && cfg.top_p < 1.0 && !probs.is_empty() {
+        let mut cum = 0.0f32;
+        let mut keep = 0usize;
+        for p in &probs {
+            cum += p.1;
+            keep += 1;
+            if cum >= cfg.top_p {
+                break;
+            }
+        }
+        probs.truncate(keep.max(1));
+    }
+    let s2: f32 = probs.iter().map(|x| x.1).sum::<f32>().max(1e-30);
+    for p in &mut probs {
+        p.1 /= s2;
+    }
+    probs
+}
+
+fn draw_uniform(step: usize, salt: u64) -> f32 {
+    let mut x = inkling_sample_seed(0, step).wrapping_add(salt.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    ((x >> 40) as f32) / ((1u64 << 24) as f32)
+}
+
+fn sample_from_probs(probs: &[(u32, f32)], u: f32, exclude: Option<u32>) -> u32 {
+    let mut total = 0.0f32;
+    for &(id, p) in probs {
+        if Some(id) != exclude {
+            total += p;
+        }
+    }
+    if total <= 0.0 {
+        return probs[0].0;
+    }
+    let target = u * total;
+    let mut acc = 0.0f32;
+    let mut last = probs[0].0;
+    for &(id, p) in probs {
+        if Some(id) == exclude {
+            continue;
+        }
+        last = id;
+        acc += p;
+        if acc >= target {
+            return id;
+        }
+    }
+    last
+}
+
+/// Exact Leviathan/Chen rejection sampling for deterministic 1-hot DFlash-2 proposals:
+/// accept draft `d_k` with probability `P_target(d_k)`, else resample from `P_target \ {d_k}`!
+fn verify_sampled_rows(
+    s0: &[RowLogitSummary],
+    s1: Option<&[RowLogitSummary]>,
+    draft: &[u32; 8],
+    m_verify: usize,
+    cfg: &CudaSampleCfg,
+    pos0: usize,
+) -> (usize, u32) {
+    for k in 1..m_verify {
+        let r0 = &s0[k - 1];
+        let r1 = s1.map(|v| &v[k - 1]);
+        let probs = merged_target_probs(r0, r1, cfg);
+        let d_tok = draft[k];
+        let p_d = probs.iter().find(|&&(id, _)| id == d_tok).map_or(0.0, |&(_, p)| p);
+        let u = draw_uniform(pos0 + k, 1);
+        if u >= p_d {
+            // Rejected at draft[k]: resample from P_target \ {d_tok}
+            let u2 = draw_uniform(pos0 + k, 2);
+            let corr = sample_from_probs(&probs, u2, Some(d_tok));
+            return (k, corr);
+        }
+    }
+    // All m_verify - 1 drafts accepted: sample bonus token from row m_verify - 1!
+    let r0 = &s0[m_verify - 1];
+    let r1 = s1.map(|v| &v[m_verify - 1]);
+    let probs = merged_target_probs(r0, r1, cfg);
+    let u = draw_uniform(pos0 + m_verify, 3);
+    (m_verify, sample_from_probs(&probs, u, None))
 }
 
 pub(crate) fn sample_logits_cpu(logits: &[f32], cfg: &CudaSampleCfg, step: usize) -> u32 {
@@ -2251,6 +2497,7 @@ enum Glm5WireCmd {
         max_new: usize,
         greedy: bool,
         use_dflash: bool,
+        inv_t: f32,
         epoch: u64,
     },
     Shutdown,
@@ -2749,17 +2996,19 @@ impl Glm5Tp2 {
             } => {
                 let epoch = next_epoch.fetch_add(1, Ordering::AcqRel);
                 let mut seq = epoch << 24;
-                // Check if DFlash-2 can run on this request (greedy + rank 0 has DFlash-2)
-                let want_dflash = greedy && self.rank0.has_dflash2();
+                let inv_t = if greedy { 1.0 } else { 1.0 / sample.temp.max(1e-6) };
+                // Enable DFlash-2 for BOTH greedy AND sampled (T > 0) requests!
+                let want_dflash = self.rank0.has_dflash2();
                 self.send_remote(&Glm5WireCmd::Generate {
                     prompt: prompt.to_vec(),
                     max_new,
                     greedy,
                     use_dflash: want_dflash,
+                    inv_t,
                     epoch,
                 })?;
 
-                let mut l0 = self.rank0.prefill_to_logits_local(prompt)?;
+                let _l0 = self.rank0.prefill_to_logits_local(prompt)?;
                 let mut tok = if greedy {
                     let (v0, i0) = self.rank0.read_local_argmax()?;
                     let raw = mailbox
@@ -2769,18 +3018,19 @@ impl Glm5Tp2 {
                     let (v1, i1) = unpack_argmax(&raw)?;
                     pick_best_argmax(v0, i0, v1, i1)
                 } else {
+                    let s0 = self.rank0.extract_local_row_summaries(1, inv_t)?;
                     let raw = mailbox
                         .recv_bytes(seq)
-                        .ok_or_else(|| anyhow!("RDMA mailbox closed waiting for rank 1 logits"))?;
+                        .ok_or_else(|| anyhow!("RDMA mailbox closed waiting for rank 1 summary"))?;
                     seq += 1;
-                    let l1: &[f32] = bytemuck::cast_slice(&raw);
-                    l0.extend_from_slice(l1);
-                    sample_logits_cpu(&l0, &sample, self.rank0.pos)
+                    let s1 = unpack_row_summaries(&raw, 1)?;
+                    let probs = merged_target_probs(&s0[0], Some(&s1[0]), &sample);
+                    let u = draw_uniform(self.rank0.pos, 0);
+                    sample_from_probs(&probs, u, None)
                 };
                 let use_dflash_now = want_dflash && self.rank0.dflash_ready();
                 let mut keep = sink(tok) && max_new > 1 && self.rank0.pos < self.rank0.ctx_len;
                 if want_dflash {
-                    // Encode (use_dflash_now ? 1 : 0) in keep flag? Better: send 1-byte mode before loop!
                     mailbox.send_bytes(seq, &[u8::from(use_dflash_now), u8::from(keep), 0, 0, 0, 0, 0, 0])?;
                     seq += 1;
                     if !use_dflash_now {
@@ -2800,23 +3050,33 @@ impl Glm5Tp2 {
                         seq += 1;
 
                         let p0 = self.rank0.verify_block_local(&draft, m_verify)?;
-                        let raw = mailbox
-                            .recv_bytes(seq)
-                            .ok_or_else(|| anyhow!("RDMA mailbox closed during DFlash-2 verify"))?;
-                        seq += 1;
-                        let p1 = unpack_argmax8(&raw)?;
-                        let preds: [u32; 8] = std::array::from_fn(|k| {
-                            if k < m_verify {
-                                pick_best_argmax(p0[k].0, p0[k].1, p1[k].0, p1[k].1)
-                            } else {
-                                0
+                        let (n_accept, next_tok) = if greedy {
+                            let raw = mailbox
+                                .recv_bytes(seq)
+                                .ok_or_else(|| anyhow!("RDMA mailbox closed during DFlash-2 verify"))?;
+                            seq += 1;
+                            let p1 = unpack_argmax8(&raw)?;
+                            let preds: [u32; 8] = std::array::from_fn(|k| {
+                                if k < m_verify {
+                                    pick_best_argmax(p0[k].0, p0[k].1, p1[k].0, p1[k].1)
+                                } else {
+                                    0
+                                }
+                            });
+                            let mut na = 1usize;
+                            while na < m_verify && draft[na] == preds[na - 1] {
+                                na += 1;
                             }
-                        });
-                        let mut n_accept = 1usize;
-                        while n_accept < m_verify && draft[n_accept] == preds[n_accept - 1] {
-                            n_accept += 1;
-                        }
-                        let next_tok = preds[n_accept - 1];
+                            (na, preds[na - 1])
+                        } else {
+                            let s0 = self.rank0.extract_local_row_summaries(m_verify, inv_t)?;
+                            let raw = mailbox
+                                .recv_bytes(seq)
+                                .ok_or_else(|| anyhow!("RDMA mailbox closed during sampled DFlash-2 verify"))?;
+                            seq += 1;
+                            let s1 = unpack_row_summaries(&raw, m_verify)?;
+                            verify_sampled_rows(&s0, Some(&s1), &draft, m_verify, &sample, self.rank0.pos)
+                        };
                         stats.rounds += 1;
                         stats.accepted += n_accept.saturating_sub(1);
                         stats.drafted += m_verify - 1;
@@ -2857,13 +3117,15 @@ impl Glm5Tp2 {
                             let (v1, i1) = unpack_argmax(&raw)?;
                             pick_best_argmax(v0, i0, v1, i1)
                         } else {
-                            let mut full = self.rank0.read_local_logits()?;
+                            let s0 = self.rank0.extract_local_row_summaries(1, inv_t)?;
                             let raw = mailbox
                                 .recv_bytes(seq)
-                                .ok_or_else(|| anyhow!("RDMA mailbox closed during decode"))?;
+                                .ok_or_else(|| anyhow!("RDMA mailbox closed during sampled decode"))?;
                             seq += 1;
-                            full.extend_from_slice(bytemuck::cast_slice(&raw));
-                            sample_logits_cpu(&full, &sample, self.rank0.pos)
+                            let s1 = unpack_row_summaries(&raw, 1)?;
+                            let probs = merged_target_probs(&s0[0], Some(&s1[0]), &sample);
+                            let u = draw_uniform(self.rank0.pos, 0);
+                            sample_from_probs(&probs, u, None)
                         };
                         stats.rounds += 1;
                         emitted += 1;
@@ -3242,6 +3504,7 @@ pub fn run_glm5_worker(
                 max_new,
                 greedy,
                 use_dflash,
+                inv_t,
                 epoch,
             } => {
                 let res: Result<()> = (|| {
@@ -3249,12 +3512,13 @@ pub fn run_glm5_worker(
                         return Ok(());
                     }
                     let mut seq = epoch << 24;
-                    let l = r1.prefill_to_logits_local(&prompt)?;
+                    let _l = r1.prefill_to_logits_local(&prompt)?;
                     if greedy {
                         let (v, idx) = r1.read_local_argmax()?;
                         mailbox.send_bytes(seq, &pack_argmax(v, idx))?;
                     } else {
-                        mailbox.send_bytes(seq, bytemuck::cast_slice(&l))?;
+                        let s1 = r1.extract_local_row_summaries(1, inv_t)?;
+                        mailbox.send_bytes(seq, &pack_row_summaries(&s1))?;
                     }
                     seq += 1;
 
@@ -3296,7 +3560,12 @@ pub fn run_glm5_worker(
                             seq += 1;
                             let (draft, m_verify) = unpack_draft_var(&raw_d)?;
                             let p1 = r1.verify_block_local(&draft, m_verify)?;
-                            mailbox.send_bytes(seq, &pack_argmax8(&p1))?;
+                            if greedy {
+                                mailbox.send_bytes(seq, &pack_argmax8(&p1))?;
+                            } else {
+                                let s1 = r1.extract_local_row_summaries(m_verify, inv_t)?;
+                                mailbox.send_bytes(seq, &pack_row_summaries(&s1))?;
+                            }
                             seq += 1;
                             let raw_c = mailbox
                                 .recv_bytes(seq)
@@ -3314,8 +3583,8 @@ pub fn run_glm5_worker(
                             if greedy {
                                 mailbox.send_bytes(seq, &pack_argmax(v, idx))?;
                             } else {
-                                let l = r1.read_local_logits()?;
-                                mailbox.send_bytes(seq, bytemuck::cast_slice(&l))?;
+                                let s1 = r1.extract_local_row_summaries(1, inv_t)?;
+                                mailbox.send_bytes(seq, &pack_row_summaries(&s1))?;
                             }
                             seq += 1;
                             let raw = mailbox
