@@ -20,6 +20,7 @@ pub mod qwen4_chat;
 pub mod qwen35_chat;
 pub mod responses;
 pub mod slice;
+pub mod status;
 
 #[cfg(feature = "cuda")]
 fn cuda_sample(cfg: &SampleCfg, seed: u64) -> (cuda::CudaSampleCfg, u64) {
@@ -5204,7 +5205,7 @@ pub struct QueuedGenReq {
     pub stops: Vec<u32>,
     /// Request-owned compact scores, retained across prefill and decode yields.
     pub scores: Option<logprobs::Capture>,
-    pub tx: tokio::sync::mpsc::UnboundedSender<u32>,
+    pub tx: status::JobSender,
     /// The caller (user-agent, or the `LUNATIC_AGENT_HEADER` header), for the `done` line.
     pub agent: String,
     /// A batch caller: an eval, a replay, a companion side call, anything that is not a person waiting.
@@ -6103,8 +6104,11 @@ fn clear_cancel_flag(eng: &mut Engine) {
 
 /// The engine or the worker is gone, and with it the queue. To its client, a reply that had begun must not look complete.
 fn drop_queue(queue: &Mutex<std::collections::VecDeque<QueuedGenReq>>) {
-    for r in queue.lock().unwrap_or_else(|p| p.into_inner()).drain(..).filter(|r| r.slice.is_some()) {
-        set_gen_error(&r.error_out, CUT_SHORT);
+    for r in queue.lock().unwrap_or_else(|p| p.into_inner()).drain(..) {
+        r.tx.mark_failed();
+        if r.slice.is_some() {
+            set_gen_error(&r.error_out, CUT_SHORT);
+        }
     }
 }
 
@@ -6188,7 +6192,7 @@ fn drive_batched_slots(
         max_new: usize,
         stops: Vec<u32>,
         error_out: Option<Arc<Mutex<Option<String>>>>,
-        tx: tokio::sync::mpsc::UnboundedSender<u32>,
+        tx: status::JobSender,
     }
     let mut free_slots: Vec<usize> = (0..max_slots).rev().collect();
     let mut active: Vec<SlotState> = Vec::with_capacity(max_slots);
@@ -6939,7 +6943,7 @@ pub fn drain_generation_queue(
                     sample: Option<(model::sample::SampleCfg, model::sample::Rng)>,
                     stops: Vec<u32>,
                     error_out: Option<Arc<Mutex<Option<String>>>>,
-                    tx: tokio::sync::mpsc::UnboundedSender<u32>,
+                    tx: status::JobSender,
                     cancel: Arc<std::sync::atomic::AtomicBool>,
                 }
                 let slot_ctx_cap = gl.slot_ctx_cap();
@@ -7271,7 +7275,7 @@ pub fn drain_generation_queue(
                 sample: Option<(cuda::CudaSampleCfg, u64)>,
                 stops: Vec<u32>,
                 error_out: Option<Arc<Mutex<Option<String>>>>,
-                tx: tokio::sync::mpsc::UnboundedSender<u32>,
+                tx: status::JobSender,
             }
             let slot_ctx_cap = runner.slot_ctx_cap();
             let mut free_slots: Vec<usize> = (0..max_slots).rev().collect();
@@ -7454,7 +7458,7 @@ pub fn drain_generation_queue(
                     }
                     let batch_n = active.len();
                     let mut next_active = Vec::with_capacity(batch_n);
-                    let mut deferred_finals: Vec<(tokio::sync::mpsc::UnboundedSender<u32>, Option<u32>, usize)> = Vec::new();
+                    let mut deferred_finals: Vec<(status::JobSender, Option<u32>, usize)> = Vec::new();
                     for (mut st, toks) in active.into_iter().zip(multi_preds) {
                         let mut valid_toks = Vec::with_capacity(toks.len());
                         let mut done = false;
@@ -7586,6 +7590,7 @@ mod queue_order_tests {
 
     fn req(agent: &str, n: usize) -> (QueuedGenReq, tokio::sync::mpsc::UnboundedReceiver<u32>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let tx = crate::status::JobSender::untracked(tx);
         let r = QueuedGenReq {
             ids: vec![1; n],
             mm: None,

@@ -10,7 +10,7 @@ A `lunatic-local` release archive contains:
 
 | File | Purpose |
 |---|---|
-| `lunatic-local` | Primary CLI & HTTP/1.1 inference + calibrated decision server (`/v1/models` + `/models` + `/props`, `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/systemone`, `/v1/decisions`), plus the Voice ID server (`/v1/audio/embeddings`, `/v1/audio/voiceprints/identify`). |
+| `lunatic-local` | Primary CLI & HTTP/1.1 inference + calibrated decision server (`/v1/models` + `/models` + `/props` + `/status`, `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/systemone`, `/v1/decisions`), plus the Voice ID server (`/v1/audio/embeddings`, `/v1/audio/voiceprints/identify`). |
 | `lunatic-local transcribe` / `serve <asr_dir>` | Speech CLI, JSONL worker or persistent HTTP server using a local Hugging Face checkpoint directory (Cohere Transcribe 2.0, Nemotron 3.5 ASR, Whisper) or the Nemotron 3.5 Transcribe 30B-A4B GGUF pair. |
 | `lunatic-local diarize <diar_dir> <audio>` *(macOS / Vulkan / CUDA)* | Nemotron-3-Diarization speaker diarisation on Apple Silicon Metal, AMD RDNA 3/3.5 and Intel Arc Vulkan, and NVIDIA CUDA (`RTX 3090` Ampere, `RTX 4090` Ada; `RTX PRO 6000`, `RTX 5090`, `RTX 5060 Ti` Blackwell; DGX Spark `GB10` / `N1X`): RTTM or JSON speaker segments (`--device`, `--format`, `--threshold`, `--min-speaker-s`, `--probs-out`). Also loaded beside an ASR model with `transcribe` / `serve --diarizer <diar_dir>`. |
 | `lunatic-local embed-voice` / `identify-voice` / `serve <spk_dir>` *(native CUDA on NVIDIA GPUs, native Vulkan on Linux AMD RDNA / Intel Xe, native Metal on Apple Silicon, pure CPU elsewhere)* | SpeechBrain ECAPA-TDNN Voice ID on a `ecapa_tdnn_speaker` checkpoint directory exported by `tools/voice_id_reference/export_ecapa.py`: 192-d embeddings (`embed-voice --json`), stateless open-set matching against inline candidates (`identify-voice --candidates file.json`), or the standalone HTTP server (`POST /v1/audio/embeddings`, `POST /v1/audio/voiceprints/identify`). Also attached beside a diariser with `--speaker-model <spk_dir>` on `serve`, `transcribe` and `diarize --format json`. |
@@ -335,6 +335,19 @@ curl -fsS http://127.0.0.1:8080/v1/models
   ]
 }
 ```
+- **Server counters (`GET /status`, also `/v1/status`):** server-lifetime counters since start for queued generation requests (`/v1/completions`, `/v1/chat/completions`, `/v1/responses`, `/v1/messages`; decision and systemone calls are not counted). Each request counts once in `requests.submitted` and once in exactly one of `requests.completed` (the reply ran to its end with the client reading), `requests.cancelled` (the client left or cancelled it) or `requests.failed` (the worker recorded an error, or a crash dropped the queue). `metrics.decode_tokens` are the tokens sent to the client after the first token of each reply and `metrics.decode_wall_ms` is the wall time from each reply's first token to its last (prefill and the first token excluded, as in the `lunatic: done` log line), so `1000 * decode_tokens / decode_wall_ms` is the decode rate excluding prefill; a one-token reply adds to neither. Like other routes, `/status` answers HTTP 503 while the server is unhealthy.
+  ```bash
+  curl -fsS http://127.0.0.1:8080/status
+  ```
+  ```json
+  {
+    "status": "ok",
+    "model": "Qwen3.5-4B",
+    "started_ms": 1798735000123,
+    "requests": { "submitted": 12, "completed": 11, "cancelled": 1, "failed": 0 },
+    "metrics": { "decode_tokens": 4096, "decode_wall_ms": 57344 }
+  }
+  ```
 - **Zero-config Pi harness discovery:** Point Pi directly at `lunatic-local` via `LLAMA_BASE_URL=http://127.0.0.1:8080 pi` (no `models.json` required); Pi queries `GET /models` and `GET /props` to auto-discover the loaded model, runtime `--ctx`, vision support, exact `/thinking` effort levels, and `/v1/systemone` classifier surface.
 
 ### Step 4: Clean Shutdown
