@@ -67,6 +67,23 @@ pub fn kv_q8_enabled() -> bool {
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
+pub(super) fn decode_ahead_enabled() -> bool {
+    !matches!(
+        std::env::var("LUNATIC_DECODE_AHEAD").ok().as_deref(),
+        Some("0" | "false" | "off")
+    )
+}
+
+pub(super) fn force_item_barrier(item: &mut Item<'_>) {
+    match item {
+        Item::Dispatch2(_, _, _, _, bar)
+        | Item::Dispatch3(_, _, _, _, _, bar)
+        | Item::DispatchIndirect(_, _, _, _, bar)
+        | Item::Fill(_, _, _, _, bar) => *bar = true,
+        _ => {}
+    }
+}
+
 pub(super) fn kv_row_bytes(kv_q8: bool, kv_paged: bool) -> u64 {
     if kv_q8 {
         if kv_paged { 2 * 65 * 4 } else { 2 * 68 * 4 }
@@ -734,6 +751,8 @@ fn pipeline_with_kv_opts(
         256,
         256,
         256,
+        32,  // OP 25: commit_prep
+        256, // OP 26: draft_ahead_prep
     ][op as usize];
     let batch_def = if batch_meta { "#define BATCH_META 1\n" } else { "" };
     let compile = |mpp_req: i32| -> Result<Pipe> {
@@ -1625,6 +1644,48 @@ struct TwoChunkPipes {
     taps_b: Option<Buf>,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct DecodeAheadLaneCfg {
+    pub(super) start_pos: u32,
+    pub(super) swa_base: u32,
+    pub(super) swa_ring: u32,
+    pub(super) glob_base: u32,
+    pub(super) glob_ring: u32,
+    pub(super) draft_w: u32,
+    pub(super) max_ver_n: u32,
+    pub(super) pad0: u32,
+}
+
+pub(super) struct DecodeAheadGpu {
+    // RecordedCmds listed FIRST so their Drop drains in-flight async GPU work before any Buf drops.
+    pub(super) single_verify_commit: Option<[RecordedCmd; 4]>,
+    pub(super) single_tail_cmds: Option<[RecordedCmd; 2]>,
+    pub(super) single_head_cmds: Option<[RecordedCmd; 2]>,
+    pub(super) batch_verify_commit: std::collections::HashMap<(u32, u32, u8, u32), RecordedCmd>,
+    pub(super) batch_tail_cmds: std::collections::HashMap<(u32, u32, u32), RecordedCmd>,
+    pub(super) batch_head_cmds: std::collections::HashMap<u32, RecordedCmd>,
+    pub(super) verifier: crate::spec_gpu::SpecVerifierGpu,
+    pub(super) cfg_buf: Buf,
+    pub(super) _emb_buf: Buf,
+    pub(super) _mask_emb_buf: Buf,
+    pub(super) _dummy_meta_buf: Option<Buf>,
+    pub(super) commit_prep_pipe: Pipe,
+    pub(super) draft_prep_pipe: Pipe,
+    pub(super) emb_row_bytes: u32,
+    pub(super) tail_includes_head: bool,
+}
+
+pub(super) struct PendingBatchAhead {
+    pub(super) ticket: vk::GpuCmdTicket,
+    pub(super) slot_ids: Vec<usize>,
+    pub(super) positions: Vec<usize>,
+    pub(super) anchors: Vec<u32>,
+    pub(super) draft_w: usize,
+    pub(super) includes_head: bool,
+    pub(super) deferred_observed: Vec<u32>,
+}
+
 pub struct Glimmer {
     decode: Vec<RecordedCmd>,
     decode_long: Option<RecordedCmd>,
@@ -1637,6 +1698,7 @@ pub struct Glimmer {
     two_chunk: Option<TwoChunkPipes>,
     verify_cmds: Option<[RecordedCmd; 4]>,
     verify_cmds_32: Option<[RecordedCmd; 2]>,
+    decode_ahead: Option<DecodeAheadGpu>,
     burst_verify: Option<(Vec<Step>, Step, usize)>,
     submission_steps: usize,
     steps: Vec<Step>,
@@ -1672,6 +1734,10 @@ pub struct Glimmer {
     batch_draft_cmds: std::collections::HashMap<(u32, u32), RecordedCmd>,
     batch_verify_cmds: std::collections::HashMap<(u32, u32, u8), RecordedCmd>,
     batch_compact_cmds: [Option<RecordedCmd>; 4],
+    pending_batch_ahead: Option<PendingBatchAhead>,
+    batch_ahead_invalidated: bool,
+    #[cfg(test)]
+    decode_ahead_override: Option<bool>,
     n_slots: usize,
     batch_ctx: u32,
     target_kv_specs: Vec<(usize, bool, usize)>, // (buf_idx, is_local_swa, row_bytes)
@@ -1697,6 +1763,35 @@ impl Glimmer {
     }
     pub fn is_kv_q8(&self) -> bool {
         self.kv_q8
+    }
+
+    pub(super) fn use_decode_ahead(&self) -> bool {
+        #[cfg(test)]
+        if let Some(ov) = self.decode_ahead_override {
+            return ov && self.decode_ahead.is_some();
+        }
+        decode_ahead_enabled() && self.decode_ahead.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_decode_ahead_override(&mut self, enabled: Option<bool>) {
+        self.decode_ahead_override = enabled;
+    }
+
+    /// Drain any in-flight multi-slot `DecodeAhead` tail before writing shared GPU buffers.
+    pub(super) fn drop_batch_decode_ahead(&mut self, gpu: &Gpu) -> Result<()> {
+        self.batch_ahead_invalidated = false;
+        if let Some(pending) = self.pending_batch_ahead.take() {
+            gpu.wait_cmd(pending.ticket)?;
+            if !pending.deferred_observed.is_empty() {
+                if let Some(ref mut d) = self.draft {
+                    if !d.shortlist_needs_reset() {
+                        d.observe_tokens(gpu, &self.buffers, self.head_buf, &pending.deferred_observed)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
     pub fn new(g: &Gguf, gpu: &Gpu, ctx: u32) -> Result<Self> {
         Self::build_with_slots(g, gpu, ctx, None, 1, None)
@@ -1789,8 +1884,8 @@ impl Glimmer {
                 && cap >= 0.0,
             "invalid Glimmer numerical metadata"
         );
-        let (emb, ty) = check_tensor(g, "token_embd.weight", &[h as u64, vocab as u64])?;
-        let emb_type = gguf::GgufType::from_u32(ty)
+        let (emb, emb_ggml_ty) = check_tensor(g, "token_embd.weight", &[h as u64, vocab as u64])?;
+        let emb_type = gguf::GgufType::from_u32(emb_ggml_ty)
             .and_then(quant::Canonical::from_ggml)
             .context("invalid embedding type")?;
         let streaming =
@@ -2704,6 +2799,180 @@ impl Glimmer {
                 quant::dequant_row(emb_type, &src_slice[off..off + emb_row_bytes], &mut mask_emb_row);
             }
         }
+        let can_gpu_embed = (h as usize).is_multiple_of(emb_type.block_elems() as usize)
+            && (h as usize).is_multiple_of(4)
+            && matches!(emb_ggml_ty, 0 | 1 | 2 | 3 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 16..=18 | 20..=23 | 30);
+        let decode_ahead = if resident
+            && can_gpu_embed
+            && draft.is_some()
+            && compact_frame_buf.is_some()
+            && !compact_kv_pipes.is_empty()
+        {
+            let map = g.primary_mapping().0;
+            let try_build = || -> Result<Option<DecodeAheadGpu>> {
+                let emb_buf = match gpu.import_from_mmap(&map, emb as u64, emb_total_bytes as u64) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        eprintln!("Glimmer: DecodeAhead disabled (token_embd import failed: {err})");
+                        return Ok(None);
+                    }
+                };
+                if gpu.has_metal4() && gpu.nonresident_import_bytes() > 0 {
+                    drop(emb_buf);
+                    let _ = gpu.nonresident_import_bytes();
+                    eprintln!("Glimmer: DecodeAhead disabled (token_embd import exceeds Metal 4 working set)");
+                    return Ok(None);
+                }
+                let d = draft.as_ref().unwrap();
+                let cfb = compact_frame_buf.as_ref().unwrap();
+                let verifier = crate::spec_gpu::SpecVerifierGpu::new(
+                    gpu,
+                    &p.buffers[d.top64_buf()],
+                    &p.buffers[d.winners_buf()],
+                    slots.max(1),
+                )?;
+                let cfg_buf = gpu.alloc(
+                    (batch::MAX_METAL_SLOTS * std::mem::size_of::<DecodeAheadLaneCfg>()) as u64,
+                )?;
+                let mask_emb_buf = gpu.alloc((h as usize * 4) as u64)?;
+                gpu.write_buf(&mask_emb_buf, bytemuck::cast_slice(&mask_emb_row))?;
+                let dummy_meta_buf = if p.batch_meta.is_none() {
+                    Some(gpu.alloc(16)?)
+                } else {
+                    None
+                };
+                if gpu.has_metal4() && gpu.nonresident_import_bytes() > 0 {
+                    drop(dummy_meta_buf);
+                    drop(mask_emb_buf);
+                    drop(cfg_buf);
+                    drop(verifier);
+                    drop(emb_buf);
+                    let _ = gpu.nonresident_import_bytes();
+                    eprintln!("Glimmer: DecodeAhead disabled (buffers exceed Metal 4 working set)");
+                    return Ok(None);
+                }
+                let meta_ref = match p.batch_meta {
+                    Some(idx) => &p.buffers[idx],
+                    None => dummy_meta_buf.as_ref().unwrap(),
+                };
+                let commit_prep_pipe = pipeline(
+                    gpu,
+                    25,
+                    0,
+                    &[verifier.lanes_out_buf(), &cfg_buf, cfb],
+                )?;
+                let draft_prep_pipe = pipeline(
+                    gpu,
+                    26,
+                    emb_ggml_ty,
+                    &[
+                        &emb_buf,
+                        &mask_emb_buf,
+                        verifier.lanes_out_buf(),
+                        &cfg_buf,
+                        &p.buffers[0],
+                        &p.buffers[1],
+                        meta_ref,
+                    ],
+                )?;
+                let tail_includes_head = !d.has_dynamic_shortlist();
+                let spec_push_1 = crate::spec_gpu::SpecVerifierGpu::push_bytes(1);
+                let op25_push_1: [u32; 8] = [1, 0, 0, 0, 0, 0, 0, 0];
+                let rec_vc = |n: u32, mode: VerifyMode| -> Result<RecordedCmd> {
+                    let end = p.steps.len()
+                        - if mode.uses_verify_head(head_is_q4ku) {
+                            head_steps
+                        } else {
+                            0
+                        };
+                    let mut items = Vec::with_capacity(end + compact_kv_pipes.len() + 68);
+                    for s in &p.steps[..end] {
+                        mode.push_target_items(s, n, Projection::for_rows(n), AttnMode::Tree, &mut items);
+                    }
+                    items.extend(d.tail(mode).map(|s| s.item(n)));
+                    items.push(verifier.item(&spec_push_1, 1, true));
+                    items.push(Item::Dispatch2(
+                        &commit_prep_pipe,
+                        bytemuck::cast_slice(&op25_push_1),
+                        1,
+                        1,
+                        true,
+                    ));
+                    for (ci, (pipe, params, gx, _)) in compact_kv_pipes.iter().enumerate() {
+                        items.push(Item::Dispatch2(
+                            pipe,
+                            bytemuck::cast_slice(params),
+                            *gx,
+                            1,
+                            ci == 0,
+                        ));
+                    }
+                    gpu.record_items(&items)
+                };
+                let sampled_mode = VerifyMode::sampled(kv_q8 && !kv_paged);
+                let single_verify_commit = Some([
+                    rec_vc(8, VerifyMode::Greedy)?,
+                    rec_vc(16, VerifyMode::Greedy)?,
+                    rec_vc(8, sampled_mode)?,
+                    rec_vc(16, sampled_mode)?,
+                ]);
+                let gx_prep = (h / 4).div_ceil(256);
+                let rec_tail = |n: u32| -> Result<RecordedCmd> {
+                    let op26_push: [u32; 8] = [h, vocab, 1, 0, emb_row_bytes as u32, n, 0, 0];
+                    let mut items = Vec::with_capacity(132);
+                    items.push(Item::Dispatch2(
+                        &draft_prep_pipe,
+                        bytemuck::cast_slice(&op26_push),
+                        gx_prep,
+                        n,
+                        true,
+                    ));
+                    let after_prep = items.len();
+                    d.push_single_tail_items(n, tail_includes_head, &mut items);
+                    if let Some(first_layer_item) = items.get_mut(after_prep) {
+                        force_item_barrier(first_layer_item);
+                    }
+                    gpu.record_items(&items)
+                };
+                let single_tail_cmds = Some([rec_tail(8)?, rec_tail(16)?]);
+                let single_head_cmds = if !tail_includes_head {
+                    let rec_head = |n: u32| -> Result<RecordedCmd> {
+                        let mut items = Vec::with_capacity(8);
+                        d.push_single_head_items(n, &mut items);
+                        gpu.record_items(&items)
+                    };
+                    Some([rec_head(8)?, rec_head(16)?])
+                } else {
+                    None
+                };
+                Ok(Some(DecodeAheadGpu {
+                    single_verify_commit,
+                    single_tail_cmds,
+                    single_head_cmds,
+                    batch_verify_commit: std::collections::HashMap::new(),
+                    batch_tail_cmds: std::collections::HashMap::new(),
+                    batch_head_cmds: std::collections::HashMap::new(),
+                    verifier,
+                    cfg_buf,
+                    _emb_buf: emb_buf,
+                    _mask_emb_buf: mask_emb_buf,
+                    _dummy_meta_buf: dummy_meta_buf,
+                    commit_prep_pipe,
+                    draft_prep_pipe,
+                    emb_row_bytes: emb_row_bytes as u32,
+                    tail_includes_head,
+                }))
+            };
+            match try_build() {
+                Ok(da) => da,
+                Err(err) => {
+                    eprintln!("Glimmer: DecodeAhead init failed ({err}); falling back to CPU verify");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Ok(Self {
             draft,
             decode,
@@ -2717,6 +2986,7 @@ impl Glimmer {
             two_chunk,
             verify_cmds,
             verify_cmds_32,
+            decode_ahead,
             burst_verify,
             submission_steps,
             steps: p.steps,
@@ -2750,6 +3020,10 @@ impl Glimmer {
             batch_draft_cmds: std::collections::HashMap::new(),
             batch_verify_cmds: std::collections::HashMap::new(),
             batch_compact_cmds: [None, None, None, None],
+            pending_batch_ahead: None,
+            batch_ahead_invalidated: false,
+            #[cfg(test)]
+            decode_ahead_override: None,
             n_slots: slots,
             batch_ctx,
             target_kv_specs,
@@ -2892,6 +3166,7 @@ impl Glimmer {
     }
 
     fn run_token(&mut self, gpu: &Gpu, token: u32, sampled: bool) -> Result<()> {
+        self.drop_batch_decode_ahead(gpu)?;
         // Unpaged Q8 sampled verification uses the exact OP 3 decode reduction even
         // past the long-context threshold. Plain sampled unpaged Q8 steps must match it bit-for-bit.
         let exact_q8 = sampled && self.kv_q8 && !self.kv_paged;
@@ -2899,6 +3174,7 @@ impl Glimmer {
         self.run_projected_inner(gpu, &[token], true, VerifyMode::None, Projection::Decode, split, exact_q8, false, None)
     }
     fn run_greedy_step(&mut self, gpu: &Gpu, token: u32) -> Result<u32> {
+        self.drop_batch_decode_ahead(gpu)?;
         let pos = self.history.len();
         ensure!(pos + 1 <= self.ctx, "Glimmer context exceeded");
         let inputs = self.embed_tokens(&[token])?;
@@ -2919,6 +3195,7 @@ impl Glimmer {
         Ok(out[0])
     }
     fn run_inner(&mut self, gpu: &Gpu, ids: &[u32], head: bool, verify: VerifyMode) -> Result<()> {
+        self.drop_batch_decode_ahead(gpu)?;
         self.run_projected(gpu, ids, head, verify, Projection::for_rows(ids.len() as u32), false, None)
     }
     #[allow(clippy::too_many_arguments)]
@@ -3425,6 +3702,7 @@ impl Glimmer {
         tree: &DraftTree,
         verify: VerifyMode,
     ) -> Result<()> {
+        self.drop_batch_decode_ahead(gpu)?;
         let pos = self.history.len();
         let n = tree.tokens.len();
         ensure!(
@@ -3524,6 +3802,7 @@ impl Glimmer {
         path: &[usize],
         emitted: usize,
     ) -> Result<()> {
+        self.drop_batch_decode_ahead(gpu)?;
         if !self.write_compact_frame(gpu, start, path, emitted)? {
             return Ok(());
         }
@@ -3544,6 +3823,10 @@ impl Glimmer {
     }
 
     pub fn reset(&mut self) {
+        self.batch_ahead_invalidated = true;
+        if let Some(ref mut pending) = self.pending_batch_ahead {
+            pending.deferred_observed.clear();
+        }
         self.history.clear();
         self.oldest = 0;
         self.live_saved_logits = None;
@@ -4053,6 +4336,7 @@ impl Glimmer {
     }
 
     fn prefill(&mut self, gpu: &Gpu, ids: &[u32], head: bool, embs: Option<&[f32]>) -> Result<usize> {
+        self.drop_batch_decode_ahead(gpu)?;
         ensure!(
             !ids.is_empty() && ids.len() <= self.ctx,
             "invalid Glimmer prompt length"
@@ -4153,6 +4437,7 @@ impl Glimmer {
         prefix: &[u32],
         suffixes: &[&[u32]],
     ) -> Result<(Vec<Vec<f32>>, usize)> {
+        self.drop_batch_decode_ahead(gpu)?;
         if suffixes.is_empty() {
             return Ok((Vec::new(), 0));
         }
@@ -4420,6 +4705,7 @@ impl Glimmer {
         if self.draft.is_some() && embs.is_none() && !has_pp {
             self.observe_draft_tokens(gpu, ids)?;
             if let Err(err) = self.speculate(gpu, count, sampling, prediction, views, sink) {
+                let _ = gpu.settle_async();
                 self.reset();
                 return Err(err);
             }
