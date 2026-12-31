@@ -3878,6 +3878,126 @@ pub struct Glm5ArgmaxArgs {
 }
 const _: () = assert!(std::mem::size_of::<Glm5ArgmaxArgs>() == 32);
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5MhcNormArgs {
+    pub streams: DPtr,
+    pub flat_out: DPtr,
+    pub num_tokens: i32,
+    pub flat_dim: i32,
+    pub rms_eps: f32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5MhcNormArgs>() == 32);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5MhcFinishArgs {
+    pub streams: DPtr,
+    pub proj_in: DPtr,
+    pub base: DPtr,
+    pub scale: DPtr,
+    pub ln_w: DPtr,
+    pub post_out: DPtr,
+    pub comb_out: DPtr,
+    pub normed_out: DPtr,
+    pub num_tokens: i32,
+    pub dim: i32,
+    pub sinkhorn_iters: i32,
+    pub _pad: i32,
+    pub hc_eps: f32,
+    pub rms_eps: f32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5MhcFinishArgs>() == 88);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5MoeTileArgs {
+    pub topk_idx: DPtr,
+    pub sorted_pairs: DPtr,
+    pub tile_exp: DPtr,
+    pub tile_start: DPtr,
+    pub tile_cnt: DPtr,
+    pub num_tiles_out: DPtr,
+    pub total_pairs: i32,
+    pub n_experts: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5MoeTileArgs>() == 56);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5MoeGroupedGuArgs {
+    pub x: DPtr,
+    pub sorted_pairs: DPtr,
+    pub tile_exp: DPtr,
+    pub tile_start: DPtr,
+    pub tile_cnt: DPtr,
+    pub num_tiles: DPtr,
+    pub gate_codes: DPtr,
+    pub gate_params: DPtr,
+    pub gate_scales: DPtr,
+    pub up_codes: DPtr,
+    pub up_params: DPtr,
+    pub up_scales: DPtr,
+    pub mid_out: DPtr,
+    pub top_k: i32,
+    pub dim: i32,
+    pub inter_local: i32,
+    pub limit: f32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5MoeGroupedGuArgs>() == 120);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5MoeGroupedDnArgs {
+    pub mid: DPtr,
+    pub topk_w: DPtr,
+    pub sorted_pairs: DPtr,
+    pub tile_exp: DPtr,
+    pub tile_start: DPtr,
+    pub tile_cnt: DPtr,
+    pub num_tiles: DPtr,
+    pub down_codes: DPtr,
+    pub down_params: DPtr,
+    pub down_scales: DPtr,
+    pub acc_f32: DPtr,
+    pub top_k: i32,
+    pub dim: i32,
+    pub inter_local: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5MoeGroupedDnArgs>() == 104);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5CastArgs {
+    pub src: DPtr,
+    pub dst: DPtr,
+    pub n_elems: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5CastArgs>() == 24);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5MlaSplitkArgs {
+    pub q_abs: DPtr,
+    pub c_kv: DPtr,
+    pub topk_idx: DPtr,
+    pub sel_counts: DPtr,
+    pub part_out: DPtr,
+    pub part_ml: DPtr,
+    pub out_lat: DPtr,
+    pub pos_ptr: DPtr,
+    pub start_pos: i32,
+    pub n_heads: i32,
+    pub kv_rank: i32,
+    pub max_sel: i32,
+    pub n_splits: i32,
+    pub scale: f32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5MlaSplitkArgs>() == 88);
+
 impl_kargs!(
     Glm5EmbedArgs,
     Glm5NormArgs,
@@ -3886,6 +4006,13 @@ impl_kargs!(
     Glm5MoeGateUpArgs,
     Glm5MoeDownArgs,
     Glm5ArgmaxArgs,
+    Glm5MhcNormArgs,
+    Glm5MhcFinishArgs,
+    Glm5MoeTileArgs,
+    Glm5MoeGroupedGuArgs,
+    Glm5MoeGroupedDnArgs,
+    Glm5CastArgs,
+    Glm5MlaSplitkArgs,
     Glm5MhcPrepArgs,
     Glm5MhcCombineArgs,
     Glm5MhcHeadArgs,

@@ -30,7 +30,7 @@ impl Glm5TpShard {
 }
 
 pub struct Glm5HcGpu {
-    pub fn_w: DeviceBuffer,  // [24, 4 * hidden] f32
+    pub fn_w: QscLinear,     // [24, 4 * hidden] bf16
     pub base: DeviceBuffer,  // [24] f32
     pub scale: DeviceBuffer, // [3] f32
 }
@@ -87,7 +87,7 @@ pub struct Glm5MoEGpu {
     pub is_nvfp4: bool,
     pub n_experts: usize,
     pub inter_local: usize,
-    pub router_w: DeviceBuffer,            // [n_experts, hidden] f32
+    pub router_w: QscLinear,               // [n_experts, hidden] bf16
     pub router_bias: DeviceBuffer,         // [n_experts] f32
     pub gate_codes: DeviceBuffer,          // [E, inter_local, hidden/2] u8 or [E, inter_local, hidden] bf16
     pub gate_params: Option<DeviceBuffer>, // [E, inter_local, hidden/16] fp8_e4m3
@@ -313,6 +313,7 @@ fn load_hc(
     st: &Safetensors,
     lp: &str,
     which: &str,
+    flat_dim: usize,
     vram: &mut usize,
 ) -> Result<Glm5HcGpu> {
     // Support both NVIDIA checkpoint naming (`hc_attn_fn`) and transformers naming (`attn_hc.fn`).
@@ -329,11 +330,11 @@ fn load_hc(
             format!("{lp}.{which}_hc.scale"),
         )
     };
-    let fn_f32 = st.read_f32(&fn_name)?;
+    let fn_w = load_bf16_linear(ctx, st, &fn_name, 0, 24, 0, flat_dim, vram)?;
     let base_f32 = st.read_f32(&base_name)?;
     let scale_f32 = st.read_f32(&scale_name)?;
     Ok(Glm5HcGpu {
-        fn_w: upload_raw(ctx, bytemuck::cast_slice(&fn_f32), vram)?,
+        fn_w,
         base: upload_raw(ctx, bytemuck::cast_slice(&base_f32), vram)?,
         scale: upload_raw(ctx, bytemuck::cast_slice(&scale_f32), vram)?,
     })
@@ -429,7 +430,7 @@ impl Glm5Weights {
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for li in 0..cfg.num_hidden_layers {
             let lp = format!("{base_prefix}.layers.{li}");
-            let hc_attn = load_hc(ctx, &st, &lp, "attn", &mut vram)?;
+            let hc_attn = load_hc(ctx, &st, &lp, "attn", 4 * d, &mut vram)?;
             let input_layernorm = upload_raw(
                 ctx,
                 &read_bf16_bytes(&st, &format!("{lp}.input_layernorm.weight"))?,
@@ -584,7 +585,7 @@ impl Glm5Weights {
                 }
             };
 
-            let hc_ffn = load_hc(ctx, &st, &lp, "ffn", &mut vram)?;
+            let hc_ffn = load_hc(ctx, &st, &lp, "ffn", 4 * d, &mut vram)?;
             let post_attention_layernorm = upload_raw(
                 ctx,
                 &read_bf16_bytes(&st, &format!("{lp}.post_attention_layernorm.weight"))?,
@@ -612,9 +613,8 @@ impl Glm5Weights {
                 Glm5MlpKind::Sparse => {
                     let n_exp = cfg.n_routed_experts;
                     let (i0, inter_loc) = shard.split_range(cfg.moe_intermediate_size);
-                    let rw = st.read_f32(&format!("{lp}.mlp.gate.weight"))?;
+                    let router_w = load_bf16_linear(ctx, &st, &format!("{lp}.mlp.gate.weight"), 0, n_exp, 0, d, &mut vram)?;
                     let rb = st.read_f32(&format!("{lp}.mlp.gate.e_score_correction_bias"))?;
-                    let router_w = upload_raw(ctx, bytemuck::cast_slice(&rw), &mut vram)?;
                     let router_bias = upload_raw(ctx, bytemuck::cast_slice(&rb), &mut vram)?;
 
                     let shared_inter = cfg.moe_intermediate_size * cfg.n_shared_experts;

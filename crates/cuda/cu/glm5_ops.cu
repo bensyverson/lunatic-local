@@ -280,6 +280,112 @@ struct Glm5MoeRouterArgs {
 };
 static_assert(sizeof(Glm5MoeRouterArgs) == 56, "Glm5MoeRouterArgs layout");
 
+struct Glm5MhcNormArgs {
+    const bf16_t* streams;
+    bf16_t* flat_out;
+    int32_t num_tokens;
+    int32_t flat_dim;
+    float rms_eps;
+    int32_t _pad;
+};
+static_assert(sizeof(Glm5MhcNormArgs) == 32, "Glm5MhcNormArgs layout");
+
+struct Glm5MhcFinishArgs {
+    const bf16_t* streams;
+    const float* proj_in;
+    const float* base;
+    const float* scale;
+    const bf16_t* ln_w;
+    float* post_out;
+    float* comb_out;
+    bf16_t* normed_out;
+    int32_t num_tokens;
+    int32_t dim;
+    int32_t sinkhorn_iters;
+    int32_t _pad;
+    float hc_eps;
+    float rms_eps;
+};
+static_assert(sizeof(Glm5MhcFinishArgs) == 88, "Glm5MhcFinishArgs layout");
+
+struct Glm5MoeTileArgs {
+    const int32_t* topk_idx;
+    int32_t* sorted_pairs;
+    int32_t* tile_exp;
+    int32_t* tile_start;
+    int32_t* tile_cnt;
+    int32_t* num_tiles_out;
+    int32_t total_pairs;
+    int32_t n_experts;
+};
+static_assert(sizeof(Glm5MoeTileArgs) == 56, "Glm5MoeTileArgs layout");
+
+struct Glm5MoeGroupedGuArgs {
+    const bf16_t* x;
+    const int32_t* sorted_pairs;
+    const int32_t* tile_exp;
+    const int32_t* tile_start;
+    const int32_t* tile_cnt;
+    const int32_t* num_tiles;
+    const uint8_t* gate_codes;
+    const uint8_t* gate_params;
+    const float* gate_scales;
+    const uint8_t* up_codes;
+    const uint8_t* up_params;
+    const float* up_scales;
+    bf16_t* mid_out;
+    int32_t top_k;
+    int32_t dim;
+    int32_t inter_local;
+    float limit;
+};
+static_assert(sizeof(Glm5MoeGroupedGuArgs) == 120, "Glm5MoeGroupedGuArgs layout");
+
+struct Glm5MoeGroupedDnArgs {
+    const bf16_t* mid;
+    const float* topk_w;
+    const int32_t* sorted_pairs;
+    const int32_t* tile_exp;
+    const int32_t* tile_start;
+    const int32_t* tile_cnt;
+    const int32_t* num_tiles;
+    const uint8_t* down_codes;
+    const uint8_t* down_params;
+    const float* down_scales;
+    float* acc_f32;
+    int32_t top_k;
+    int32_t dim;
+    int32_t inter_local;
+    int32_t _pad;
+};
+static_assert(sizeof(Glm5MoeGroupedDnArgs) == 104, "Glm5MoeGroupedDnArgs layout");
+
+struct Glm5CastArgs {
+    const void* src;
+    void* dst;
+    int32_t n_elems;
+    int32_t _pad;
+};
+static_assert(sizeof(Glm5CastArgs) == 24, "Glm5CastArgs layout");
+
+struct Glm5MlaSplitkArgs {
+    const bf16_t* q_abs;
+    const bf16_t* c_kv;
+    const int32_t* topk_idx;
+    const int32_t* sel_counts;
+    float* part_out;   // [n_heads, n_splits, kv_rank]
+    float* part_ml;    // [n_heads, n_splits, 2] (m, l)
+    bf16_t* out_lat;   // [n_heads, kv_rank]
+    const int32_t* pos_ptr;
+    int32_t start_pos;
+    int32_t n_heads;
+    int32_t kv_rank;
+    int32_t max_sel;
+    int32_t n_splits;
+    float scale;
+};
+static_assert(sizeof(Glm5MlaSplitkArgs) == 88, "Glm5MlaSplitkArgs layout");
+
 // ============================================================================
 // Device helpers
 // ============================================================================
@@ -810,8 +916,27 @@ __device__ void glm5_mla_per_head_gemv_impl(const Glm5MlaAbsorbArgs& a) {
     const bf16_t* w = a.w + ((size_t)h * a.out_dim + o) * a.in_dim;
 
     float acc = 0.0f;
-    for (int i = lane; i < a.in_dim; i += 32) {
-        acc += bf16_to_f32(x[i]) * bf16_to_f32(w[i]);
+    if ((a.in_dim & 7) == 0) {
+        int n8 = a.in_dim >> 3;
+        const uint4* x8 = reinterpret_cast<const uint4*>(x);
+        const uint4* w8 = reinterpret_cast<const uint4*>(w);
+        for (int i = lane; i < n8; i += 32) {
+            uint4 xv = __ldg(x8 + i);
+            uint4 wv = __ldg(w8 + i);
+            const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float2 xf = __bfloat1622float2(x2[k]);
+                float2 wf = __bfloat1622float2(w2[k]);
+                acc = fmaf(xf.x, wf.x, acc);
+                acc = fmaf(xf.y, wf.y, acc);
+            }
+        }
+    } else {
+        for (int i = lane; i < a.in_dim; i += 32) {
+            acc += bf16_to_f32(x[i]) * bf16_to_f32(w[i]);
+        }
     }
     acc = glm5_warp_sum(acc);
     if (lane == 0) {
@@ -828,26 +953,28 @@ extern "C" __global__ void glm5_mla_project_v(Glm5MlaAbsorbArgs a) {
 }
 
 extern "C" __global__ void glm5_mla_decode_mqa(Glm5MlaAttnArgs a) {
-    // Grid: num_tokens * n_heads, Block: 128
+    // Grid: num_tokens * n_heads, Block: 128 (4 warps; for kv_rank <= 512, 4 elems/thread in registers!)
     int th = blockIdx.x;
     int total = a.num_tokens * a.n_heads;
     if (th >= total) return;
     int tok = th / a.n_heads;
     int h = th - tok * a.n_heads;
     int tid = threadIdx.x;
-    int bdim = blockDim.x;
     int kv_rank = a.kv_rank;
 
-    __shared__ float s_q[512];
-    __shared__ float s_acc[512];
     __shared__ float smem[32];
 
     const bf16_t* q_ptr = a.q_abs + ((size_t)tok * a.n_heads + h) * kv_rank;
-    for (int r = tid; r < kv_rank; r += bdim) {
-        s_q[r] = bf16_to_f32(q_ptr[r]);
-        s_acc[r] = 0.0f;
+    int r4 = tid * 4;
+    float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+    if (r4 < kv_rank) {
+        uint2 qv = __ldg(reinterpret_cast<const uint2*>(q_ptr + r4));
+        const __nv_bfloat162* q2v = reinterpret_cast<const __nv_bfloat162*>(&qv);
+        float2 f0 = __bfloat1622float2(q2v[0]);
+        float2 f1 = __bfloat1622float2(q2v[1]);
+        q0 = f0.x; q1 = f0.y; q2 = f1.x; q3 = f1.y;
     }
-    __syncthreads();
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
 
     int q_pos = (a.pos_ptr ? *a.pos_ptr : a.start_pos) + tok;
     int n_keys = (a.topk_idx && a.sel_counts) ? a.sel_counts[tok] : (q_pos + 1);
@@ -859,12 +986,16 @@ extern "C" __global__ void glm5_mla_decode_mqa(Glm5MlaAttnArgs a) {
     for (int i = 0; i < n_keys; ++i) {
         int k_pos = idx_row ? idx_row[i] : i;
         if (k_pos < 0 || k_pos > q_pos) continue;
-        const bf16_t* kv = a.c_kv + (size_t)k_pos * kv_rank;
-
-        float dot = 0.0f;
-        for (int r = tid; r < kv_rank; r += bdim) {
-            dot += s_q[r] * bf16_to_f32(kv[r]);
+        float k0 = 0.0f, k1 = 0.0f, k2 = 0.0f, k3 = 0.0f;
+        if (r4 < kv_rank) {
+            const bf16_t* kv = a.c_kv + (size_t)k_pos * kv_rank + r4;
+            uint2 kv2 = __ldg(reinterpret_cast<const uint2*>(kv));
+            const __nv_bfloat162* k2v = reinterpret_cast<const __nv_bfloat162*>(&kv2);
+            float2 f0 = __bfloat1622float2(k2v[0]);
+            float2 f1 = __bfloat1622float2(k2v[1]);
+            k0 = f0.x; k1 = f0.y; k2 = f1.x; k3 = f1.y;
         }
+        float dot = q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3;
         float score = glm5_block_sum(dot, smem) * a.scale;
 
         float m_new = fmaxf(m_run, score);
@@ -873,16 +1004,301 @@ extern "C" __global__ void glm5_mla_decode_mqa(Glm5MlaAttnArgs a) {
         l_run = l_run * alpha + p;
         m_run = m_new;
 
-        for (int r = tid; r < kv_rank; r += bdim) {
-            s_acc[r] = s_acc[r] * alpha + p * bf16_to_f32(kv[r]);
+        a0 = fmaf(p, k0, a0 * alpha);
+        a1 = fmaf(p, k1, a1 * alpha);
+        a2 = fmaf(p, k2, a2 * alpha);
+        a3 = fmaf(p, k3, a3 * alpha);
+    }
+
+    if (r4 < kv_rank) {
+        float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+        bf16_t* out_ptr = a.out_lat + ((size_t)tok * a.n_heads + h) * kv_rank + r4;
+        out_ptr[0] = f32_to_bf16(a0 * inv_l);
+        out_ptr[1] = f32_to_bf16(a1 * inv_l);
+        out_ptr[2] = f32_to_bf16(a2 * inv_l);
+        out_ptr[3] = f32_to_bf16(a3 * inv_l);
+    }
+}
+
+extern "C" __global__ void glm5_mla_decode_mqa_splitk(Glm5MlaSplitkArgs a) {
+    // Grid: (n_heads, n_splits, 1), Block: 128 (m == 1 decode)
+    int h = blockIdx.x;
+    int sp = blockIdx.y;
+    if (h >= a.n_heads || sp >= a.n_splits) return;
+    int tid = threadIdx.x;
+    int kv_rank = a.kv_rank;
+    int r4 = tid * 4;
+
+    __shared__ float smem[32];
+
+    const bf16_t* q_ptr = a.q_abs + (size_t)h * kv_rank;
+    float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+    if (r4 < kv_rank) {
+        uint2 qv = __ldg(reinterpret_cast<const uint2*>(q_ptr + r4));
+        const __nv_bfloat162* q2v = reinterpret_cast<const __nv_bfloat162*>(&qv);
+        float2 f0 = __bfloat1622float2(q2v[0]);
+        float2 f1 = __bfloat1622float2(q2v[1]);
+        q0 = f0.x; q1 = f0.y; q2 = f1.x; q3 = f1.y;
+    }
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    int q_pos = a.pos_ptr ? *a.pos_ptr : a.start_pos;
+    int n_keys = (a.topk_idx && a.sel_counts) ? a.sel_counts[0] : (q_pos + 1);
+    int chunk = (n_keys + a.n_splits - 1) / a.n_splits;
+    int i0 = sp * chunk;
+    int i1 = i0 + chunk;
+    if (i1 > n_keys) i1 = n_keys;
+
+    float m_run = -1e30f;
+    float l_run = 0.0f;
+
+    for (int i = i0; i < i1; ++i) {
+        int k_pos = a.topk_idx ? a.topk_idx[i] : i;
+        if (k_pos < 0 || k_pos > q_pos) continue;
+        float k0 = 0.0f, k1 = 0.0f, k2 = 0.0f, k3 = 0.0f;
+        if (r4 < kv_rank) {
+            const bf16_t* kv = a.c_kv + (size_t)k_pos * kv_rank + r4;
+            uint2 kv2 = __ldg(reinterpret_cast<const uint2*>(kv));
+            const __nv_bfloat162* k2v = reinterpret_cast<const __nv_bfloat162*>(&kv2);
+            float2 f0 = __bfloat1622float2(k2v[0]);
+            float2 f1 = __bfloat1622float2(k2v[1]);
+            k0 = f0.x; k1 = f0.y; k2 = f1.x; k3 = f1.y;
+        }
+        float dot = q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3;
+        float score = glm5_block_sum(dot, smem) * a.scale;
+
+        float m_new = fmaxf(m_run, score);
+        float alpha = expf(m_run - m_new);
+        float p = expf(score - m_new);
+        l_run = l_run * alpha + p;
+        m_run = m_new;
+
+        a0 = fmaf(p, k0, a0 * alpha);
+        a1 = fmaf(p, k1, a1 * alpha);
+        a2 = fmaf(p, k2, a2 * alpha);
+        a3 = fmaf(p, k3, a3 * alpha);
+    }
+
+    size_t p_off = ((size_t)h * a.n_splits + sp) * kv_rank;
+    if (r4 < kv_rank) {
+        a.part_out[p_off + r4 + 0] = a0;
+        a.part_out[p_off + r4 + 1] = a1;
+        a.part_out[p_off + r4 + 2] = a2;
+        a.part_out[p_off + r4 + 3] = a3;
+    }
+    if (tid == 0) {
+        size_t ml_off = ((size_t)h * a.n_splits + sp) * 2;
+        a.part_ml[ml_off + 0] = m_run;
+        a.part_ml[ml_off + 1] = l_run;
+    }
+}
+
+extern "C" __global__ void glm5_mla_reduce_splitk(Glm5MlaSplitkArgs a) {
+    // Grid: (n_heads, 1, 1), Block: 128
+    int h = blockIdx.x;
+    if (h >= a.n_heads) return;
+    int tid = threadIdx.x;
+    int kv_rank = a.kv_rank;
+    int r4 = tid * 4;
+    if (r4 >= kv_rank) return;
+
+    float m_max = -1e30f;
+    for (int sp = 0; sp < a.n_splits; ++sp) {
+        float mp = a.part_ml[((size_t)h * a.n_splits + sp) * 2 + 0];
+        if (mp > m_max) m_max = mp;
+    }
+    float l_sum = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    for (int sp = 0; sp < a.n_splits; ++sp) {
+        size_t ml_off = ((size_t)h * a.n_splits + sp) * 2;
+        float mp = a.part_ml[ml_off + 0];
+        float lp = a.part_ml[ml_off + 1];
+        if (lp <= 0.0f) continue;
+        float scale = expf(mp - m_max);
+        l_sum += lp * scale;
+        size_t p_off = ((size_t)h * a.n_splits + sp) * kv_rank + r4;
+        o0 = fmaf(scale, a.part_out[p_off + 0], o0);
+        o1 = fmaf(scale, a.part_out[p_off + 1], o1);
+        o2 = fmaf(scale, a.part_out[p_off + 2], o2);
+        o3 = fmaf(scale, a.part_out[p_off + 3], o3);
+    }
+    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    bf16_t* out_ptr = a.out_lat + (size_t)h * kv_rank + r4;
+    out_ptr[0] = f32_to_bf16(o0 * inv_l);
+    out_ptr[1] = f32_to_bf16(o1 * inv_l);
+    out_ptr[2] = f32_to_bf16(o2 * inv_l);
+    out_ptr[3] = f32_to_bf16(o3 * inv_l);
+}
+
+extern "C" __global__ void glm5_dsa_score_groups(Glm5DsaScoreTopkArgs a) {
+    // Grid: (ceil(max_groups / 8), num_tokens, 1), Block: 256 (8 warps = 8 groups)
+    int tok = blockIdx.y;
+    if (tok >= a.num_tokens) return;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int g = blockIdx.x * 8 + warp;
+
+    int q_pos = (a.pos_ptr ? *a.pos_ptr : a.start_pos) + tok;
+    int n_valid = q_pos + 1;
+    int n_complete = n_valid >> 2;
+    int topk_groups = a.topk_tokens >> 2;
+    if (n_complete <= topk_groups || g >= n_complete) return;
+
+    int hd = a.head_dim; // 128 -> 4 elems per lane
+    int d4 = lane * 4;
+    float k0 = 0.0f, k1 = 0.0f, k2 = 0.0f, k3 = 0.0f;
+    if (d4 < hd) {
+        uint2 kv = __ldg(reinterpret_cast<const uint2*>(a.k_pool + (size_t)g * hd + d4));
+        const __nv_bfloat162* k2v = reinterpret_cast<const __nv_bfloat162*>(&kv);
+        float2 f0 = __bfloat1622float2(k2v[0]);
+        float2 f1 = __bfloat1622float2(k2v[1]);
+        k0 = f0.x; k1 = f0.y; k2 = f1.x; k3 = f1.y;
+    }
+
+    float scale = rsqrtf((float)hd);
+    const bf16_t* q_row = a.q_idx + (size_t)tok * a.n_heads * hd;
+    const bf16_t* w_tok = a.weights_in + (size_t)tok * a.n_heads;
+    float s = 0.0f;
+    #pragma unroll 1
+    for (int h = 0; h < a.n_heads; ++h) {
+        float dot = 0.0f;
+        if (d4 < hd) {
+            uint2 qv = __ldg(reinterpret_cast<const uint2*>(q_row + d4));
+            const __nv_bfloat162* q2v = reinterpret_cast<const __nv_bfloat162*>(&qv);
+            float2 f0 = __bfloat1622float2(q2v[0]);
+            float2 f1 = __bfloat1622float2(q2v[1]);
+            dot = f0.x * k0 + f0.y * k1 + f1.x * k2 + f1.y * k3;
+        }
+        dot = glm5_warp_sum(dot) * scale;
+        if (lane == 0 && dot > 0.0f) {
+            s += bf16_to_f32(w_tok[h]) * dot;
+        }
+        q_row += hd;
+    }
+    if (lane == 0) {
+        a.scores_scratch[(size_t)tok * a.max_groups + g] = s;
+    }
+}
+
+extern "C" __global__ void glm5_dsa_select_topk(Glm5DsaScoreTopkArgs a) {
+    // Grid: (num_tokens, 1, 1), Block: 256
+    int tok = blockIdx.x;
+    if (tok >= a.num_tokens) return;
+    int tid = threadIdx.x;
+    int bdim = blockDim.x;
+
+    int q_pos = (a.pos_ptr ? *a.pos_ptr : a.start_pos) + tok;
+    int n_valid = q_pos + 1;
+    int n_complete = n_valid >> 2;
+    int tail_start = n_complete << 2;
+    int tail_len = n_valid - tail_start;
+    int topk_groups = a.topk_tokens >> 2;
+    int k_groups = (n_complete < topk_groups) ? n_complete : topk_groups;
+
+    int32_t* dst = a.topk_out + (size_t)tok * (a.topk_tokens + 3);
+
+    if (n_complete <= topk_groups) {
+        for (int g = tid; g < n_complete; g += bdim) {
+            int base_tok = g << 2;
+            dst[g * 4 + 0] = base_tok + 0;
+            dst[g * 4 + 1] = base_tok + 1;
+            dst[g * 4 + 2] = base_tok + 2;
+            dst[g * 4 + 3] = base_tok + 3;
+        }
+        if (tid == 0) {
+            int out_n = n_complete * 4;
+            if (a.always_select_tail) {
+                for (int i = 0; i < tail_len; ++i) dst[out_n + i] = tail_start + i;
+                out_n += tail_len;
+            }
+            a.sel_counts[tok] = out_n;
+        }
+        return;
+    }
+
+    const float* sc_row = a.scores_scratch + (size_t)tok * a.max_groups;
+    __shared__ float s_min[256];
+    __shared__ float s_max[256];
+    __shared__ int s_cnt;
+
+    float lo_t = 1e30f;
+    float hi_t = -1e30f;
+    for (int g = tid; g < n_complete; g += bdim) {
+        float v = sc_row[g];
+        if (v < lo_t) lo_t = v;
+        if (v > hi_t) hi_t = v;
+    }
+    s_min[tid] = lo_t;
+    s_max[tid] = hi_t;
+    __syncthreads();
+    for (int s = bdim >> 1; s > 0; s >>= 1) {
+        if (tid < s) {
+            if (s_min[tid + s] < s_min[tid]) s_min[tid] = s_min[tid + s];
+            if (s_max[tid + s] > s_max[tid]) s_max[tid] = s_max[tid + s];
         }
         __syncthreads();
     }
 
-    float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
-    bf16_t* out_ptr = a.out_lat + ((size_t)tok * a.n_heads + h) * kv_rank;
-    for (int r = tid; r < kv_rank; r += bdim) {
-        out_ptr[r] = f32_to_bf16(s_acc[r] * inv_l);
+    float lo = s_min[0];
+    float hi = s_max[0];
+    for (int it = 0; it < 20; ++it) {
+        float mid = 0.5f * (lo + hi);
+        if (tid == 0) s_cnt = 0;
+        __syncthreads();
+        int c = 0;
+        for (int g = tid; g < n_complete; g += bdim) {
+            if (sc_row[g] > mid) c += 1;
+        }
+        if (c > 0) atomicAdd(&s_cnt, c);
+        __syncthreads();
+        if (s_cnt >= k_groups) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+
+    // Collect strictly > hi first, then ties >= lo up to k_groups
+    if (tid == 0) s_cnt = 0;
+    __syncthreads();
+    for (int g = tid; g < n_complete; g += bdim) {
+        if (sc_row[g] > hi) {
+            int pos = atomicAdd(&s_cnt, 1);
+            if (pos < k_groups) {
+                int base_tok = g << 2;
+                dst[pos * 4 + 0] = base_tok + 0;
+                dst[pos * 4 + 1] = base_tok + 1;
+                dst[pos * 4 + 2] = base_tok + 2;
+                dst[pos * 4 + 3] = base_tok + 3;
+            }
+        }
+    }
+    __syncthreads();
+    if (s_cnt < k_groups) {
+        for (int g = tid; g < n_complete; g += bdim) {
+            float v = sc_row[g];
+            if (v <= hi && v >= lo) {
+                int pos = atomicAdd(&s_cnt, 1);
+                if (pos < k_groups) {
+                    int base_tok = g << 2;
+                    dst[pos * 4 + 0] = base_tok + 0;
+                    dst[pos * 4 + 1] = base_tok + 1;
+                    dst[pos * 4 + 2] = base_tok + 2;
+                    dst[pos * 4 + 3] = base_tok + 3;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        int picked = (s_cnt < k_groups) ? s_cnt : k_groups;
+        int out_n = picked * 4;
+        if (a.always_select_tail) {
+            for (int i = 0; i < tail_len; ++i) dst[out_n + i] = tail_start + i;
+            out_n += tail_len;
+        }
+        a.sel_counts[tok] = out_n;
     }
 }
 
@@ -1084,15 +1500,44 @@ __device__ __forceinline__ float glm5_fp8_e4m3_to_f32(uint8_t bits) {
     uint32_t sign = (bits >> 7) & 1u;
     uint32_t exp = (bits >> 3) & 15u;
     uint32_t mant = bits & 7u;
-    float val;
+    uint32_t f32_bits;
     if (exp == 0) {
-        val = ldexpf((float)mant, -9);
+        if (mant == 0) return 0.0f;
+        float val = (float)mant * (1.0f / 512.0f);
+        return sign ? -val : val;
     } else if (exp == 15 && mant == 7) {
-        val = 0.0f;
+        return 0.0f;
     } else {
-        val = ldexpf(1.0f + (float)mant * 0.125f, (int)exp - 7);
+        f32_bits = (sign << 31) | ((exp + 120u) << 23) | (mant << 20);
+        return __uint_as_float(f32_bits);
     }
-    return sign ? -val : val;
+}
+
+__device__ __forceinline__ float glm5_dot_nvfp4_group16(
+    const bf16_t* xg,
+    uint2 p,
+    float sc
+) {
+    const uint4 xv0 = __ldg(reinterpret_cast<const uint4*>(xg));
+    const uint4 xv1 = __ldg(reinterpret_cast<const uint4*>(xg + 8));
+    const __nv_bfloat162* x2_0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
+    const __nv_bfloat162* x2_1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
+    float gdot = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint32_t b = (p.x >> (i * 8)) & 0xFFu;
+        float2 xf = __bfloat1622float2(x2_0[i]);
+        gdot = fmaf(xf.x, glm5_e2m1_lut(b & 0x0Fu), gdot);
+        gdot = fmaf(xf.y, glm5_e2m1_lut(b >> 4), gdot);
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint32_t b = (p.y >> (i * 8)) & 0xFFu;
+        float2 xf = __bfloat1622float2(x2_1[i]);
+        gdot = fmaf(xf.x, glm5_e2m1_lut(b & 0x0Fu), gdot);
+        gdot = fmaf(xf.y, glm5_e2m1_lut(b >> 4), gdot);
+    }
+    return gdot * sc;
 }
 
 __device__ __forceinline__ float glm5_dot_nvfp4_row(
@@ -1107,19 +1552,11 @@ __device__ __forceinline__ float glm5_dot_nvfp4_row(
     int n_groups = cols >> 4;
     float acc = 0.0f;
     for (int g = lane; g < n_groups; g += 32) {
-        float sc = glm5_fp8_e4m3_to_f32(s_row[g]) * scale_2;
-        const uint8_t* pg = w_row + (g << 3);
-        const bf16_t* xg = x + (g << 4);
-        float gdot = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            uint8_t b = pg[i];
-            gdot += bf16_to_f32(xg[2 * i + 0]) * glm5_e2m1_lut(b & 0x0Fu);
-            gdot += bf16_to_f32(xg[2 * i + 1]) * glm5_e2m1_lut(b >> 4);
-        }
-        acc += gdot * sc;
+        float sc = glm5_fp8_e4m3_to_f32(__ldg(s_row + g));
+        uint2 p = __ldg(reinterpret_cast<const uint2*>(w_row + (g << 3)));
+        acc += glm5_dot_nvfp4_group16(x + (g << 4), p, sc);
     }
-    return glm5_warp_sum(acc);
+    return glm5_warp_sum(acc) * scale_2;
 }
 
 __device__ __forceinline__ float glm5_dot_bf16_row(
@@ -1240,4 +1677,345 @@ extern "C" __global__ void glm5_argmax_f32(Glm5ArgmaxArgs a) {
         *a.out_val = s_val[0];
         *a.out_idx = s_idx[0] + a.vocab_start;
     }
+}
+
+// ============================================================================
+// 5. Fast mHC split (unweighted RMSNorm -> QscLinear BF16 -> Sinkhorn + norm)
+// ============================================================================
+
+extern "C" __global__ void glm5_mhc_norm_bf16(Glm5MhcNormArgs a) {
+    int tok = blockIdx.x;
+    if (tok >= a.num_tokens) return;
+    int tid = threadIdx.x;
+    int bdim = blockDim.x;
+    int flat_d = a.flat_dim;
+    const bf16_t* src = a.streams + (size_t)tok * flat_d;
+    bf16_t* dst = a.flat_out + (size_t)tok * flat_d;
+    __shared__ float smem[32];
+    float ss = 0.0f;
+    for (int i = tid; i < flat_d; i += bdim) {
+        float v = bf16_to_f32(src[i]);
+        ss += v * v;
+    }
+    float inv = rsqrtf(glm5_block_sum(ss, smem) / (float)flat_d + a.rms_eps);
+    for (int i = tid; i < flat_d; i += bdim) {
+        dst[i] = f32_to_bf16(bf16_to_f32(src[i]) * inv);
+    }
+}
+
+extern "C" __global__ void glm5_mhc_finish_f32(Glm5MhcFinishArgs a) {
+    int tok = blockIdx.x;
+    if (tok >= a.num_tokens) return;
+    int tid = threadIdx.x;
+    int bdim = blockDim.x;
+    int d = a.dim;
+    const bf16_t* s_ptr = a.streams + (size_t)tok * (4 * d);
+    const float* p_row = a.proj_in + (size_t)tok * 24;
+
+    __shared__ float smem[32];
+    __shared__ float s_pre[4];
+
+    if (tid == 0) {
+        float sc_pre = a.scale[0];
+        float sc_post = a.scale[1];
+        float sc_comb = a.scale[2];
+        float* post_dst = a.post_out + (size_t)tok * 4;
+        float* comb_dst = a.comb_out + (size_t)tok * 16;
+
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            s_pre[i] = glm5_sigmoid(p_row[i] * sc_pre + a.base[i]) + a.hc_eps;
+            post_dst[i] = 2.0f * glm5_sigmoid(p_row[4 + i] * sc_post + a.base[4 + i]);
+        }
+
+        float comb[4][4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            float mx = -1e30f;
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                float v = p_row[8 + r * 4 + c] * sc_comb + a.base[8 + r * 4 + c];
+                comb[r][c] = v;
+                if (v > mx) mx = v;
+            }
+            float sum = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                comb[r][c] = expf(comb[r][c] - mx);
+                sum += comb[r][c];
+            }
+            float inv_s = 1.0f / sum;
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                comb[r][c] = comb[r][c] * inv_s + a.hc_eps;
+            }
+        }
+        // Sinkhorn-Knopp: column norm first, then (iters - 1) x (row norm, col norm)
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            float cs = comb[0][c] + comb[1][c] + comb[2][c] + comb[3][c] + a.hc_eps;
+            float inv_c = 1.0f / cs;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) comb[r][c] *= inv_c;
+        }
+        for (int it = 0; it < a.sinkhorn_iters - 1; ++it) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                float rs = comb[r][0] + comb[r][1] + comb[r][2] + comb[r][3] + a.hc_eps;
+                float inv_r = 1.0f / rs;
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) comb[r][c] *= inv_r;
+            }
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                float cs = comb[0][c] + comb[1][c] + comb[2][c] + comb[3][c] + a.hc_eps;
+                float inv_c = 1.0f / cs;
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) comb[r][c] *= inv_c;
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                comb_dst[r * 4 + c] = comb[r][c];
+            }
+        }
+    }
+    __syncthreads();
+
+    float p0 = s_pre[0], p1 = s_pre[1], p2 = s_pre[2], p3 = s_pre[3];
+    bf16_t* out_ptr = a.normed_out + (size_t)tok * d;
+    float css = 0.0f;
+    for (int j = tid; j < d; j += bdim) {
+        float cval = p0 * bf16_to_f32(s_ptr[0 * d + j])
+                   + p1 * bf16_to_f32(s_ptr[1 * d + j])
+                   + p2 * bf16_to_f32(s_ptr[2 * d + j])
+                   + p3 * bf16_to_f32(s_ptr[3 * d + j]);
+        bf16_t cb = f32_to_bf16(cval);
+        out_ptr[j] = cb;
+        float cf = bf16_to_f32(cb);
+        css += cf * cf;
+    }
+    float cinv = rsqrtf(glm5_block_sum(css, smem) / (float)d + a.rms_eps);
+    for (int j = tid; j < d; j += bdim) {
+        float cf = bf16_to_f32(out_ptr[j]);
+        float n = bf16_to_f32(f32_to_bf16(cf * cinv));
+        out_ptr[j] = f32_to_bf16(n * bf16_to_f32(a.ln_w[j]));
+    }
+}
+
+// ============================================================================
+// 6. Grouped-by-Expert Tiled NVFP4 MoE (T_TILE = 8 tokens per expert tile)
+// ============================================================================
+
+static constexpr int GLM5_MOE_T_TILE = 8;
+
+extern "C" __global__ void glm5_moe_build_tiles(Glm5MoeTileArgs a) {
+    // Grid: 1, Block: 256
+    __shared__ int s_cnt[512];
+    __shared__ int s_off[512];
+    int tid = threadIdx.x;
+    int n_exp = a.n_experts;
+
+    for (int e = tid; e < n_exp; e += blockDim.x) {
+        s_cnt[e] = 0;
+    }
+    __syncthreads();
+
+    for (int p = tid; p < a.total_pairs; p += blockDim.x) {
+        int e = a.topk_idx[p];
+        if (e >= 0 && e < n_exp) {
+            atomicAdd(&s_cnt[e], 1);
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int running = 0;
+        int nt = 0;
+        for (int e = 0; e < n_exp; ++e) {
+            int c = s_cnt[e];
+            s_off[e] = running;
+            int pos = running;
+            while (c > 0) {
+                int take = (c > GLM5_MOE_T_TILE) ? GLM5_MOE_T_TILE : c;
+                a.tile_exp[nt] = e;
+                a.tile_start[nt] = pos;
+                a.tile_cnt[nt] = take;
+                nt += 1;
+                pos += take;
+                c -= take;
+            }
+            running += s_cnt[e];
+        }
+        *a.num_tiles_out = nt;
+    }
+    __syncthreads();
+
+    for (int p = tid; p < a.total_pairs; p += blockDim.x) {
+        int e = a.topk_idx[p];
+        if (e >= 0 && e < n_exp) {
+            int dst = atomicAdd(&s_off[e], 1);
+            a.sorted_pairs[dst] = p;
+        }
+    }
+}
+
+extern "C" __global__ void glm5_moe_gate_up_grouped(Glm5MoeGroupedGuArgs a) {
+    // Grid: (inter_local / 4, max_tiles, 1), Block: 128 (4 warps = 4 output rows)
+    int tile = blockIdx.y;
+    if (tile >= *a.num_tiles) return;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 4 + warp;
+    if (row >= a.inter_local) return;
+
+    __shared__ int s_pair[GLM5_MOE_T_TILE];
+    __shared__ int s_tok[GLM5_MOE_T_TILE];
+    int e = a.tile_exp[tile];
+    int start = a.tile_start[tile];
+    int cnt = a.tile_cnt[tile];
+    if (threadIdx.x < cnt) {
+        int p = a.sorted_pairs[start + threadIdx.x];
+        s_pair[threadIdx.x] = p;
+        s_tok[threadIdx.x] = p / a.top_k;
+    }
+    __syncthreads();
+
+    size_t w_e_stride = (size_t)a.inter_local * (a.dim >> 1);
+    size_t s_e_stride = (size_t)a.inter_local * (a.dim >> 4);
+    const uint8_t* gw = a.gate_codes + (size_t)e * w_e_stride + (size_t)row * (a.dim >> 1);
+    const uint8_t* gs = a.gate_params + (size_t)e * s_e_stride + (size_t)row * (a.dim >> 4);
+    const uint8_t* uw = a.up_codes + (size_t)e * w_e_stride + (size_t)row * (a.dim >> 1);
+    const uint8_t* us = a.up_params + (size_t)e * s_e_stride + (size_t)row * (a.dim >> 4);
+
+    float acc_g[GLM5_MOE_T_TILE];
+    float acc_u[GLM5_MOE_T_TILE];
+    #pragma unroll
+    for (int t = 0; t < GLM5_MOE_T_TILE; ++t) {
+        acc_g[t] = 0.0f;
+        acc_u[t] = 0.0f;
+    }
+
+    int n_groups = a.dim >> 4;
+    for (int g = lane; g < n_groups; g += 32) {
+        float gsc = glm5_fp8_e4m3_to_f32(__ldg(gs + g));
+        uint2 gp = __ldg(reinterpret_cast<const uint2*>(gw + (g << 3)));
+        float usc = glm5_fp8_e4m3_to_f32(__ldg(us + g));
+        uint2 up = __ldg(reinterpret_cast<const uint2*>(uw + (g << 3)));
+        int col_off = g << 4;
+        for (int t = 0; t < cnt; ++t) {
+            const bf16_t* xg = a.x + (size_t)s_tok[t] * a.dim + col_off;
+            const uint4 xv0 = __ldg(reinterpret_cast<const uint4*>(xg));
+            const uint4 xv1 = __ldg(reinterpret_cast<const uint4*>(xg + 8));
+            const __nv_bfloat162* x2_0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
+            const __nv_bfloat162* x2_1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
+            float gd = 0.0f, ud = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                uint32_t bg = (gp.x >> (i * 8)) & 0xFFu;
+                uint32_t bu = (up.x >> (i * 8)) & 0xFFu;
+                float2 xf = __bfloat1622float2(x2_0[i]);
+                gd = fmaf(xf.x, glm5_e2m1_lut(bg & 0x0Fu), gd);
+                gd = fmaf(xf.y, glm5_e2m1_lut(bg >> 4), gd);
+                ud = fmaf(xf.x, glm5_e2m1_lut(bu & 0x0Fu), ud);
+                ud = fmaf(xf.y, glm5_e2m1_lut(bu >> 4), ud);
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                uint32_t bg = (gp.y >> (i * 8)) & 0xFFu;
+                uint32_t bu = (up.y >> (i * 8)) & 0xFFu;
+                float2 xf = __bfloat1622float2(x2_1[i]);
+                gd = fmaf(xf.x, glm5_e2m1_lut(bg & 0x0Fu), gd);
+                gd = fmaf(xf.y, glm5_e2m1_lut(bg >> 4), gd);
+                ud = fmaf(xf.x, glm5_e2m1_lut(bu & 0x0Fu), ud);
+                ud = fmaf(xf.y, glm5_e2m1_lut(bu >> 4), ud);
+            }
+            acc_g[t] += gd * gsc;
+            acc_u[t] += ud * usc;
+        }
+    }
+
+    float g_sc2 = a.gate_scales[e];
+    float u_sc2 = a.up_scales[e];
+    for (int t = 0; t < cnt; ++t) {
+        float gv = glm5_warp_sum(acc_g[t]) * g_sc2;
+        float uv = glm5_warp_sum(acc_u[t]) * u_sc2;
+        if (lane == 0) {
+            if (gv > a.limit) gv = a.limit;
+            if (uv > a.limit) uv = a.limit;
+            if (uv < -a.limit) uv = -a.limit;
+            float y = (gv * glm5_sigmoid(gv)) * uv;
+            a.mid_out[(size_t)s_pair[t] * a.inter_local + row] = f32_to_bf16(y);
+        }
+    }
+}
+
+extern "C" __global__ void glm5_moe_down_grouped(Glm5MoeGroupedDnArgs a) {
+    // Grid: (dim / 4, max_tiles, 1), Block: 128 (4 warps = 4 output rows)
+    int tile = blockIdx.y;
+    if (tile >= *a.num_tiles) return;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int r = blockIdx.x * 4 + warp;
+    if (r >= a.dim) return;
+
+    __shared__ int s_pair[GLM5_MOE_T_TILE];
+    __shared__ int s_tok[GLM5_MOE_T_TILE];
+    __shared__ float s_w[GLM5_MOE_T_TILE];
+    int e = a.tile_exp[tile];
+    int start = a.tile_start[tile];
+    int cnt = a.tile_cnt[tile];
+    if (threadIdx.x < cnt) {
+        int p = a.sorted_pairs[start + threadIdx.x];
+        s_pair[threadIdx.x] = p;
+        s_tok[threadIdx.x] = p / a.top_k;
+        s_w[threadIdx.x] = a.topk_w[p];
+    }
+    __syncthreads();
+
+    size_t w_e_stride = (size_t)a.dim * (a.inter_local >> 1);
+    size_t s_e_stride = (size_t)a.dim * (a.inter_local >> 4);
+    const uint8_t* dw = a.down_codes + (size_t)e * w_e_stride + (size_t)r * (a.inter_local >> 1);
+    const uint8_t* ds = a.down_params + (size_t)e * s_e_stride + (size_t)r * (a.inter_local >> 4);
+
+    float acc[GLM5_MOE_T_TILE];
+    #pragma unroll
+    for (int t = 0; t < GLM5_MOE_T_TILE; ++t) acc[t] = 0.0f;
+
+    int n_groups = a.inter_local >> 4;
+    for (int g = lane; g < n_groups; g += 32) {
+        float dsc = glm5_fp8_e4m3_to_f32(__ldg(ds + g));
+        uint2 dp = __ldg(reinterpret_cast<const uint2*>(dw + (g << 3)));
+        int col_off = g << 4;
+        for (int t = 0; t < cnt; ++t) {
+            const bf16_t* mg = a.mid + (size_t)s_pair[t] * a.inter_local + col_off;
+            acc[t] += glm5_dot_nvfp4_group16(mg, dp, dsc);
+        }
+    }
+
+    float d_sc2 = a.down_scales[e];
+    for (int t = 0; t < cnt; ++t) {
+        float dv = glm5_warp_sum(acc[t]) * d_sc2 * s_w[t];
+        if (lane == 0) {
+            atomicAdd(&a.acc_f32[(size_t)s_tok[t] * a.dim + r], dv);
+        }
+    }
+}
+
+extern "C" __global__ void glm5_bf16_to_f32(Glm5CastArgs a) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= a.n_elems) return;
+    const bf16_t* src = reinterpret_cast<const bf16_t*>(a.src);
+    float* dst = reinterpret_cast<float*>(a.dst);
+    dst[i] = bf16_to_f32(src[i]);
+}
+
+extern "C" __global__ void glm5_f32_to_bf16(Glm5CastArgs a) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= a.n_elems) return;
+    const float* src = reinterpret_cast<const float*>(a.src);
+    bf16_t* dst = reinterpret_cast<bf16_t*>(a.dst);
+    dst[i] = f32_to_bf16(src[i]);
 }

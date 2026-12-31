@@ -59,6 +59,8 @@ struct Glm5PrefixCache {
 
 struct Glm5Workspace {
     streams: DeviceBuffer,    // [chunk, 4, D] bf16
+    mhc_flat: DeviceBuffer,   // [chunk, 4 * D] bf16
+    mhc_proj: DeviceBuffer,   // [chunk, 24] f32
     hc_post: DeviceBuffer,    // [chunk, 4] f32
     hc_comb: DeviceBuffer,    // [chunk, 16] f32
     normed: DeviceBuffer,     // [chunk, D] bf16
@@ -101,6 +103,8 @@ struct Glm5Workspace {
     dsa_scores: DeviceBuffer,
     dsa_topk: DeviceBuffer,
     dsa_sel_cnt: DeviceBuffer,
+    dsa_sk_out: DeviceBuffer,
+    dsa_sk_ml: DeviceBuffer,
     // FFN / MoE scratch
     ffn_gate: DeviceBuffer,
     ffn_up: DeviceBuffer,
@@ -112,6 +116,12 @@ struct Glm5Workspace {
     moe_shared_g: DeviceBuffer,
     moe_shared_u: DeviceBuffer,
     moe_shared_out: DeviceBuffer,
+    moe_sorted_pairs: DeviceBuffer,
+    moe_tile_exp: DeviceBuffer,
+    moe_tile_start: DeviceBuffer,
+    moe_tile_cnt: DeviceBuffer,
+    moe_num_tiles: DeviceBuffer,
+    moe_acc_f32: DeviceBuffer,
     // Device scalars for CUDA graph
     d_tok_in: DeviceBuffer,     // [chunk] i32
     d_pos: DeviceBuffer,        // [1] i32
@@ -201,8 +211,11 @@ impl Glm5Runner {
             }
         }
 
+        let max_moe_tiles = cfg.n_routed_experts + (eff_chunk * cfg.num_experts_per_tok).div_ceil(8);
         let ws = Glm5Workspace {
             streams: DeviceBuffer::alloc(&ctx, eff_chunk * 4 * d * 2)?,
+            mhc_flat: DeviceBuffer::alloc(&ctx, eff_chunk * 4 * d * 2)?,
+            mhc_proj: DeviceBuffer::alloc(&ctx, eff_chunk * 24 * 4)?,
             hc_post: DeviceBuffer::alloc(&ctx, eff_chunk * 4 * 4)?,
             hc_comb: DeviceBuffer::alloc(&ctx, eff_chunk * 16 * 4)?,
             normed: DeviceBuffer::alloc(&ctx, eff_chunk * d * 2)?,
@@ -243,6 +256,8 @@ impl Glm5Runner {
             dsa_scores: DeviceBuffer::alloc(&ctx, eff_chunk * max_groups * 4)?,
             dsa_topk: DeviceBuffer::alloc(&ctx, eff_chunk * max_sel * 4)?,
             dsa_sel_cnt: DeviceBuffer::alloc(&ctx, eff_chunk * 4)?,
+            dsa_sk_out: DeviceBuffer::alloc(&ctx, nh_dsa_loc * 8 * cfg.kv_lora_rank * 4)?,
+            dsa_sk_ml: DeviceBuffer::alloc(&ctx, nh_dsa_loc * 8 * 2 * 4)?,
             ffn_gate: DeviceBuffer::alloc(&ctx, eff_chunk * inter_loc * 2)?,
             ffn_up: DeviceBuffer::alloc(&ctx, eff_chunk * inter_loc * 2)?,
             ffn_mid: DeviceBuffer::alloc(&ctx, eff_chunk * inter_loc * 2)?,
@@ -253,6 +268,12 @@ impl Glm5Runner {
             moe_shared_g: DeviceBuffer::alloc(&ctx, eff_chunk * shared_inter_loc * 2)?,
             moe_shared_u: DeviceBuffer::alloc(&ctx, eff_chunk * shared_inter_loc * 2)?,
             moe_shared_out: DeviceBuffer::alloc(&ctx, eff_chunk * d * 2)?,
+            moe_sorted_pairs: DeviceBuffer::alloc(&ctx, eff_chunk * cfg.num_experts_per_tok * 4)?,
+            moe_tile_exp: DeviceBuffer::alloc(&ctx, max_moe_tiles * 4)?,
+            moe_tile_start: DeviceBuffer::alloc(&ctx, max_moe_tiles * 4)?,
+            moe_tile_cnt: DeviceBuffer::alloc(&ctx, max_moe_tiles * 4)?,
+            moe_num_tiles: alloc_zero(&ctx, 4)?,
+            moe_acc_f32: DeviceBuffer::alloc(&ctx, eff_chunk * d * 4)?,
             d_tok_in: DeviceBuffer::alloc(&ctx, eff_chunk * 4)?,
             d_pos: alloc_zero(&ctx, 4)?,
             d_argmax_val: DeviceBuffer::alloc(&ctx, 4)?,
@@ -359,6 +380,50 @@ impl Glm5Runner {
         )
     }
 
+    fn launch_mhc_prep(&self, hc: &crate::glm5_weights::Glm5HcGpu, ln_w: &DeviceBuffer, m: usize) -> Result<()> {
+        let d = self.cfg.hidden_size;
+        let mut na = Glm5MhcNormArgs {
+            streams: self.ws.streams.ptr(),
+            flat_out: self.ws.mhc_flat.ptr(),
+            num_tokens: m as i32,
+            flat_dim: (4 * d) as i32,
+            rms_eps: self.cfg.rms_norm_eps,
+            _pad: 0,
+        };
+        unsafe {
+            self.kernels.launch(
+                "glm5_mhc_norm_bf16",
+                &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream),
+                &mut na,
+            )?;
+        }
+        self.launch_linear(&hc.fn_w, self.ws.mhc_flat.ptr(), self.ws.mhc_proj.ptr(), m, 1)?;
+        let mut fa = Glm5MhcFinishArgs {
+            streams: self.ws.streams.ptr(),
+            proj_in: self.ws.mhc_proj.ptr(),
+            base: hc.base.ptr(),
+            scale: hc.scale.ptr(),
+            ln_w: ln_w.ptr(),
+            post_out: self.ws.hc_post.ptr(),
+            comb_out: self.ws.hc_comb.ptr(),
+            normed_out: self.ws.normed.ptr(),
+            num_tokens: m as i32,
+            dim: d as i32,
+            sinkhorn_iters: self.cfg.hc_sinkhorn_iters as i32,
+            _pad: 0,
+            hc_eps: self.cfg.hc_eps,
+            rms_eps: self.cfg.rms_norm_eps,
+        };
+        unsafe {
+            self.kernels.launch(
+                "glm5_mhc_finish_f32",
+                &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream),
+                &mut fa,
+            )?;
+        }
+        Ok(())
+    }
+
     fn maybe_allreduce_bf16(&self, sync_idx: i32, buf_ptr: u64, m: usize, d: usize) -> Result<()> {
         if let Some(ref tp) = self.tp_ep {
             tp.launch_allreduce_bf16(
@@ -416,40 +481,42 @@ impl Glm5Runner {
         }
 
         // 2. 45 Decoder layers
+        let prof = env_flag("GLM5_PROFILE") && self.weights.shard.rank == 0 && !use_pos_ptr;
+        let mut t_mhc = 0.0f64;
+        let mut t_kda_proj = 0.0f64;
+        let mut t_kda_core = 0.0f64;
+        let mut t_dsa_proj = 0.0f64;
+        let mut t_dsa_core = 0.0f64;
+        let mut t_dense = 0.0f64;
+        let mut t_moe_sh = 0.0f64;
+        let mut t_moe_rt = 0.0f64;
+        let mut t_moe_gu = 0.0f64;
+        let mut t_moe_dn = 0.0f64;
+        let mut t_ar = 0.0f64;
+        let mut t_head = 0.0f64;
+        let mut mark = || -> std::time::Instant {
+            if prof {
+                let _ = self.stream.synchronize();
+            }
+            std::time::Instant::now()
+        };
         let mut sync_idx: i32 = 0;
         for (layer, state) in self.weights.layers.iter().zip(self.states.iter()) {
+            let t0 = mark();
             // 2a. mHC prep (attn) + input_layernorm
-            let mut mhc_a = Glm5MhcPrepArgs {
-                streams: self.ws.streams.ptr(),
-                fn_w: layer.hc_attn.fn_w.ptr(),
-                base: layer.hc_attn.base.ptr(),
-                scale: layer.hc_attn.scale.ptr(),
-                ln_w: layer.input_layernorm.ptr(),
-                post_out: self.ws.hc_post.ptr(),
-                comb_out: self.ws.hc_comb.ptr(),
-                normed_out: self.ws.normed.ptr(),
-                num_tokens: m as i32,
-                dim: d as i32,
-                sinkhorn_iters: self.cfg.hc_sinkhorn_iters as i32,
-                _pad: 0,
-                hc_eps: self.cfg.hc_eps,
-                rms_eps: self.cfg.rms_norm_eps,
-            };
-            unsafe {
-                self.kernels.launch(
-                    "glm5_mhc_prep_f32",
-                    &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream),
-                    &mut mhc_a,
-                )?;
-            }
+            self.launch_mhc_prep(&layer.hc_attn, &layer.input_layernorm, m)?;
+            if prof { let _ = self.stream.synchronize(); t_mhc += t0.elapsed().as_secs_f64(); }
 
             // 2b. Mixer: KDA or NoPE MLA / DSA
             match (&layer.mixer, state) {
                 (Glm5MixerGpu::Kda(kda), LayerStateGpu::Kda(kst)) => {
+                    let tp0 = mark();
                     let qkv_loc = kda.n_heads_local * kda.head_dim;
                     self.launch_linear(&kda.q_proj, self.ws.normed.ptr(), self.ws.kda_q_bf16.ptr(), m, 0)?;
                     self.launch_linear(&kda.k_proj, self.ws.normed.ptr(), self.ws.kda_k_bf16.ptr(), m, 0)?;
                     self.launch_linear(&kda.v_proj, self.ws.normed.ptr(), self.ws.kda_v_bf16.ptr(), m, 0)?;
+                    if prof { let _ = self.stream.synchronize(); t_kda_proj += tp0.elapsed().as_secs_f64(); }
+                    let tc0 = mark();
 
                     let mut ca = Glm5KdaConvArgs {
                         q_in: self.ws.kda_q_bf16.ptr(),
@@ -517,6 +584,8 @@ impl Glm5Runner {
                             &mut ra,
                         )?;
                     }
+                    if prof { let _ = self.stream.synchronize(); t_kda_core += tc0.elapsed().as_secs_f64(); }
+                    let tp1 = mark();
 
                     // Output gate + RMSNorm(sigmoid) + o_proj
                     self.launch_linear(&kda.g_a_proj, self.ws.normed.ptr(), self.ws.kda_ga.ptr(), m, 0)?;
@@ -539,8 +608,10 @@ impl Glm5Runner {
                         )?;
                     }
                     self.launch_linear(&kda.o_proj, self.ws.kda_gated.ptr(), self.ws.sub_out.ptr(), m, 0)?;
+                    if prof { let _ = self.stream.synchronize(); t_kda_proj += tp1.elapsed().as_secs_f64(); }
                 }
                 (Glm5MixerGpu::Dsa(dsa), LayerStateGpu::Dsa(dst)) => {
+                    let td0 = mark();
                     // Q path: q_a -> RMSNorm -> q_b -> absorb W_UK
                     self.launch_linear(&dsa.q_a_proj, self.ws.normed.ptr(), self.ws.dsa_qa.ptr(), m, 0)?;
                     let mut qn = Glm5NormArgs {
@@ -675,34 +746,72 @@ impl Glm5Runner {
                         _pad: 0,
                     };
                     unsafe {
+                        let grid_g = (self.max_groups as u32).div_ceil(8).max(1);
                         self.kernels.launch(
-                            "glm5_dsa_score_topk",
+                            "glm5_dsa_score_groups",
+                            &LaunchConfig::new([grid_g, m as u32, 1], [256, 1, 1], &self.stream),
+                            &mut sta,
+                        )?;
+                        self.kernels.launch(
+                            "glm5_dsa_select_topk",
                             &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream),
                             &mut sta,
                         )?;
                     }
 
                     // NoPE MLA attention over selected indices -> project_v -> o_proj
-                    let mut ma = Glm5MlaAttnArgs {
-                        q_abs: self.ws.dsa_qabs.ptr(),
-                        c_kv: dst.c_kv.ptr(),
-                        topk_idx: self.ws.dsa_topk.ptr(),
-                        sel_counts: self.ws.dsa_sel_cnt.ptr(),
-                        out_lat: self.ws.dsa_olat.ptr(),
-                        pos_ptr,
-                        start_pos,
-                        num_tokens: m as i32,
-                        n_heads: dsa.n_heads_local as i32,
-                        kv_rank: self.cfg.kv_lora_rank as i32,
-                        max_sel: (self.cfg.index_topk + 3) as i32,
-                        scale: 1.0 / (self.cfg.qk_nope_head_dim as f32).sqrt(),
-                    };
-                    unsafe {
-                        self.kernels.launch(
-                            "glm5_mla_decode_mqa",
-                            &LaunchConfig::new([(m * dsa.n_heads_local) as u32, 1, 1], [128, 1, 1], &self.stream),
-                            &mut ma,
-                        )?;
+                    if m == 1 {
+                        let n_splits = 8i32;
+                        let mut ska = Glm5MlaSplitkArgs {
+                            q_abs: self.ws.dsa_qabs.ptr(),
+                            c_kv: dst.c_kv.ptr(),
+                            topk_idx: self.ws.dsa_topk.ptr(),
+                            sel_counts: self.ws.dsa_sel_cnt.ptr(),
+                            part_out: self.ws.dsa_sk_out.ptr(),
+                            part_ml: self.ws.dsa_sk_ml.ptr(),
+                            out_lat: self.ws.dsa_olat.ptr(),
+                            pos_ptr,
+                            start_pos,
+                            n_heads: dsa.n_heads_local as i32,
+                            kv_rank: self.cfg.kv_lora_rank as i32,
+                            max_sel: (self.cfg.index_topk + 3) as i32,
+                            n_splits,
+                            scale: 1.0 / (self.cfg.qk_nope_head_dim as f32).sqrt(),
+                        };
+                        unsafe {
+                            self.kernels.launch(
+                                "glm5_mla_decode_mqa_splitk",
+                                &LaunchConfig::new([dsa.n_heads_local as u32, n_splits as u32, 1], [128, 1, 1], &self.stream),
+                                &mut ska,
+                            )?;
+                            self.kernels.launch(
+                                "glm5_mla_reduce_splitk",
+                                &LaunchConfig::new([dsa.n_heads_local as u32, 1, 1], [128, 1, 1], &self.stream),
+                                &mut ska,
+                            )?;
+                        }
+                    } else {
+                        let mut ma = Glm5MlaAttnArgs {
+                            q_abs: self.ws.dsa_qabs.ptr(),
+                            c_kv: dst.c_kv.ptr(),
+                            topk_idx: self.ws.dsa_topk.ptr(),
+                            sel_counts: self.ws.dsa_sel_cnt.ptr(),
+                            out_lat: self.ws.dsa_olat.ptr(),
+                            pos_ptr,
+                            start_pos,
+                            num_tokens: m as i32,
+                            n_heads: dsa.n_heads_local as i32,
+                            kv_rank: self.cfg.kv_lora_rank as i32,
+                            max_sel: (self.cfg.index_topk + 3) as i32,
+                            scale: 1.0 / (self.cfg.qk_nope_head_dim as f32).sqrt(),
+                        };
+                        unsafe {
+                            self.kernels.launch(
+                                "glm5_mla_decode_mqa",
+                                &LaunchConfig::new([(m * dsa.n_heads_local) as u32, 1, 1], [128, 1, 1], &self.stream),
+                                &mut ma,
+                            )?;
+                        }
                     }
                     let mut pv = Glm5MlaAbsorbArgs {
                         inp: self.ws.dsa_olat.ptr(),
@@ -721,12 +830,16 @@ impl Glm5Runner {
                         )?;
                     }
                     self.launch_linear(&dsa.o_proj, self.ws.dsa_ohead.ptr(), self.ws.sub_out.ptr(), m, 0)?;
+                    if prof { let _ = self.stream.synchronize(); t_dsa_core += td0.elapsed().as_secs_f64(); }
                 }
                 _ => unreachable!("mixer/state kind mismatch"),
             }
 
             // TP AllReduce after mixer o_proj + mHC combine
+            let tar0 = mark();
             self.maybe_allreduce_bf16(sync_idx, self.ws.sub_out.ptr(), m, d)?;
+            if prof { let _ = self.stream.synchronize(); t_ar += tar0.elapsed().as_secs_f64(); }
+            let tm1 = mark();
             sync_idx += 1;
             let mut ca = Glm5MhcCombineArgs {
                 streams: self.ws.streams.ptr(),
@@ -745,33 +858,13 @@ impl Glm5Runner {
             }
 
             // 2c. mHC prep (ffn) + post_attention_layernorm
-            let mut mhc_f = Glm5MhcPrepArgs {
-                streams: self.ws.streams.ptr(),
-                fn_w: layer.hc_ffn.fn_w.ptr(),
-                base: layer.hc_ffn.base.ptr(),
-                scale: layer.hc_ffn.scale.ptr(),
-                ln_w: layer.post_attention_layernorm.ptr(),
-                post_out: self.ws.hc_post.ptr(),
-                comb_out: self.ws.hc_comb.ptr(),
-                normed_out: self.ws.normed.ptr(),
-                num_tokens: m as i32,
-                dim: d as i32,
-                sinkhorn_iters: self.cfg.hc_sinkhorn_iters as i32,
-                _pad: 0,
-                hc_eps: self.cfg.hc_eps,
-                rms_eps: self.cfg.rms_norm_eps,
-            };
-            unsafe {
-                self.kernels.launch(
-                    "glm5_mhc_prep_f32",
-                    &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream),
-                    &mut mhc_f,
-                )?;
-            }
+            self.launch_mhc_prep(&layer.hc_ffn, &layer.post_attention_layernorm, m)?;
+            if prof { let _ = self.stream.synchronize(); t_mhc += tm1.elapsed().as_secs_f64(); }
 
             // 2d. FFN: Dense NVFP4 or 288-expert NVFP4 MoE + BF16 shared expert
             match &layer.ffn {
                 Glm5FfnGpu::Dense(dense) => {
+                    let tdf = mark();
                     let inter_loc = dense.gate_proj.rows;
                     self.launch_linear(&dense.gate_proj, self.ws.normed.ptr(), self.ws.ffn_gate.ptr(), m, 0)?;
                     self.launch_linear(&dense.up_proj, self.ws.normed.ptr(), self.ws.ffn_up.ptr(), m, 0)?;
@@ -790,9 +883,11 @@ impl Glm5Runner {
                         )?;
                     }
                     self.launch_linear(&dense.down_proj, self.ws.ffn_mid.ptr(), self.ws.sub_out.ptr(), m, 0)?;
+                    if prof { let _ = self.stream.synchronize(); t_dense += tdf.elapsed().as_secs_f64(); }
                 }
                 Glm5FfnGpu::MoE(moe) => {
                     // Shared expert (BF16)
+                    let tsh = mark();
                     let sh_inter = moe.shared_gate.rows;
                     self.launch_linear(&moe.shared_gate, self.ws.normed.ptr(), self.ws.moe_shared_g.ptr(), m, 0)?;
                     self.launch_linear(&moe.shared_up, self.ws.normed.ptr(), self.ws.moe_shared_u.ptr(), m, 0)?;
@@ -811,24 +906,11 @@ impl Glm5Runner {
                         )?;
                     }
                     self.launch_linear(&moe.shared_down, self.ws.moe_shared_g.ptr(), self.ws.moe_shared_out.ptr(), m, 0)?;
+                    if prof { let _ = self.stream.synchronize(); t_moe_sh += tsh.elapsed().as_secs_f64(); }
 
-                    // Router logits (FP32) + top-k sigmoid routing
-                    let mut rla = Glm5RouterLogitsArgs {
-                        x: self.ws.normed.ptr(),
-                        router_w: moe.router_w.ptr(),
-                        logits_out: self.ws.moe_logits.ptr(),
-                        num_tokens: m as i32,
-                        n_experts: moe.n_experts as i32,
-                        dim: d as i32,
-                        _pad: 0,
-                    };
-                    unsafe {
-                        self.kernels.launch(
-                            "glm5_router_logits_f32",
-                            &LaunchConfig::new([(m * moe.n_experts) as u32, 1, 1], [32, 1, 1], &self.stream),
-                            &mut rla,
-                        )?;
-                    }
+                    // Router logits (BF16 GEMM -> FP32) + top-k sigmoid routing
+                    let trt = mark();
+                    self.launch_linear(&moe.router_w, self.ws.normed.ptr(), self.ws.moe_logits.ptr(), m, 1)?;
                     let mut rta = Glm5MoeRouterArgs {
                         logits: self.ws.moe_logits.ptr(),
                         bias: moe.router_bias.ptr(),
@@ -848,61 +930,178 @@ impl Glm5Runner {
                             &mut rta,
                         )?;
                     }
+                    if prof { let _ = self.stream.synchronize(); t_moe_rt += trt.elapsed().as_secs_f64(); }
 
                     // Routed experts gate+up+clamped SwiGLU -> down+weighted sum+shared add
-                    let total_gu = m * self.cfg.num_experts_per_tok * moe.inter_local;
-                    let mut gua = Glm5MoeGateUpArgs {
-                        x: self.ws.normed.ptr(),
-                        topk_idx: self.ws.moe_tidx.ptr(),
-                        gate_codes: moe.gate_codes.ptr(),
-                        gate_params: moe.gate_params.as_ref().map_or(0, |b| b.ptr()),
-                        gate_scales: moe.gate_scales.ptr(),
-                        up_codes: moe.up_codes.ptr(),
-                        up_params: moe.up_params.as_ref().map_or(0, |b| b.ptr()),
-                        up_scales: moe.up_scales.ptr(),
-                        mid_out: self.ws.moe_mid.ptr(),
-                        num_tokens: m as i32,
-                        top_k: self.cfg.num_experts_per_tok as i32,
-                        dim: d as i32,
-                        inter_local: moe.inter_local as i32,
-                        is_nvfp4: i32::from(moe.is_nvfp4),
-                        limit: self.cfg.swiglu_limit,
-                    };
-                    unsafe {
-                        self.kernels.launch(
-                            "glm5_moe_gate_up_swiglu",
-                            &LaunchConfig::new([(total_gu as u32).div_ceil(4), 1, 1], [128, 1, 1], &self.stream),
-                            &mut gua,
-                        )?;
-                    }
-                    let mut dna = Glm5MoeDownArgs {
-                        mid: self.ws.moe_mid.ptr(),
-                        topk_idx: self.ws.moe_tidx.ptr(),
-                        topk_w: self.ws.moe_tw.ptr(),
-                        down_codes: moe.down_codes.ptr(),
-                        down_params: moe.down_params.as_ref().map_or(0, |b| b.ptr()),
-                        down_scales: moe.down_scales.ptr(),
-                        shared_out: self.ws.moe_shared_out.ptr(),
-                        out: self.ws.sub_out.ptr(),
-                        num_tokens: m as i32,
-                        top_k: self.cfg.num_experts_per_tok as i32,
-                        dim: d as i32,
-                        inter_local: moe.inter_local as i32,
-                        is_nvfp4: i32::from(moe.is_nvfp4),
-                        _pad: 0,
-                    };
-                    unsafe {
-                        self.kernels.launch(
-                            "glm5_moe_down_add",
-                            &LaunchConfig::new([((m * d) as u32).div_ceil(4), 1, 1], [128, 1, 1], &self.stream),
-                            &mut dna,
-                        )?;
+                    let tgu = mark();
+                    if m > 1 && moe.is_nvfp4 {
+                        let total_pairs = m * self.cfg.num_experts_per_tok;
+                        let max_tiles = moe.n_experts + total_pairs.div_ceil(8);
+                        let mut ta = Glm5MoeTileArgs {
+                            topk_idx: self.ws.moe_tidx.ptr(),
+                            sorted_pairs: self.ws.moe_sorted_pairs.ptr(),
+                            tile_exp: self.ws.moe_tile_exp.ptr(),
+                            tile_start: self.ws.moe_tile_start.ptr(),
+                            tile_cnt: self.ws.moe_tile_cnt.ptr(),
+                            num_tiles_out: self.ws.moe_num_tiles.ptr(),
+                            total_pairs: total_pairs as i32,
+                            n_experts: moe.n_experts as i32,
+                        };
+                        unsafe {
+                            self.kernels.launch(
+                                "glm5_moe_build_tiles",
+                                &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream),
+                                &mut ta,
+                            )?;
+                        }
+                        let mut ggu = Glm5MoeGroupedGuArgs {
+                            x: self.ws.normed.ptr(),
+                            sorted_pairs: self.ws.moe_sorted_pairs.ptr(),
+                            tile_exp: self.ws.moe_tile_exp.ptr(),
+                            tile_start: self.ws.moe_tile_start.ptr(),
+                            tile_cnt: self.ws.moe_tile_cnt.ptr(),
+                            num_tiles: self.ws.moe_num_tiles.ptr(),
+                            gate_codes: moe.gate_codes.ptr(),
+                            gate_params: moe.gate_params.as_ref().map_or(0, |b| b.ptr()),
+                            gate_scales: moe.gate_scales.ptr(),
+                            up_codes: moe.up_codes.ptr(),
+                            up_params: moe.up_params.as_ref().map_or(0, |b| b.ptr()),
+                            up_scales: moe.up_scales.ptr(),
+                            mid_out: self.ws.moe_mid.ptr(),
+                            top_k: self.cfg.num_experts_per_tok as i32,
+                            dim: d as i32,
+                            inter_local: moe.inter_local as i32,
+                            limit: self.cfg.swiglu_limit,
+                        };
+                        unsafe {
+                            self.kernels.launch(
+                                "glm5_moe_gate_up_grouped",
+                                &LaunchConfig::new(
+                                    [(moe.inter_local as u32).div_ceil(4), max_tiles as u32, 1],
+                                    [128, 1, 1],
+                                    &self.stream,
+                                ),
+                                &mut ggu,
+                            )?;
+                        }
+                        if prof { let _ = self.stream.synchronize(); t_moe_gu += tgu.elapsed().as_secs_f64(); }
+                        let tdn = mark();
+                        let mut b2f = Glm5CastArgs {
+                            src: self.ws.moe_shared_out.ptr(),
+                            dst: self.ws.moe_acc_f32.ptr(),
+                            n_elems: (m * d) as i32,
+                            _pad: 0,
+                        };
+                        unsafe {
+                            self.kernels.launch(
+                                "glm5_bf16_to_f32",
+                                &LaunchConfig::new([((m * d) as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream),
+                                &mut b2f,
+                            )?;
+                        }
+                        let mut gdn = Glm5MoeGroupedDnArgs {
+                            mid: self.ws.moe_mid.ptr(),
+                            topk_w: self.ws.moe_tw.ptr(),
+                            sorted_pairs: self.ws.moe_sorted_pairs.ptr(),
+                            tile_exp: self.ws.moe_tile_exp.ptr(),
+                            tile_start: self.ws.moe_tile_start.ptr(),
+                            tile_cnt: self.ws.moe_tile_cnt.ptr(),
+                            num_tiles: self.ws.moe_num_tiles.ptr(),
+                            down_codes: moe.down_codes.ptr(),
+                            down_params: moe.down_params.as_ref().map_or(0, |b| b.ptr()),
+                            down_scales: moe.down_scales.ptr(),
+                            acc_f32: self.ws.moe_acc_f32.ptr(),
+                            top_k: self.cfg.num_experts_per_tok as i32,
+                            dim: d as i32,
+                            inter_local: moe.inter_local as i32,
+                            _pad: 0,
+                        };
+                        unsafe {
+                            self.kernels.launch(
+                                "glm5_moe_down_grouped",
+                                &LaunchConfig::new(
+                                    [(d as u32).div_ceil(4), max_tiles as u32, 1],
+                                    [128, 1, 1],
+                                    &self.stream,
+                                ),
+                                &mut gdn,
+                            )?;
+                        }
+                        let mut f2b = Glm5CastArgs {
+                            src: self.ws.moe_acc_f32.ptr(),
+                            dst: self.ws.sub_out.ptr(),
+                            n_elems: (m * d) as i32,
+                            _pad: 0,
+                        };
+                        unsafe {
+                            self.kernels.launch(
+                                "glm5_f32_to_bf16",
+                                &LaunchConfig::new([((m * d) as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream),
+                                &mut f2b,
+                            )?;
+                        }
+                        if prof { let _ = self.stream.synchronize(); t_moe_dn += tdn.elapsed().as_secs_f64(); }
+                    } else {
+                        let total_gu = m * self.cfg.num_experts_per_tok * moe.inter_local;
+                        let mut gua = Glm5MoeGateUpArgs {
+                            x: self.ws.normed.ptr(),
+                            topk_idx: self.ws.moe_tidx.ptr(),
+                            gate_codes: moe.gate_codes.ptr(),
+                            gate_params: moe.gate_params.as_ref().map_or(0, |b| b.ptr()),
+                            gate_scales: moe.gate_scales.ptr(),
+                            up_codes: moe.up_codes.ptr(),
+                            up_params: moe.up_params.as_ref().map_or(0, |b| b.ptr()),
+                            up_scales: moe.up_scales.ptr(),
+                            mid_out: self.ws.moe_mid.ptr(),
+                            num_tokens: m as i32,
+                            top_k: self.cfg.num_experts_per_tok as i32,
+                            dim: d as i32,
+                            inter_local: moe.inter_local as i32,
+                            is_nvfp4: i32::from(moe.is_nvfp4),
+                            limit: self.cfg.swiglu_limit,
+                        };
+                        unsafe {
+                            self.kernels.launch(
+                                "glm5_moe_gate_up_swiglu",
+                                &LaunchConfig::new([(total_gu as u32).div_ceil(4), 1, 1], [128, 1, 1], &self.stream),
+                                &mut gua,
+                            )?;
+                        }
+                        if prof { let _ = self.stream.synchronize(); t_moe_gu += tgu.elapsed().as_secs_f64(); }
+                        let tdn = mark();
+                        let mut dna = Glm5MoeDownArgs {
+                            mid: self.ws.moe_mid.ptr(),
+                            topk_idx: self.ws.moe_tidx.ptr(),
+                            topk_w: self.ws.moe_tw.ptr(),
+                            down_codes: moe.down_codes.ptr(),
+                            down_params: moe.down_params.as_ref().map_or(0, |b| b.ptr()),
+                            down_scales: moe.down_scales.ptr(),
+                            shared_out: self.ws.moe_shared_out.ptr(),
+                            out: self.ws.sub_out.ptr(),
+                            num_tokens: m as i32,
+                            top_k: self.cfg.num_experts_per_tok as i32,
+                            dim: d as i32,
+                            inter_local: moe.inter_local as i32,
+                            is_nvfp4: i32::from(moe.is_nvfp4),
+                            _pad: 0,
+                        };
+                        unsafe {
+                            self.kernels.launch(
+                                "glm5_moe_down_add",
+                                &LaunchConfig::new([((m * d) as u32).div_ceil(4), 1, 1], [128, 1, 1], &self.stream),
+                                &mut dna,
+                            )?;
+                        }
+                        if prof { let _ = self.stream.synchronize(); t_moe_dn += tdn.elapsed().as_secs_f64(); }
                     }
                 }
             }
 
             // TP AllReduce after FFN + mHC combine
+            let tar1 = mark();
             self.maybe_allreduce_bf16(sync_idx, self.ws.sub_out.ptr(), m, d)?;
+            if prof { let _ = self.stream.synchronize(); t_ar += tar1.elapsed().as_secs_f64(); }
+            let tm2 = mark();
             sync_idx += 1;
             let mut cf = Glm5MhcCombineArgs {
                 streams: self.ws.streams.ptr(),
@@ -919,10 +1118,12 @@ impl Glm5Runner {
                     &mut cf,
                 )?;
             }
+            if prof { let _ = self.stream.synchronize(); t_mhc += tm2.elapsed().as_secs_f64(); }
         }
 
         // 3. Final HyperHead mean + RMSNorm + lm_head (last token only)
         if compute_logits {
+            let th0 = mark();
             let last_streams = self.ws.streams.ptr() + ((m - 1) * 4 * d * 2) as u64;
             let mut ha = Glm5MhcHeadArgs {
                 streams: last_streams,
@@ -955,6 +1156,15 @@ impl Glm5Runner {
                     &mut am,
                 )?;
             }
+            if prof { let _ = self.stream.synchronize(); t_head += th0.elapsed().as_secs_f64(); }
+        }
+        if prof {
+            let tot = (t_mhc + t_kda_proj + t_kda_core + t_dsa_proj + t_dsa_core + t_dense + t_moe_sh + t_moe_rt + t_moe_gu + t_moe_dn + t_ar + t_head) * 1e3;
+            eprintln!(
+                "[glm5 prof] m={m:4} total={tot:7.2}ms | mhc={:6.2} kda_proj={:6.2} kda_core={:6.2} dsa={:6.2} dense={:5.2} moe_sh={:6.2} moe_rt={:5.2} moe_gu={:7.2} moe_dn={:7.2} ar={:6.2} head={:5.2}",
+                t_mhc * 1e3, t_kda_proj * 1e3, t_kda_core * 1e3, (t_dsa_proj + t_dsa_core) * 1e3,
+                t_dense * 1e3, t_moe_sh * 1e3, t_moe_rt * 1e3, t_moe_gu * 1e3, t_moe_dn * 1e3, t_ar * 1e3, t_head * 1e3
+            );
         }
         Ok(())
     }

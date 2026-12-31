@@ -22,6 +22,7 @@ fn main() -> Result<()> {
     );
     let mut niah_len: usize = 0;
     let mut prefix_test = false;
+    let mut agentic_ctxs: Vec<usize> = Vec::new();
 
     let mut i = 1;
     while i < args.len() {
@@ -37,6 +38,13 @@ fn main() -> Result<()> {
             "--prompt" => { i += 1; prompt_text = args[i].clone(); }
             "--niah" => { i += 1; niah_len = args[i].parse()?; }
             "--prefix-test" => { prefix_test = true; }
+            "--agentic-bench" => {
+                i += 1;
+                agentic_ctxs = args[i]
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<usize>().ok())
+                    .collect();
+            }
             other => anyhow::bail!("unknown arg: {other}"),
         }
         i += 1;
@@ -81,6 +89,71 @@ fn main() -> Result<()> {
         let _ = engine.eval_logits(&full)?;
         let dt_ms = t0.elapsed().as_secs_f64() * 1e3;
         println!("prefix-test: cached={} / {}  warm TTFT={dt_ms:.2} ms", engine.last_prefix_hit(), full.len());
+    }
+
+    if !agentic_ctxs.is_empty() {
+        for &base_len in &agentic_ctxs {
+            ensure!(base_len + 512 <= ctx_len, "--agentic-bench {base_len} + 512 > --ctx {ctx_len}");
+            let base: Vec<u32> = (0..base_len).map(|k| ((k * 37 + 11) % 10_000 + 200) as u32).collect();
+            let t2_delta: Vec<u32> = (0..128).map(|k| ((k * 53 + 19) % 10_000 + 300) as u32).collect();
+            let t3_delta: Vec<u32> = (0..256).map(|k| ((k * 71 + 29) % 10_000 + 400) as u32).collect();
+
+            // Turn 1: Cold prefill + prime prefix
+            engine.reset()?;
+            let t0 = Instant::now();
+            let _ = engine.prime_prefix(&base)?;
+            let cold_s = t0.elapsed().as_secs_f64();
+
+            // Turn 2: Warm append (+128 tok tool result) + decode
+            let mut t2_prompt = base.clone();
+            t2_prompt.extend_from_slice(&t2_delta);
+            let t1 = Instant::now();
+            let mut t2_first = None;
+            let mut t2_out = Vec::new();
+            let _ = engine.generate_stream(&t2_prompt, n_gen.min(64), CudaSampleCfg::default(), |t| {
+                if t2_first.is_none() {
+                    t2_first = Some(t1.elapsed().as_secs_f64());
+                }
+                t2_out.push(t);
+                !eos_ids.contains(&t)
+            })?;
+            let t2_tot = t1.elapsed().as_secs_f64();
+            let t2_ttft = t2_first.unwrap_or(t2_tot);
+            let t2_dec = t2_out.len().saturating_sub(1) as f64 / (t2_tot - t2_ttft).max(1e-6);
+            let t2_cached = engine.last_prefix_hit();
+
+            // Turn 3: Warm branch (+256 tok follow-up) + decode
+            let mut t3_prompt = base.clone();
+            t3_prompt.extend_from_slice(&t3_delta);
+            let t2 = Instant::now();
+            let mut t3_first = None;
+            let mut t3_out = Vec::new();
+            let _ = engine.generate_stream(&t3_prompt, n_gen.min(64), CudaSampleCfg::default(), |t| {
+                if t3_first.is_none() {
+                    t3_first = Some(t2.elapsed().as_secs_f64());
+                }
+                t3_out.push(t);
+                !eos_ids.contains(&t)
+            })?;
+            let t3_tot = t2.elapsed().as_secs_f64();
+            let t3_ttft = t3_first.unwrap_or(t3_tot);
+            let t3_dec = t3_out.len().saturating_sub(1) as f64 / (t3_tot - t3_ttft).max(1e-6);
+            let t3_cached = engine.last_prefix_hit();
+
+            println!(
+                "agentic@{base_len}: cold_pf={:.1} tok/s ({:.2}s) | T2(+128): cached={t2_cached}/{} ttft={:.1} ms dec={:.2} tok/s ({} tok) | T3(+256): cached={t3_cached}/{} ttft={:.1} ms dec={:.2} tok/s ({} tok)",
+                base_len as f64 / cold_s,
+                cold_s,
+                t2_prompt.len(),
+                t2_ttft * 1e3,
+                t2_dec,
+                t2_out.len(),
+                t3_prompt.len(),
+                t3_ttft * 1e3,
+                t3_dec,
+                t3_out.len(),
+            );
+        }
     }
 
     if niah_len > 0 {
