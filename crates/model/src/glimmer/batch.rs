@@ -160,7 +160,20 @@ pub struct GlimmerPrefillSlot {
     pub cached_hit: usize,
     pub offset: usize,
     pub oldest: usize,
+    /// Exclusive end position of the latest wave whose `d.encode_slice()` was skipped.
+    /// Draft SWA KV across `[offset.saturating_sub(swa_ring)..offset)` is complete only once
+    /// `draft_invalid_end <= offset.saturating_sub(swa_ring)`.
+    pub draft_invalid_end: usize,
     pub bank_hint: Option<usize>,
+}
+
+impl GlimmerPrefillSlot {
+    /// True when the slot's live Draft SWA window has no unencoded rows left behind by an earlier
+    /// draft-skipped prefill wave (safe to snapshot into `bank_cache` on mid-prefill cancel).
+    #[inline]
+    pub fn draft_kv_valid(&self, swa_ring: usize) -> bool {
+        self.draft_invalid_end <= self.offset.saturating_sub(swa_ring)
+    }
 }
 
 /// Outcome of advancing one bounded ragged prefill wave across pending slots.
@@ -264,8 +277,11 @@ impl Glimmer {
         (self.chunk as usize).min(1024)
     }
 
+    /// Maximum SWA ring rows written per slot in a batched speculative step (`draft_w.max(tree_size)`),
+    /// used to advance `kv_oldest` across both Draft propose (`draft_w`) and Target verify (`tree_size`).
     pub fn batch_spec_tree_size(&self, batch_len: usize) -> usize {
-        select_batch_spec_shape(batch_len).1
+        let (draft_w, tree_size) = select_batch_spec_shape(batch_len);
+        draft_w.max(tree_size)
     }
 
     #[inline]
@@ -641,6 +657,7 @@ impl Glimmer {
                 cached_hit: h,
                 offset: h,
                 oldest,
+                draft_invalid_end: 0,
                 bank_hint: self.slot_banks[slot],
             })
         } else {
@@ -650,6 +667,7 @@ impl Glimmer {
                 cached_hit: 0,
                 offset: 0,
                 oldest: 0,
+                draft_invalid_end: 0,
                 bank_hint: None,
             })
         }
@@ -812,6 +830,9 @@ impl Glimmer {
             let st = &mut pending[ri].0;
             st.offset += take;
             st.oldest = st.oldest.max(st.offset.saturating_sub(swa_ring));
+            if draft_skipped {
+                st.draft_invalid_end = st.draft_invalid_end.max(st.offset);
+            }
         }
 
         if self.draft.is_some() {

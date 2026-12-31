@@ -4232,6 +4232,14 @@ impl Glimmer {
                         })
                         .map(|(i, _)| i)
                         .unwrap_or(0);
+                    for sb in &mut self.slot_banks {
+                        if *sb == Some(victim) {
+                            *sb = None;
+                        }
+                    }
+                    if self.active_bank == Some(victim) {
+                        self.active_bank = None;
+                    }
                     let b = &mut self.bank_cache.banks[victim];
                     b.tokens.clear();
                     b.oldest = 0;
@@ -4244,6 +4252,9 @@ impl Glimmer {
         };
 
         let swa_cap_max = self.swa_ring as usize;
+        let prev_len = self.bank_cache.banks[bi].tokens.len();
+        let prev_oldest = self.bank_cache.banks[bi].oldest;
+        let swa_was_wrapped = prev_len > swa_cap_max || prev_oldest > 0;
         let common = common_prefix_len_gl(&self.bank_cache.banks[bi].tokens, tokens);
         if common < self.bank_cache.banks[bi].tokens.len() {
             let b = &mut self.bank_cache.banks[bi];
@@ -4305,7 +4316,10 @@ impl Glimmer {
                             common
                         };
                         grow_items.push(Item::Copy(old_b, 0, new_b, 0, (rows * row_b) as u64));
-                    } else if !full_swa_snap && common <= self.bank_cache.banks[bi].cap_swa_rows {
+                    } else if !full_swa_snap
+                        && !swa_was_wrapped
+                        && common <= self.bank_cache.banks[bi].cap_swa_rows
+                    {
                         let rows = if self.kv_paged {
                             common.next_multiple_of(32).min(self.bank_cache.banks[bi].cap_swa_rows)
                         } else {
@@ -4315,6 +4329,7 @@ impl Glimmer {
                     }
                 }
                 if !full_swa_snap
+                    && !swa_was_wrapped
                     && common <= self.bank_cache.banks[bi].cap_swa_rows
                     && self.bank_cache.banks[bi].draft_bufs.len() == new_dft.len()
                 {
@@ -4340,10 +4355,10 @@ impl Glimmer {
         let swa_base = self.slot_swa_base(slot) as usize;
         let glob_base = self.slot_glob_base(slot) as usize;
         let delta = len.saturating_sub(common);
-        let need_swa_copy = full_swa_snap
-            && (delta > 0
-                || self.bank_cache.banks[bi].oldest != oldest
-                || self.bank_cache.banks[bi].tokens.len() != len);
+        let need_swa_linear_reset = swa_was_wrapped && !full_swa_snap;
+        let need_swa_copy = (full_swa_snap
+            && (delta > 0 || prev_oldest != oldest || prev_len != len))
+            || need_swa_linear_reset;
         if delta > 0 || need_swa_copy {
             let b = &self.bank_cache.banks[bi];
             let mut items = Vec::with_capacity(self.target_kv_specs.len() + draft_specs.len());
@@ -4373,6 +4388,19 @@ impl Glimmer {
                         0,
                         (swa_cap_max * row_b) as u64,
                     ));
+                } else if need_swa_linear_reset {
+                    let rows = if self.kv_paged {
+                        len.next_multiple_of(32).min(b.cap_swa_rows)
+                    } else {
+                        len
+                    };
+                    items.push(Item::Copy(
+                        &self.buffers[buf_idx],
+                        (swa_base * row_b) as u64,
+                        dst,
+                        0,
+                        (rows * row_b) as u64,
+                    ));
                 } else if delta > 0 {
                     let (start_r, end_r) = if self.kv_paged {
                         (common & !31, len.next_multiple_of(32).min(b.cap_swa_rows))
@@ -4398,6 +4426,14 @@ impl Glimmer {
                         dst,
                         0,
                         (swa_cap_max * row_b) as u64,
+                    ));
+                } else if need_swa_linear_reset {
+                    items.push(Item::Copy(
+                        &self.buffers[buf_idx],
+                        (swa_base * row_b) as u64,
+                        dst,
+                        0,
+                        (len * row_b) as u64,
                     ));
                 } else if delta > 0 {
                     let src_off = ((swa_base + common) * row_b) as u64;

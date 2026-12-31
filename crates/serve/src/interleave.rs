@@ -144,6 +144,14 @@ impl InterleaveState {
         }
     }
 
+    /// Drop any accumulated decode time when no prefill lanes were waiting so newly admitted
+    /// prompts never inherit prior decode-only idle periods into `overtaken_ms`.
+    pub fn clear_prefill_wait_if_idle(&mut self, has_prefill: bool) {
+        if !has_prefill {
+            self.since_last_prefill_ms = 0.0;
+        }
+    }
+
     /// Choose the next unit of work given whether any prefill lanes and/or decode lanes are ready.
     pub fn next_work(&self, has_prefill: bool, has_decode: bool) -> Option<WorkKind> {
         match (has_prefill, has_decode) {
@@ -178,7 +186,7 @@ impl InterleaveState {
             let min_ov = CHUNK_ALIGN_ROWS.min(max_chunk);
             return ov.clamp(min_ov, max_chunk);
         }
-        let floor = self.config.floor_rows.min(max_chunk);
+        let floor = self.config.floor_rows.max(1).min(max_chunk);
         let Some(ms_per_row) = self.ms_per_row_ema else {
             return floor;
         };
@@ -461,6 +469,50 @@ mod tests {
         assert!(
             st.is_overdue(lanes[0], 512),
             "long prompt credit must recover so it makes steady progress"
+        );
+    }
+
+    #[test]
+    fn decode_only_idle_period_does_not_falsely_make_new_long_prompt_overdue() {
+        let mut st = InterleaveState::new(InterleaveConfig::default());
+        // Seed ms_per_row ~ 0.5 ms/row.
+        st.record_prefill(1024, 512.0, false);
+        // 60 seconds of pure decoding with no prefill lanes waiting.
+        for _ in 0..120 {
+            st.record_decode(500.0);
+        }
+        // Scheduler clears idle prefill wait right before admitting new prefill lanes.
+        st.clear_prefill_wait_if_idle(false);
+        // Two brand-new requests arrive: long cold (order 1) and shorter warm (order 2).
+        let mut lanes = vec![
+            PrefillLaneView { order: 1, remaining_rows: 16_000, overtaken_ms: 0.0 },
+            PrefillLaneView { order: 2, remaining_rows: 600, overtaken_ms: 0.0 },
+        ];
+        // Wave 1 serves only lane 1 (512 rows in 400 ms); lane 0 waited only 400 ms, not 60.4 s!
+        st.account_overtake(&mut lanes, &[0, 512], 400.0, 512, false);
+        assert!(
+            lanes[0].overtaken_ms < 2_000.0,
+            "new long prompt must not inherit 60s of prior idle decode time: got {} ms",
+            lanes[0].overtaken_ms
+        );
+        assert!(
+            !st.is_overdue(lanes[0], 512),
+            "brand-new long prompt must not immediately become overdue on wave 1"
+        );
+    }
+
+    #[test]
+    fn prefill_chunk_rows_never_returns_zero_when_floor_is_zero() {
+        let cfg = InterleaveConfig {
+            floor_rows: 0,
+            decode_gap_ms: 1.0,
+            ..Default::default()
+        };
+        let mut st = InterleaveState::new(cfg);
+        st.record_prefill(10, 100.0, true); // 10 ms/row -> raw = 0
+        assert!(
+            st.prefill_chunk_rows(1024, true) >= 1,
+            "prefill_chunk_rows must never return 0 when max_chunk > 0"
         );
     }
 }

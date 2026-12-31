@@ -6693,9 +6693,13 @@ struct MetalGlimmerPrefillItem {
     #[cfg(all(feature = "vulkan", target_os = "macos"))]
     state: model::glimmer::GlimmerPrefillSlot,
     #[cfg(not(all(feature = "vulkan", target_os = "macos")))]
+    cached_hit: usize,
+    #[cfg(not(all(feature = "vulkan", target_os = "macos")))]
     offset: usize,
     #[cfg(not(all(feature = "vulkan", target_os = "macos")))]
     oldest: usize,
+    #[cfg(not(all(feature = "vulkan", target_os = "macos")))]
+    draft_invalid_end: usize,
 }
 
 #[cfg(any(test, all(feature = "vulkan", target_os = "macos")))]
@@ -6704,15 +6708,17 @@ impl MetalGlimmerPrefillItem {
     fn new_for_test(
         slot: usize,
         order: u64,
+        cached_hit: usize,
         offset: usize,
         oldest: usize,
+        draft_invalid_end: usize,
         req: QueuedGenReq,
     ) -> Self {
         #[cfg(all(feature = "vulkan", target_os = "macos"))]
         let prompt_len = req.ids.len();
         let seg = slice::Segment {
             toks: Vec::new(),
-            cached: offset,
+            cached: cached_hit,
             started: std::time::Instant::now(),
             first_ms: None,
         };
@@ -6727,15 +6733,31 @@ impl MetalGlimmerPrefillItem {
             state: model::glimmer::GlimmerPrefillSlot {
                 slot,
                 prompt_len,
-                cached_hit: offset,
+                cached_hit,
                 offset,
                 oldest,
+                draft_invalid_end,
                 bank_hint: None,
             },
+            #[cfg(not(all(feature = "vulkan", target_os = "macos")))]
+            cached_hit,
             #[cfg(not(all(feature = "vulkan", target_os = "macos")))]
             offset,
             #[cfg(not(all(feature = "vulkan", target_os = "macos")))]
             oldest,
+            #[cfg(not(all(feature = "vulkan", target_os = "macos")))]
+            draft_invalid_end,
+        }
+    }
+
+    fn cached_hit(&self) -> usize {
+        #[cfg(all(feature = "vulkan", target_os = "macos"))]
+        {
+            self.state.cached_hit
+        }
+        #[cfg(not(all(feature = "vulkan", target_os = "macos")))]
+        {
+            self.cached_hit
         }
     }
 
@@ -6761,6 +6783,17 @@ impl MetalGlimmerPrefillItem {
         }
     }
 
+    fn draft_kv_valid(&self, swa_ring: usize) -> bool {
+        #[cfg(all(feature = "vulkan", target_os = "macos"))]
+        {
+            self.state.draft_kv_valid(swa_ring)
+        }
+        #[cfg(not(all(feature = "vulkan", target_os = "macos")))]
+        {
+            self.draft_invalid_end <= self.offset.saturating_sub(swa_ring)
+        }
+    }
+
     fn remaining_rows(&self) -> usize {
         self.req.ids.len().saturating_sub(self.current_offset())
     }
@@ -6775,22 +6808,35 @@ impl MetalGlimmerPrefillItem {
 }
 
 /// Remove any cancelled/disconnected mid-prefill requests, immediately returning their slots to
-/// `free_slots` and returning `(slot, committed_prefix_tokens, oldest)` for optional bank sync.
+/// `free_slots` and returning `(slot, Option<(committed_prefix_tokens, oldest)>)`.
+///
+/// Only requests that actually prefilled new tokens beyond `cached_hit` (with `offset >= 256`) and
+/// have valid Draft SWA KV (`!has_draft || draft_kv_valid(swa_ring)`) return `Some(...)` for bank
+/// sync — preventing zero-progress cancels from truncating a bank tip and preventing draft-skipped
+/// waves from poisoning `bank_cache` with stale Draft SWA rows.
 #[cfg(any(test, all(feature = "vulkan", target_os = "macos")))]
 fn prune_cancelled_glimmer_prefills(
     prefilling: &mut Vec<MetalGlimmerPrefillItem>,
     free_slots: &mut Vec<usize>,
-) -> Vec<(usize, Vec<u32>, usize)> {
+    swa_ring: usize,
+    has_draft: bool,
+) -> Vec<(usize, Option<(Vec<u32>, usize)>)> {
     let mut cancelled = Vec::new();
     let mut live = Vec::with_capacity(prefilling.len());
     for pf in std::mem::take(prefilling) {
         if pf.req.tx.is_closed() || pf.req.cancel.load(std::sync::atomic::Ordering::Acquire) {
             let off = pf.current_offset().min(pf.req.ids.len());
-            let oldest = pf.current_oldest();
-            let committed = pf.req.ids[..off].to_vec();
+            let sync_payload = if off >= 256
+                && off > pf.cached_hit()
+                && (!has_draft || pf.draft_kv_valid(swa_ring))
+            {
+                Some((pf.req.ids[..off].to_vec(), pf.current_oldest()))
+            } else {
+                None
+            };
             pf.req.log_done(&pf.seg);
             free_slots.push(pf.slot);
-            cancelled.push((pf.slot, committed, oldest));
+            cancelled.push((pf.slot, sync_payload));
         } else {
             live.push(pf);
         }
@@ -7825,14 +7871,22 @@ pub fn drain_generation_queue(
                     }
                     active = live_active;
 
-                    for (sl, committed, oldest) in
-                        prune_cancelled_glimmer_prefills(&mut prefilling, &mut free_slots)
-                    {
-                        if committed.len() >= 256 {
+                    for (sl, sync_payload) in prune_cancelled_glimmer_prefills(
+                        &mut prefilling,
+                        &mut free_slots,
+                        swa_ring,
+                        gl.has_draft(),
+                    ) {
+                        if let Some((committed, oldest)) = sync_payload {
                             let _ = gl.sync_slot_to_bank(gpu, sl, &committed, oldest, false);
                         }
                         let _ = gl.reset_seq_slot(sl);
                     }
+
+                    // If no prefill lanes were waiting through prior decode steps, drop idle
+                    // decode time before admitting new prefills so they never inherit false
+                    // overtake credit on wave 1.
+                    interleave.clear_prefill_wait_if_idle(!prefilling.is_empty());
 
                     // 2. Admit newly arrived batch-eligible requests into free slots so warm/short
                     //    turns pack into the very next wave.
@@ -9568,14 +9622,15 @@ mod queue_order_tests {
         let (r_cancel, _rx_cancel) = req("cancel-16k", 16_000);
         r_cancel.cancel.store(true, std::sync::atomic::Ordering::Release);
         let mut prefilling = vec![
-            MetalGlimmerPrefillItem::new_for_test(0, 1, 512, 0, r_long),
-            MetalGlimmerPrefillItem::new_for_test(1, 2, 1024, 0, r_cancel),
+            MetalGlimmerPrefillItem::new_for_test(0, 1, 0, 512, 0, 0, r_long),
+            MetalGlimmerPrefillItem::new_for_test(1, 2, 0, 1024, 0, 0, r_cancel),
         ];
         let mut free_slots = vec![3, 2];
-        let cancelled = prune_cancelled_glimmer_prefills(&mut prefilling, &mut free_slots);
+        let cancelled =
+            prune_cancelled_glimmer_prefills(&mut prefilling, &mut free_slots, SWA_RING, true);
         assert_eq!(cancelled.len(), 1);
         assert_eq!(cancelled[0].0, 1);
-        assert_eq!(cancelled[0].1.len(), 1024);
+        assert_eq!(cancelled[0].1.as_ref().unwrap().0.len(), 1024);
         assert_eq!(prefilling.len(), 1);
         assert_eq!(prefilling[0].slot, 0);
         assert!(free_slots.contains(&1), "cancelled prefill slot must return to free_slots immediately");
@@ -9585,7 +9640,15 @@ mod queue_order_tests {
         let (r_short, _rx_short) = req("warm-short", 10_000);
         let sl = free_slots.pop().unwrap();
         // Simulated 9,800-token cache hit -> only 200 tokens remaining!
-        prefilling.push(MetalGlimmerPrefillItem::new_for_test(sl, 3, 9_800, 9_800 - SWA_RING, r_short));
+        prefilling.push(MetalGlimmerPrefillItem::new_for_test(
+            sl,
+            3,
+            9_800,
+            9_800,
+            9_800 - SWA_RING,
+            0,
+            r_short,
+        ));
         let st_il = InterleaveState::new(InterleaveConfig::default());
         order_glimmer_prefills(&mut prefilling, &st_il, 512);
         assert_eq!(
@@ -9659,6 +9722,68 @@ mod queue_order_tests {
         assert_eq!(rx_spec.try_recv().unwrap(), 100);
         assert_eq!(rx_spec.try_recv().unwrap(), 101);
         assert!(rx_spec.try_recv().is_err());
+    }
+
+    #[test]
+    fn cancelled_prefill_with_zero_new_work_or_skipped_draft_does_not_sync_back_to_bank() {
+        use super::{prune_cancelled_glimmer_prefills, MetalGlimmerPrefillItem};
+        const SWA_RING: usize = 3_072;
+
+        // 1. Request hit prompt_anchor at 4096 tokens and was cancelled BEFORE any new prefill wave
+        //    advanced (`offset == cached_hit == 4096`). Syncing it back would truncate the bank tip!
+        let (r_warm_cancel, _rx1) = req("warm-cancel-zero-progress", 4_500);
+        r_warm_cancel.cancel.store(true, std::sync::atomic::Ordering::Release);
+
+        // 2. Cold 8K prompt cancelled at offset 1024 after a draft-skipped wave (`draft_invalid_end = 1024`):
+        //    with a draft model attached, Draft SWA KV in `[0..1024)` is unencoded/stale -> must NOT sync!
+        let (r_draft_skip, _rx2) = req("cold-cancel-draft-skipped", 8_000);
+        r_draft_skip.cancel.store(true, std::sync::atomic::Ordering::Release);
+
+        // 3. Cold 8K prompt cancelled at offset 4096 after draft was skipped up to 1024, then
+        //    encoded across `[1024..4096)` (`4096 - 3072 == 1024 >= draft_invalid_end`): safe to sync!
+        let (r_draft_recovered, _rx3) = req("cold-cancel-draft-recovered", 8_000);
+        r_draft_recovered.cancel.store(true, std::sync::atomic::Ordering::Release);
+
+        let mut prefilling = vec![
+            MetalGlimmerPrefillItem::new_for_test(1, 1, 4_096, 4_096, 4_096 - SWA_RING, 0, r_warm_cancel),
+            MetalGlimmerPrefillItem::new_for_test(2, 2, 0, 1_024, 0, 1_024, r_draft_skip),
+            MetalGlimmerPrefillItem::new_for_test(3, 3, 0, 4_096, 1_024, 1_024, r_draft_recovered),
+        ];
+        let mut free_slots = vec![0];
+        let cancelled =
+            prune_cancelled_glimmer_prefills(&mut prefilling, &mut free_slots, SWA_RING, true);
+        assert!(prefilling.is_empty());
+        assert!(free_slots.contains(&1) && free_slots.contains(&2) && free_slots.contains(&3));
+        assert_eq!(cancelled.len(), 3, "every cancelled slot must still be returned for reset_seq_slot");
+        assert!(
+            cancelled[0].1.is_none(),
+            "zero-progress warm cancel must not sync back and truncate bank tip"
+        );
+        assert!(
+            cancelled[1].1.is_none(),
+            "cancelled prefill with unencoded draft-skipped SWA rows must not poison bank_cache"
+        );
+        assert_eq!(
+            cancelled[2].1.as_ref().map(|(toks, oldest)| (toks.len(), *oldest)),
+            Some((4_096, 1_024)),
+            "cancelled prefill whose live swa_ring window is fully draft-encoded may safely sync"
+        );
+
+        // 4. Without a draft model (`has_draft = false`), draft_invalid_end does not block sync.
+        let (r_nodraft, _rx4) = req("cold-cancel-nodraft", 8_000);
+        r_nodraft.cancel.store(true, std::sync::atomic::Ordering::Release);
+        let mut pf_nodraft = vec![MetalGlimmerPrefillItem::new_for_test(
+            1,
+            4,
+            0,
+            1_024,
+            0,
+            1_024,
+            r_nodraft,
+        )];
+        let mut free2 = vec![];
+        let res_nd = prune_cancelled_glimmer_prefills(&mut pf_nodraft, &mut free2, SWA_RING, false);
+        assert_eq!(res_nd[0].1.as_ref().map(|(t, _)| t.len()), Some(1_024));
     }
 }
 

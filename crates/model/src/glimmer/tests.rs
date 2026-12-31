@@ -7322,3 +7322,235 @@ fn glimmer_multislot_30b_incremental_prefill_interleaved_with_dflash_parity() ->
     assert_eq!(&got_s1[..8], &ref_s1[..8]);
     Ok(())
 }
+
+// ── Independent review probes (Z93cU1) ──
+
+#[test]
+#[ignore = "to file: choose_batch_ctx_for_budget fallback cliff jumps from 3072 to 46336 when budget drops 200 MiB below bank_swa_fixed, starving bank_cache"]
+fn review_probe_choose_batch_ctx_monotonic_on_tight_budget() -> Result<()> {
+    let model_bytes = 15_500u64 << 20;
+    let draft_bytes = 1_000u64 << 20;
+    let ctx = 262_144u32;
+    let chunk = 1024u32;
+
+    // Below 24 GiB working set (`reserve_banks = 4`, `fixed + margin ~ 20,903 MiB`,
+    // `bank_swa_fixed ~ 955 MiB`, cliff at ~21,858 MiB):
+    // 22,000 MiB fits bank reservation (small batch_ctx), while 21,800 MiB (200 MiB LESS RAM!)
+    // drops below `bank_swa_fixed` and falls into `(avail / per_extra_tok).min(65_536)`,
+    // jumping batch_ctx UP by >10x and starving bank_cache!
+    let ctx_larger = batch::choose_batch_ctx_for_budget(
+        22_000u64 << 20,
+        model_bytes,
+        ctx,
+        chunk,
+        draft_bytes,
+        true,
+        true,
+        true,
+        4,
+    )?;
+    let ctx_smaller = batch::choose_batch_ctx_for_budget(
+        21_800u64 << 20,
+        model_bytes,
+        ctx,
+        chunk,
+        draft_bytes,
+        true,
+        true,
+        true,
+        4,
+    )?;
+    assert!(
+        ctx_smaller <= ctx_larger,
+        "choose_batch_ctx must be monotonic in working-set budget: smaller budget gave {ctx_smaller} > larger budget {ctx_larger}"
+    );
+    Ok(())
+}
+
+#[test]
+fn review_probe_fallback_eviction_clears_stale_slot_bank_affinity() -> Result<()> {
+    let Some(gpu) = hardware_gpu(Gpu::new())? else {
+        return Ok(());
+    };
+    if !attn_nax::attn_nax_enabled(&gpu) {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("toy-glimmer-evict.gguf");
+    toy_glimmer_multislot(&path)?;
+    let g = Gguf::open(&path)?;
+    let mut model = Glimmer::build_with_slots(&g, &gpu, 4608, None, 3, Some(256))?;
+    // Force slots (3) > max_banks (2) so the 3rd slot triggers fallback eviction of a pinned bank.
+    model.bank_cache.max_banks = 2;
+
+    let conv_a: Vec<u32> = (0..64).map(|i| (1 + (i % 15)) as u32).collect();
+    let conv_b: Vec<u32> = (0..64).map(|i| (20 + (i % 15)) as u32).collect();
+    let conv_c: Vec<u32> = (0..64).map(|i| (40 + (i % 15)) as u32).collect();
+
+    // Slot 0 owns Bank 0 (conv_a), Slot 1 owns Bank 1 (conv_b).
+    let mut r0 = [(0usize, conv_a.as_slice(), None)];
+    let (f0, _) = model.prefill_ragged_slots(&gpu, &mut r0)?;
+    let mut r1 = [(1usize, conv_b.as_slice(), None)];
+    let _ = model.prefill_ragged_slots(&gpu, &mut r1)?;
+    assert_eq!(model.slot_banks[0], Some(0));
+    assert_eq!(model.slot_banks[1], Some(1));
+
+    // Slot 2 prefills conv_c: all 2 banks are pinned, so fallback evicts oldest (Bank 0).
+    let mut r2 = [(2usize, conv_c.as_slice(), None)];
+    let _ = model.prefill_ragged_slots(&gpu, &mut r2)?;
+    assert_eq!(model.slot_banks[2], Some(0), "slot 2 should own evicted bank 0");
+    assert_ne!(
+        model.slot_banks[0],
+        model.slot_banks[2],
+        "evicting bank 0 for slot 2 must clear slot 0's stale affinity to bank 0"
+    );
+
+    // If slot 0 now decodes & syncs, it must NOT overwrite conv_c in bank 0!
+    let mut s = [None];
+    let _ = model.step_batched_slots(&gpu, &[0], &[f0[0]], &[conv_a.len()], &mut s)?;
+    let mut conv_a_ext = conv_a.clone();
+    conv_a_ext.push(f0[0]);
+    model.sync_slot_to_bank(&gpu, 0, &conv_a_ext, 0, false)?;
+    assert_eq!(
+        model.bank_cache.banks[0].tokens, conv_c,
+        "slot 0 syncing after losing bank 0 must not clobber slot 2's bank 0"
+    );
+    Ok(())
+}
+
+#[test]
+fn review_probe_sync_wrapped_bank_overwritten_by_unwrapped_prefix_parity() -> Result<()> {
+    let Some(gpu) = hardware_gpu(Gpu::new())? else {
+        return Ok(());
+    };
+    if !attn_nax::attn_nax_enabled(&gpu) {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("toy-glimmer-wrap-overwrite.gguf");
+    toy_glimmer_multislot(&path)?;
+    let g = Gguf::open(&path)?;
+    let mut model = Glimmer::build_with_slots_kv(&g, &gpu, 4608, None, 3, Some(256), true)?;
+    model.bank_cache.max_banks = 2;
+    let swa_ring = model.swa_ring_len();
+
+    // 1. Populate Bank 0 with a wrapped sequence (> swa_ring) so Bank 0's SWA slots 0..137 hold
+    //    wrapped tokens [swa_ring .. swa_ring + 137), NOT tokens [0..137)!
+    let long_p: Vec<u32> = (0..(swa_ring + 137)).map(|i| ((i * 13 + 3) % 60) as u32).collect();
+    let mut r_long = [(0usize, long_p.as_slice(), None)];
+    let _ = model.prefill_ragged_slots(&gpu, &mut r_long)?;
+    assert_eq!(model.bank_cache.banks.len(), 1);
+    assert!(model.bank_cache.banks[0].oldest > 0);
+
+    // 2. Prefill an unwrapped sequence sharing the first 200 tokens of long_p + 40 new tokens
+    //    (`len = 240 <= swa_ring, oldest = 0`) on slot 1, and sync it into Bank 0 via affinity Some(0).
+    let mut short_p = long_p[..200].to_vec();
+    for i in 0..40u32 {
+        short_p.push((50 + (i % 10)) as u32);
+    }
+    let mut r_short = [(1usize, short_p.as_slice(), None)];
+    let _ = model.prefill_ragged_slots(&gpu, &mut r_short)?;
+    model.sync_kv_region_to_bank(&gpu, 1, &short_p, 0, Some(0), false, false)?;
+    assert_eq!(model.bank_cache.banks[0].tokens, short_p);
+    assert_eq!(model.bank_cache.banks[0].oldest, 0);
+
+    // Remove any second bank so Slot 2 MUST restore from Bank 0!
+    model.bank_cache.banks.truncate(1);
+
+    // 3. Follow-up on Slot 2 restores Bank 0 (`h = 240`, `oldest = 0`).
+    let mut followup = short_p.clone();
+    followup.extend_from_slice(&[58, 59]);
+    let mut r_warm = [(2usize, followup.as_slice(), None)];
+    let (warm_first, warm_hits) = model.prefill_ragged_slots(&gpu, &mut r_warm)?;
+    assert_eq!(warm_hits, vec![short_p.len()]);
+
+    // Compare against cold eval_logits.
+    model.reset();
+    let (cold_logits, _) = model.eval_logits(&gpu, &followup)?;
+    let cold_tok = sample::argmax(&cold_logits);
+    assert_eq!(
+        warm_first[0], cold_tok,
+        "restoring Bank 0 after wrapped->unwrapped sync diverged from cold prefill (stale wrapped SWA rows in 0..137)"
+    );
+    Ok(())
+}
+
+#[test]
+fn review_probe_wrapped_swa_len_le_ring_with_nonzero_oldest_and_draft_invalid_tracking() -> Result<()> {
+    let Some(gpu) = hardware_gpu(Gpu::new())? else {
+        return Ok(());
+    };
+    if !attn_nax::attn_nax_enabled(&gpu) {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("toy-glimmer-oldest-le-ring.gguf");
+    toy_glimmer_multislot(&path)?;
+    let g = Gguf::open(&path)?;
+
+    // 1. Verify len <= swa_ring && oldest > 0 (e.g. after spec tree verify writes past swa_ring)
+    //    restores cleanly into both another batched slot and c=1 slot 0 for both FP16 and Q8 paged KV,
+    //    and rejects hits whose window overlaps overwritten rows [0..oldest).
+    for kv_q8 in [false, true] {
+        let mut model = Glimmer::build_with_slots_kv(&g, &gpu, 4608, None, 3, Some(256), kv_q8)?;
+        model.bank_cache.max_banks = 4;
+        let swa_ring = model.swa_ring_len();
+        let len = swa_ring - 4;
+        let prompt: Vec<u32> = (0..len).map(|i| ((i * 19 + 1) % 60) as u32).collect();
+
+        let mut req = [(1usize, prompt.as_slice(), None)];
+        let _ = model.prefill_ragged_slots(&gpu, &mut req)?;
+        // Simulate spec tree verify at start = len with tree_size = 16 -> oldest = 12 while len <= swa_ring.
+        model.sync_slot_to_bank(&gpu, 1, &prompt, 12, false)?;
+        assert_eq!(model.bank_cache.banks[0].oldest, 12);
+        assert_eq!(model.bank_cache.banks[0].cap_swa_rows, swa_ring);
+
+        // Short prefix (< WINDOW - 1 + 12 = 2059) must NOT hit bank 0 (rows 0..12 were overwritten).
+        let short_branch = prompt[..WINDOW as usize].to_vec();
+        let mut r_short = [(2usize, short_branch.as_slice(), None)];
+        let (_, short_hits) = model.prefill_ragged_slots(&gpu, &mut r_short)?;
+        assert_eq!(short_hits, vec![0], "hit overlapping oldest=12 must be rejected (kv_q8={kv_q8})");
+
+        // Long follow-up at len (window starts at len - 2047 >= 12) MUST hit bank 0 with exact parity!
+        let mut followup_c1 = prompt.clone();
+        followup_c1.extend_from_slice(&[57, 58]);
+        let (warm_c1_logits, c1_hit) = model.eval_logits(&gpu, &followup_c1)?;
+        assert_eq!(c1_hit, len, "c=1 slot 0 must restore len<=swa_ring bank with oldest>0 (kv_q8={kv_q8})");
+
+        let mut followup_ms = prompt.clone();
+        followup_ms.extend_from_slice(&[55, 56]);
+        let mut r_warm = [(2usize, followup_ms.as_slice(), None)];
+        let (warm_ms, warm_hits) = model.prefill_ragged_slots(&gpu, &mut r_warm)?;
+        assert_eq!(warm_hits, vec![len], "valid hit >= WINDOW - 1 + oldest must restore (kv_q8={kv_q8})");
+
+        model.reset();
+        let (cold_c1_logits, _) = model.eval_logits(&gpu, &followup_c1)?;
+        let diff = warm_c1_logits.iter().zip(&cold_c1_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(diff < 1e-3, "c=1 parity mismatch (kv_q8={kv_q8}): max diff {diff}");
+
+        model.reset();
+        let (cold_ms_logits, _) = model.eval_logits(&gpu, &followup_ms)?;
+        assert_eq!(warm_ms[0], sample::argmax(&cold_ms_logits), "batched parity mismatch (kv_q8={kv_q8})");
+    }
+
+    // 2. Verify advance_prefill_wave records draft_invalid_end when draft_skipped == true and
+    //    draft_kv_valid(swa_ring) flips from false to true once swa_ring encoded tokens follow.
+    let mut model = Glimmer::build_with_slots_kv(&g, &gpu, 4608, None, 3, Some(256), true)?;
+    let swa_ring = model.swa_ring_len();
+    let long_p: Vec<u32> = (0..(swa_ring + 256)).map(|i| ((i * 7 + 2) % 60) as u32).collect();
+    let mut st = model.begin_prefill_slot(&gpu, 1, &long_p)?;
+    assert!(st.draft_kv_valid(swa_ring));
+    let w1 = {
+        let mut pend = [(&mut st, long_p.as_slice(), None)];
+        model.advance_prefill_wave(&gpu, &mut pend, 256)?
+    };
+    assert!(w1.draft_skipped);
+    assert_eq!(st.draft_invalid_end, 256);
+    assert!(!st.draft_kv_valid(swa_ring), "draft KV must be marked invalid immediately after skipped wave");
+    while st.offset < long_p.len() {
+        let mut pend = [(&mut st, long_p.as_slice(), None)];
+        let _ = model.advance_prefill_wave(&gpu, &mut pend, 256)?;
+    }
+    assert!(st.draft_kv_valid(swa_ring), "draft KV must become valid once final swa_ring tokens are encoded");
+    Ok(())
+}
