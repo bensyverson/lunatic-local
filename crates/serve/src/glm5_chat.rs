@@ -119,6 +119,34 @@ pub fn render_chat_prompt(
     out
 }
 
+/// Parse the inner text of a single `<tool_call>...</tool_call>` block into `(name, args_map)`.
+pub fn parse_glm5_tool_call_inner(body: &str) -> Option<(String, Map<String, Value>)> {
+    let (name_part, mut kv_rest) = match body.find("<arg_key>") {
+        Some(i) => (&body[..i], &body[i..]),
+        None => (body, ""),
+    };
+    let name = name_part.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let mut args = Map::new();
+    while let Some(ks) = kv_rest.find("<arg_key>") {
+        let after_k = &kv_rest[ks + "<arg_key>".len()..];
+        let Some(ke) = after_k.find("</arg_key>") else { break };
+        let key = after_k[..ke].trim().to_string();
+        let after_ke = &after_k[ke + "</arg_key>".len()..];
+        let Some(vs) = after_ke.find("<arg_value>") else { break };
+        let after_v = &after_ke[vs + "<arg_value>".len()..];
+        let Some(ve) = after_v.find("</arg_value>") else { break };
+        let val_raw = after_v[..ve].trim();
+        let val = serde_json::from_str::<Value>(val_raw)
+            .unwrap_or_else(|_| Value::String(val_raw.to_string()));
+        args.insert(key, val);
+        kv_rest = &after_v[ve + "</arg_value>".len()..];
+    }
+    Some((name, args))
+}
+
 /// Extract `<tool_call>...</tool_call>` blocks from assistant text, returning `(visible_text, calls)`.
 pub fn parse_tool_calls(text: &str) -> (String, Vec<Glm5ToolCall>) {
     let mut visible = String::new();
@@ -133,28 +161,7 @@ pub fn parse_tool_calls(text: &str) -> (String, Vec<Glm5ToolCall>) {
             visible.push_str(&rest[start..]);
             return (visible, calls);
         };
-        let body = &after[..end];
-        let (name_part, mut kv_rest) = match body.find("<arg_key>") {
-            Some(i) => (&body[..i], &body[i..]),
-            None => (body, ""),
-        };
-        let name = name_part.trim().to_string();
-        let mut args = Map::new();
-        while let Some(ks) = kv_rest.find("<arg_key>") {
-            let after_k = &kv_rest[ks + "<arg_key>".len()..];
-            let Some(ke) = after_k.find("</arg_key>") else { break };
-            let key = after_k[..ke].trim().to_string();
-            let after_ke = &after_k[ke + "</arg_key>".len()..];
-            let Some(vs) = after_ke.find("<arg_value>") else { break };
-            let after_v = &after_ke[vs + "<arg_value>".len()..];
-            let Some(ve) = after_v.find("</arg_value>") else { break };
-            let val_raw = after_v[..ve].trim();
-            let val = serde_json::from_str::<Value>(val_raw)
-                .unwrap_or_else(|_| Value::String(val_raw.to_string()));
-            args.insert(key, val);
-            kv_rest = &after_v[ve + "</arg_value>".len()..];
-        }
-        if !name.is_empty() {
+        if let Some((name, args)) = parse_glm5_tool_call_inner(&after[..end]) {
             calls.push(Glm5ToolCall {
                 name,
                 arguments_json: Value::Object(args).to_string(),
