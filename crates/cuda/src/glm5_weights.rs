@@ -203,6 +203,72 @@ fn slice_bf16_2d(
     Ok(out)
 }
 
+pub fn glm5_dense_q8_enabled() -> bool {
+    matches!(
+        std::env::var("LUNATIC_GLM5_DENSE_Q8").ok().as_deref(),
+        Some("1" | "true" | "yes" | "q8_0")
+    )
+}
+
+fn quantize_bf16_to_q8_0_parallel(bf16_bytes: &[u8], nrows: usize, ncols: usize) -> (Vec<u8>, Vec<u8>) {
+    let nb32 = ncols / 32;
+    let row_code_b = ncols;
+    let row_param_b = nb32 * 2;
+    let src_row_b = ncols * 2;
+    let mut codes = vec![0u8; nrows * row_code_b];
+    let mut params = vec![0u8; nrows * row_param_b];
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 12)
+        .min(nrows.max(1));
+    let chunk_rows = nrows.div_ceil(n_threads);
+    std::thread::scope(|s| {
+        let mut c_rest = codes.as_mut_slice();
+        let mut p_rest = params.as_mut_slice();
+        for t in 0..n_threads {
+            let r0 = t * chunk_rows;
+            if r0 >= nrows {
+                break;
+            }
+            let cnt = (nrows - r0).min(chunk_rows);
+            let (cc, c_next) = c_rest.split_at_mut(cnt * row_code_b);
+            let (pc, p_next) = p_rest.split_at_mut(cnt * row_param_b);
+            c_rest = c_next;
+            p_rest = p_next;
+            let src_slice = &bf16_bytes[r0 * src_row_b..(r0 + cnt) * src_row_b];
+            s.spawn(move || {
+                for lr in 0..cnt {
+                    let srow = &src_slice[lr * src_row_b..(lr + 1) * src_row_b];
+                    let cr = &mut cc[lr * row_code_b..(lr + 1) * row_code_b];
+                    let pr = &mut pc[lr * row_param_b..(lr + 1) * row_param_b];
+                    for b in 0..nb32 {
+                        let mut fbuf = [0.0f32; 32];
+                        let mut amax = 0.0f32;
+                        let base = b * 64;
+                        for j in 0..32 {
+                            let v = bf16::from_le_bytes([srow[base + j * 2], srow[base + j * 2 + 1]]).to_f32();
+                            fbuf[j] = v;
+                            amax = amax.max(v.abs());
+                        }
+                        let dh = half::f16::from_f32(amax * (1.0 / 127.0));
+                        pr[b * 2..b * 2 + 2].copy_from_slice(&dh.to_le_bytes());
+                        let d = dh.to_f32();
+                        let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+                        let cb = &mut cr[b * 32..(b + 1) * 32];
+                        for j in 0..32 {
+                            let q = (fbuf[j] * inv).round().clamp(-127.0, 127.0) as i8;
+                            cb[j] = q as u8;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (codes, params)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn load_bf16_linear(
     ctx: &CudaContext,
     st: &Safetensors,
@@ -213,8 +279,28 @@ fn load_bf16_linear(
     ncols: usize,
     vram: &mut usize,
 ) -> Result<QscLinear> {
+    load_bf16_linear_ex(ctx, st, name, row0, nrows, col0, ncols, true, vram)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_bf16_linear_ex(
+    ctx: &CudaContext,
+    st: &Safetensors,
+    name: &str,
+    row0: usize,
+    nrows: usize,
+    col0: usize,
+    ncols: usize,
+    allow_q8: bool,
+    vram: &mut usize,
+) -> Result<QscLinear> {
     let bytes = slice_bf16_2d(st, name, row0, nrows, col0, ncols)?;
-    let q = QscLinear::from_host_streams(ctx, Canonical::Bf16, &bytes, &[], nrows, ncols, None)?;
+    let q = if allow_q8 && glm5_dense_q8_enabled() && (ncols & 31) == 0 {
+        let (codes, params) = quantize_bf16_to_q8_0_parallel(&bytes, nrows, ncols);
+        QscLinear::from_host_streams(ctx, Canonical::Q8, &codes, &params, nrows, ncols, None)?
+    } else {
+        QscLinear::from_host_streams(ctx, Canonical::Bf16, &bytes, &[], nrows, ncols, None)?
+    };
     *vram += q.codes.len() + q.params.as_ref().map_or(0, |p| p.len());
     Ok(q)
 }
@@ -659,7 +745,7 @@ impl Glm5Weights {
                 Glm5MlpKind::Sparse => {
                     let n_exp = cfg.n_routed_experts;
                     let (i0, inter_loc) = shard.split_range(cfg.moe_intermediate_size);
-                    let router_w = load_bf16_linear(ctx, &st, &format!("{lp}.mlp.gate.weight"), 0, n_exp, 0, d, &mut vram)?;
+                    let router_w = load_bf16_linear_ex(ctx, &st, &format!("{lp}.mlp.gate.weight"), 0, n_exp, 0, d, false, &mut vram)?;
                     let rb = st.read_f32(&format!("{lp}.mlp.gate.e_score_correction_bias"))?;
                     let router_bias = upload_raw(ctx, bytemuck::cast_slice(&rb), &mut vram)?;
 
@@ -685,26 +771,84 @@ impl Glm5Weights {
                         let w2_params = DeviceBuffer::alloc(ctx, n_exp * d_p_stride)?;
                         vram += w13_codes.len() + w13_params.len() + w2_codes.len() + w2_params.len();
 
+                        let mut w13_c_host = vec![0u8; n_exp * 2 * g_c_stride];
+                        let mut w13_p_host = vec![0u8; n_exp * 2 * g_p_stride];
+                        let mut w2_c_host = vec![0u8; n_exp * d_c_stride];
+                        let mut w2_p_host = vec![0u8; n_exp * d_p_stride];
                         let mut w13_scales = vec![1.0f32; 2 * n_exp];
                         let mut d_scales = vec![1.0f32; n_exp];
 
-                        for e in 0..n_exp {
-                            let ep = format!("{lp}.mlp.experts.{e}");
-                            let (gc, gp, gs) = slice_modelopt_nvfp4_qsc(&st, &format!("{ep}.gate_proj"), i0, inter_loc, 0, d)?;
-                            w13_codes.write((2 * e) * g_c_stride, &gc)?;
-                            w13_params.write((2 * e) * g_p_stride, &gp)?;
-                            w13_scales[e] = gs;
+                        let n_threads = std::thread::available_parallelism()
+                            .map(|n| n.get())
+                            .unwrap_or(4)
+                            .clamp(1, 12)
+                            .min(n_exp.max(1));
+                        let exp_chunk = n_exp.div_ceil(n_threads);
+                        let err_slot: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+                        std::thread::scope(|s| {
+                            let mut w13c_r = w13_c_host.as_mut_slice();
+                            let mut w13p_r = w13_p_host.as_mut_slice();
+                            let mut w2c_r = w2_c_host.as_mut_slice();
+                            let mut w2p_r = w2_p_host.as_mut_slice();
+                            let (gs_all, us_all) = w13_scales.split_at_mut(n_exp);
+                            let mut gs_r = gs_all;
+                            let mut us_r = us_all;
+                            let mut ds_r = d_scales.as_mut_slice();
+                            for t in 0..n_threads {
+                                let e0 = t * exp_chunk;
+                                if e0 >= n_exp {
+                                    break;
+                                }
+                                let cnt = (n_exp - e0).min(exp_chunk);
+                                let (w13c, n1) = w13c_r.split_at_mut(cnt * 2 * g_c_stride); w13c_r = n1;
+                                let (w13p, n2) = w13p_r.split_at_mut(cnt * 2 * g_p_stride); w13p_r = n2;
+                                let (w2c, n3) = w2c_r.split_at_mut(cnt * d_c_stride); w2c_r = n3;
+                                let (w2p, n4) = w2p_r.split_at_mut(cnt * d_p_stride); w2p_r = n4;
+                                let (gs, n5) = gs_r.split_at_mut(cnt); gs_r = n5;
+                                let (us, n6) = us_r.split_at_mut(cnt); us_r = n6;
+                                let (ds, n7) = ds_r.split_at_mut(cnt); ds_r = n7;
+                                let st_ref = &st;
+                                let lp_ref = &lp;
+                                let err_ref = &err_slot;
+                                s.spawn(move || {
+                                    for le in 0..cnt {
+                                        let e = e0 + le;
+                                        let ep = format!("{lp_ref}.mlp.experts.{e}");
+                                        let r: Result<()> = (|| {
+                                            let (gc, gp, gsc) = slice_modelopt_nvfp4_qsc(st_ref, &format!("{ep}.gate_proj"), i0, inter_loc, 0, d)?;
+                                            w13c[(2 * le) * g_c_stride..(2 * le + 1) * g_c_stride].copy_from_slice(&gc);
+                                            w13p[(2 * le) * g_p_stride..(2 * le + 1) * g_p_stride].copy_from_slice(&gp);
+                                            gs[le] = gsc;
 
-                            let (uc, up, us) = slice_modelopt_nvfp4_qsc(&st, &format!("{ep}.up_proj"), i0, inter_loc, 0, d)?;
-                            w13_codes.write((2 * e + 1) * g_c_stride, &uc)?;
-                            w13_params.write((2 * e + 1) * g_p_stride, &up)?;
-                            w13_scales[n_exp + e] = us;
+                                            let (uc, up, usc) = slice_modelopt_nvfp4_qsc(st_ref, &format!("{ep}.up_proj"), i0, inter_loc, 0, d)?;
+                                            w13c[(2 * le + 1) * g_c_stride..(2 * le + 2) * g_c_stride].copy_from_slice(&uc);
+                                            w13p[(2 * le + 1) * g_p_stride..(2 * le + 2) * g_p_stride].copy_from_slice(&up);
+                                            us[le] = usc;
 
-                            let (dc, dp, ds) = slice_modelopt_nvfp4_qsc(&st, &format!("{ep}.down_proj"), 0, d, i0, inter_loc)?;
-                            w2_codes.write(e * d_c_stride, &dc)?;
-                            w2_params.write(e * d_p_stride, &dp)?;
-                            d_scales[e] = ds;
+                                            let (dc, dp, dsc) = slice_modelopt_nvfp4_qsc(st_ref, &format!("{ep}.down_proj"), 0, d, i0, inter_loc)?;
+                                            w2c[le * d_c_stride..(le + 1) * d_c_stride].copy_from_slice(&dc);
+                                            w2p[le * d_p_stride..(le + 1) * d_p_stride].copy_from_slice(&dp);
+                                            ds[le] = dsc;
+                                            Ok(())
+                                        })();
+                                        if let Err(err) = r {
+                                            let mut g = err_ref.lock().unwrap();
+                                            if g.is_none() {
+                                                *g = Some(err);
+                                            }
+                                            return;
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                        if let Some(err) = err_slot.into_inner().unwrap() {
+                            return Err(err);
                         }
+                        w13_codes.write(0, &w13_c_host)?;
+                        w13_params.write(0, &w13_p_host)?;
+                        w2_codes.write(0, &w2_c_host)?;
+                        w2_params.write(0, &w2_p_host)?;
 
                         let w13_exp_scale = upload_raw(ctx, bytemuck::cast_slice(&w13_scales), &mut vram)?;
                         let w2_exp_scale = upload_raw(ctx, bytemuck::cast_slice(&d_scales), &mut vram)?;

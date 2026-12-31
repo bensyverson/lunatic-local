@@ -259,7 +259,7 @@ impl Glm5Runner {
         let inter_loc = cfg.intermediate_size / shard.world;
         let moe_inter_loc = cfg.moe_intermediate_size / shard.world;
         let shared_inter_loc = (cfg.moe_intermediate_size * cfg.n_shared_experts) / shard.world;
-        let max_k = d
+        let max_k = (4 * d)
             .max(qkv_loc)
             .max(inter_loc)
             .max(moe_inter_loc)
@@ -2216,6 +2216,7 @@ impl Glm5Tp2 {
             serde_json::json!({
                 "slot_stride_elems": slot_stride_elems,
                 "syncs_per_step": syncs_per_step,
+                "dense_q8": crate::glm5_weights::glm5_dense_q8_enabled(),
             })
             .to_string(),
         );
@@ -2803,11 +2804,12 @@ impl Glm5Engine {
             Self::Single(r) => r.has_dflash2(),
             Self::Tp2(t) => t.rank0.has_dflash2(),
         };
+        let q8 = if crate::glm5_weights::glm5_dense_q8_enabled() { "+q8dense" } else { "" };
         let suffix = if df { "+dflash2" } else { "" };
         match self {
-            Self::Single(_) => format!("cuda (glm5_next TP=1{suffix})"),
-            Self::Tp2(t) if t.is_cluster => format!("cuda (glm5_next TP=2 RDMA{suffix})"),
-            Self::Tp2(_) => format!("cuda (glm5_next TP=2{suffix})"),
+            Self::Single(_) => format!("cuda (glm5_next TP=1{q8}{suffix})"),
+            Self::Tp2(t) if t.is_cluster => format!("cuda (glm5_next TP=2 RDMA{q8}{suffix})"),
+            Self::Tp2(_) => format!("cuda (glm5_next TP=2{q8}{suffix})"),
         }
     }
 
@@ -2859,6 +2861,9 @@ pub fn run_glm5_worker(
     let extra: serde_json::Value = serde_json::from_str(&hs.opts_json)?;
     let slot_stride_elems = extra["slot_stride_elems"].as_u64().unwrap_or(16 * 4096) as usize;
     let syncs_per_step = extra["syncs_per_step"].as_i64().unwrap_or(90) as i32;
+    if extra["dense_q8"].as_bool() == Some(true) {
+        unsafe { std::env::set_var("LUNATIC_GLM5_DENSE_Q8", "1") };
+    }
 
     let peer_ip_hint: Option<std::net::Ipv4Addr> = conn.peer_addr().ok().and_then(|sa| match sa.ip() {
         std::net::IpAddr::V4(v4) => Some(v4),

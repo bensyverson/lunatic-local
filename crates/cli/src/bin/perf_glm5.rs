@@ -42,6 +42,14 @@ fn main() -> Result<()> {
             "--prefix-test" => { prefix_test = true; }
             "--draft" => { i += 1; draft_dir = Some(PathBuf::from(&args[i])); }
             "--no-draft" => { no_draft = true; }
+            "--quant" => {
+                i += 1;
+                match args[i].to_ascii_lowercase().as_str() {
+                    "q8" | "q8_0" => unsafe { std::env::set_var("LUNATIC_GLM5_DENSE_Q8", "1") },
+                    "bf16" | "native" => unsafe { std::env::remove_var("LUNATIC_GLM5_DENSE_Q8") },
+                    other => anyhow::bail!("unsupported --quant {other} (expected bf16|q8_0)"),
+                }
+            }
             "--agentic-bench" => {
                 i += 1;
                 agentic_ctxs = args[i]

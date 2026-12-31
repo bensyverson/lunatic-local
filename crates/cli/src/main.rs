@@ -1224,7 +1224,10 @@ fn main() -> Result<()> {
             }
             if let Some(q) = flag_str("--quant") {
                 // FIXME: Audit that the environment access only happens in single-threaded code.
-                unsafe { std::env::set_var("LUNATIC_DORY_QUANT", q) };
+                unsafe { std::env::set_var("LUNATIC_DORY_QUANT", &q) };
+                if q.eq_ignore_ascii_case("q8") || q.eq_ignore_ascii_case("q8_0") {
+                    unsafe { std::env::set_var("LUNATIC_GLM5_DENSE_Q8", "1") };
+                }
             }
             let draft = flag_str("--draft");
             let mmproj = flag_str("--mmproj");
