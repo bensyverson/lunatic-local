@@ -3549,7 +3549,237 @@ pub struct QscPresencePenaltyArgs {
 }
 const _: () = assert!(std::mem::size_of::<QscPresencePenaltyArgs>() == 32);
 
+/// `glm5_mhc_prep_f32`: 4-stream mHC unweighted RMSNorm + fn dot + Sinkhorn-20 + collapse + RMSNorm.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5MhcPrepArgs {
+    pub streams: DPtr,
+    pub fn_w: DPtr,
+    pub base: DPtr,
+    pub scale: DPtr,
+    pub ln_w: DPtr,
+    pub post_out: DPtr,
+    pub comb_out: DPtr,
+    pub normed_out: DPtr,
+    pub num_tokens: i32,
+    pub dim: i32,
+    pub sinkhorn_iters: i32,
+    pub _pad: i32,
+    pub hc_eps: f32,
+    pub rms_eps: f32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5MhcPrepArgs>() == 88);
+
+/// `glm5_mhc_combine_bf16`: `streams'[s] = post[s] * sub_out + sum_r comb[r, s] * streams[r]`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5MhcCombineArgs {
+    pub streams: DPtr,
+    pub sub_out: DPtr,
+    pub post: DPtr,
+    pub comb: DPtr,
+    pub num_tokens: i32,
+    pub dim: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5MhcCombineArgs>() == 40);
+
+/// `glm5_mhc_head_mean_rmsnorm`: unweighted mean of 4 streams + final RMSNorm.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5MhcHeadArgs {
+    pub streams: DPtr,
+    pub norm_w: DPtr,
+    pub out: DPtr,
+    pub num_tokens: i32,
+    pub dim: i32,
+    pub eps: f32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5MhcHeadArgs>() == 40);
+
+/// `glm5_kda_conv_silu`: causal depthwise conv1d (k=4) + SiLU for Q, K, V.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5KdaConvArgs {
+    pub q_in: DPtr,
+    pub k_in: DPtr,
+    pub v_in: DPtr,
+    pub conv_w: DPtr,
+    pub conv_state: DPtr,
+    pub q_out: DPtr,
+    pub k_out: DPtr,
+    pub v_out: DPtr,
+    pub num_tokens: i32,
+    pub qkv_local: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5KdaConvArgs>() == 72);
+
+/// `glm5_kda_forget_gate`: `g = lower_bound * sigmoid(exp(A_log) * (f_b + dt_bias))` & `beta = sigmoid(b)`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5KdaForgetArgs {
+    pub fb_in: DPtr,
+    pub dt_bias: DPtr,
+    pub a_log: DPtr,
+    pub b_in: DPtr,
+    pub g_out: DPtr,
+    pub beta_out: DPtr,
+    pub num_tokens: i32,
+    pub n_heads: i32,
+    pub head_dim: i32,
+    pub lower_bound: f32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5KdaForgetArgs>() == 64);
+
+/// `glm5_kda_step_m1` / `glm5_kda_prefill`: FP32 KDA recurrence with per-k_dim exponential decay.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5KdaRecurArgs {
+    pub q: DPtr,
+    pub k: DPtr,
+    pub v: DPtr,
+    pub g: DPtr,
+    pub beta: DPtr,
+    pub state: DPtr,
+    pub out: DPtr,
+    pub num_tokens: i32,
+    pub n_heads: i32,
+    pub head_dim: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5KdaRecurArgs>() == 72);
+
+/// `glm5_kda_out_norm_gate`: per-head FP32 RMSNorm * sigmoid(gate).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5KdaOutNormArgs {
+    pub x: DPtr,
+    pub gate: DPtr,
+    pub norm_w: DPtr,
+    pub out: DPtr,
+    pub num_tokens: i32,
+    pub n_heads: i32,
+    pub head_dim: i32,
+    pub eps: f32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5KdaOutNormArgs>() == 48);
+
+/// `glm5_dsa_kpool_compress`: 4-token learned key-pool compression with persistent tail.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5KpoolCompressArgs {
+    pub k_in: DPtr,
+    pub gate_in: DPtr,
+    pub ape: DPtr,
+    pub tail_k: DPtr,
+    pub tail_g: DPtr,
+    pub k_pool: DPtr,
+    pub pos_ptr: DPtr,
+    pub start_pos: i32,
+    pub num_tokens: i32,
+    pub head_dim: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5KpoolCompressArgs>() == 72);
+
+/// `glm5_dsa_score_topk`: compressed-group lightning indexer scoring + top-k group expansion + tail.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5DsaScoreTopkArgs {
+    pub q_idx: DPtr,
+    pub weights_in: DPtr,
+    pub k_pool: DPtr,
+    pub scores_scratch: DPtr,
+    pub topk_out: DPtr,
+    pub sel_counts: DPtr,
+    pub pos_ptr: DPtr,
+    pub start_pos: i32,
+    pub num_tokens: i32,
+    pub n_heads: i32,
+    pub head_dim: i32,
+    pub topk_tokens: i32,
+    pub max_groups: i32,
+    pub always_select_tail: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5DsaScoreTopkArgs>() == 88);
+
+/// `glm5_mla_absorb_q` / `glm5_mla_project_v`: per-head batched GEMV/GEMM.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5MlaAbsorbArgs {
+    pub inp: DPtr,
+    pub w: DPtr,
+    pub out: DPtr,
+    pub num_tokens: i32,
+    pub n_heads: i32,
+    pub in_dim: i32,
+    pub out_dim: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5MlaAbsorbArgs>() == 40);
+
+/// `glm5_mla_decode_mqa`: NoPE sparse/dense MQA over compressed `c_kv [ctx, kv_rank]`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5MlaAttnArgs {
+    pub q_abs: DPtr,
+    pub c_kv: DPtr,
+    pub topk_idx: DPtr,
+    pub sel_counts: DPtr,
+    pub out_lat: DPtr,
+    pub pos_ptr: DPtr,
+    pub start_pos: i32,
+    pub num_tokens: i32,
+    pub n_heads: i32,
+    pub kv_rank: i32,
+    pub max_sel: i32,
+    pub scale: f32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5MlaAttnArgs>() == 72);
+
+/// `glm5_clamped_swiglu`: `silu(min(gate, limit)) * clamp(up, -limit, limit)`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5ClampedSwigluArgs {
+    pub gate: DPtr,
+    pub up: DPtr,
+    pub out: DPtr,
+    pub n_elems: i32,
+    pub limit: f32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5ClampedSwigluArgs>() == 32);
+
+/// `glm5_moe_router_topk`: FP32 sigmoid + `e_score_correction_bias`, top-k, normalize, scale.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5MoeRouterArgs {
+    pub logits: DPtr,
+    pub bias: DPtr,
+    pub topk_idx: DPtr,
+    pub topk_w: DPtr,
+    pub num_tokens: i32,
+    pub n_experts: i32,
+    pub top_k: i32,
+    pub norm_topk_prob: i32,
+    pub scaling_factor: f32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5MoeRouterArgs>() == 56);
+
 impl_kargs!(
+    Glm5MhcPrepArgs,
+    Glm5MhcCombineArgs,
+    Glm5MhcHeadArgs,
+    Glm5KdaConvArgs,
+    Glm5KdaForgetArgs,
+    Glm5KdaRecurArgs,
+    Glm5KdaOutNormArgs,
+    Glm5KpoolCompressArgs,
+    Glm5DsaScoreTopkArgs,
+    Glm5MlaAbsorbArgs,
+    Glm5MlaAttnArgs,
+    Glm5ClampedSwigluArgs,
+    Glm5MoeRouterArgs,
     QscGatherSlotsArgs,
     QscSplitRawArgs,
     QscPresencePenaltyArgs,
