@@ -1296,6 +1296,15 @@ fn alone_cold_prefill_cancels_mid_prefill_when_client_drops() {
     gone.rx = None;
     assert_eq!(peer.read(30), 30);
     assert!(gone.error.lock().unwrap().is_none());
+    assert_eq!(
+        gone.cached.load(Ordering::Acquire),
+        usize::MAX,
+        "gone must abort mid-prefill before on_first publishes cached_out"
+    );
+    assert!(
+        gone.report.lock().unwrap().is_none(),
+        "gone must abort mid-prefill before on_first publishes prefix_report"
+    );
     s.check(&mut [&mut peer]);
 }
 
@@ -1436,4 +1445,115 @@ fn short_waiter_compares_uncached_tokens_and_preserves_invariants() {
     assert!(!has_short_waiter(&q_med, false, 1_000, 2, 3, ctx, false, |_| 1_000));
     // - on the last lane with 500 uncached (1600 - 1100): 500 * 2 = 1000 <= 1000 -> yields!
     assert!(has_short_waiter(&q_med, false, 1_000, 2, 3, ctx, false, |_| 1_100));
+}
+
+/// Regression probe: a contended single-chunk `Lanes::admit` (where `between` never runs and
+/// `lane_admit_with_first` saves the prompt-end bank checkpoint, updating `live_restored_len`)
+/// must still record its prefilled rows into `InterleaveState` so `decode_debt_ms` accrues
+/// instead of silently computing `final_rows = 0`.
+#[test]
+fn contended_single_chunk_admit_accrues_decode_debt() {
+    let Some(s) = Server::start(4096, 3) else { return };
+    let r = &mut Rng(72);
+    let mut lanes = Lanes::default();
+    let (mut peer, _rx0) = dummy_req(80);
+    peer.ids = r.tokens(80);
+    peer.max_new = 64;
+    let (mut single_chunk, _rx1) = dummy_req(256);
+    single_chunk.ids = r.tokens(256);
+    single_chunk.max_new = 64;
+    let dummy_q = Mutex::new(VecDeque::new());
+
+    let mut eng = s.engine.lock().unwrap();
+    lanes.interleave = Some(InterleaveState::new(InterleaveConfig {
+        decode_share: 0.5,
+        decode_gap_ms: 500.0,
+        floor_rows: 512,
+        max_lanes: 3,
+        ..Default::default()
+    }));
+    // Admit peer uncontended (`running` 0 -> 1); debt stays 0.
+    lanes.admit(&mut eng, peer, &dummy_q, &[]);
+    assert_eq!(lanes.running.len(), 1);
+    assert_eq!(lanes.interleave.as_ref().unwrap().decode_debt_ms(), 0.0);
+
+    // Admit a 256-token prompt while peer is running (fits in a single 512-row chunk, so `between`
+    // never fires). Must accrue positive `decode_debt_ms`.
+    lanes.admit(&mut eng, single_chunk, &dummy_q, &[]);
+    assert_eq!(lanes.running.len(), 2);
+    let debt = lanes.interleave.as_ref().unwrap().decode_debt_ms();
+    assert!(
+        debt > 0.0,
+        "contended single-chunk admit recorded 0 decode debt (live_restored_len overwritten by bank save?)"
+    );
+
+    let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), gpu, .. } = &mut eng.backend else {
+        unreachable!()
+    };
+    for run in lanes.running.drain(..) {
+        let _ = q4.lane_end(gpu, run.lane);
+    }
+    lanes.back.clear();
+}
+
+/// Regression probe: a tiny final chunk (e.g. 1 token left after a 1024-row chunk) whose post-`on_first`
+/// bank checkpoint + lane copy + shortlist work dominates `chunk.elapsed()` must still accrue
+/// `decode_debt_ms` without poisoning `ms_per_row_ema` and collapsing `prefill_chunk_rows` to 512.
+#[test]
+fn tiny_final_chunk_does_not_poison_interleave_ema() {
+    let Some(s) = Server::start(4096, 3) else { return };
+    let r = &mut Rng(73);
+    let mut lanes = Lanes::default();
+    let (mut peer, _rx0) = dummy_req(80);
+    peer.ids = r.tokens(80);
+    peer.max_new = 64;
+    // 1025 tokens = 1 full 1024-row chunk + 1-row final chunk (triggers post-`on_first` bank copy on 1 row).
+    let (mut tail1, _rx1) = dummy_req(1025);
+    tail1.ids = r.tokens(1025);
+    tail1.max_new = 64;
+    let dummy_q = Mutex::new(VecDeque::new());
+
+    let mut eng = s.engine.lock().unwrap();
+    let mut il = InterleaveState::new(InterleaveConfig {
+        decode_share: 0.5,
+        decode_gap_ms: 500.0,
+        floor_rows: 512,
+        max_lanes: 3,
+        ..Default::default()
+    });
+    // Seed a fast prefill rate (0.1 ms/row -> 500 / 0.1 = 5000 -> capped at 1024 rows).
+    for _ in 0..8 {
+        il.record_prefill(1024, 102.4, false);
+    }
+    assert_eq!(il.prefill_chunk_rows(SHARED_CHUNK, true), SHARED_CHUNK);
+    lanes.interleave = Some(il);
+
+    lanes.admit(&mut eng, peer, &dummy_q, &[]);
+    assert_eq!(lanes.running.len(), 1);
+    // Reset EMA to fast 0.1 ms/row right before the 1025-token contended admit.
+    {
+        let il = lanes.interleave.as_mut().unwrap();
+        for _ in 0..12 {
+            il.record_prefill(1024, 102.4, false);
+        }
+        assert_eq!(il.prefill_chunk_rows(SHARED_CHUNK, true), SHARED_CHUNK);
+    }
+
+    lanes.admit(&mut eng, tail1, &dummy_q, &[]);
+    assert_eq!(lanes.running.len(), 2);
+    let il = lanes.interleave.as_ref().unwrap();
+    assert!(il.decode_debt_ms() > 0.0, "1-row final chunk + post-on_first work must still accrue decode debt");
+    let next_chunk = il.prefill_chunk_rows(SHARED_CHUNK, true);
+    assert!(
+        next_chunk >= 768,
+        "1-row final chunk with post-on_first bank copy poisoned ms_per_row_ema (next_chunk collapsed to {next_chunk})"
+    );
+
+    let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), gpu, .. } = &mut eng.backend else {
+        unreachable!()
+    };
+    for run in lanes.running.drain(..) {
+        let _ = q4.lane_end(gpu, run.lane);
+    }
+    lanes.back.clear();
 }

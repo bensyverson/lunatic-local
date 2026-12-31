@@ -2206,3 +2206,86 @@ fn dynamic_chunk_cap_update_in_between_applies_to_next_chunk() -> Result<()> {
     eng.lane_end(&s.gpu, peer_lane)?;
     Ok(())
 }
+
+/// Regression probe for `shortlist_observe_slice`:
+/// 1. When an `alone == true` cold prefill yields after saving a partial checkpoint via
+///    `save_prefix_ckpt` (before `df2.observe_tokens` ever ran) and later resumes with
+///    `alone == false` (`cached > 0`), it MUST observe the full prompt including `&prompt[..cached]`.
+/// 2. When conversation A runs Turn 1, then lanes go idle and conversation B runs `alone == true`
+///    (calling `df2.restart_shortlist` and wiping A's dynamic tokens), and A returns warm with
+///    `alone == false` (`cached > 0`), A MUST re-observe its full prompt.
+/// 3. When conversation A returns warm within the SAME shortlist epoch (no intervening
+///    `restart_shortlist`), it MUST skip `&prompt[..cached]` and only observe the uncached tail.
+#[test]
+fn shortlist_observe_reobserves_after_yield_and_epoch_reset_but_skips_same_epoch() -> Result<()> {
+    let Some(s) = setup()? else { return Ok(()) };
+    let mut eng = s.engine(2048, true, 4, 4)?;
+    eng.set_prefill_chunk_cap(Some(64));
+    let r = &mut Rng(0x5107_0001);
+    let long = r.tokens(256);
+    let peer_a = r.tokens(48);
+    let peer_b = r.tokens(52);
+
+    // Scenario 1: `long` yields mid-prefill (`alone == true`) before `df2.observe_tokens` ever runs.
+    eng.reset_state(&s.gpu)?;
+    let mut pauses = 0usize;
+    let yielded = eng.lane_admit(&s.gpu, Some(&s.toy.sc), &request(&long, 40), &mut |q4| {
+        pauses += 1;
+        if pauses == 2 {
+            q4.save_prefix_ckpt(&s.gpu, false)?;
+            return Ok(false);
+        }
+        Ok(true)
+    });
+    assert!(yielded.is_err() && pauses == 2);
+
+    // Admit `peer_a` (`alone == true`, restarts shortlist), then resume `long` (`alone == false`, `cached == 128`).
+    let (peer_lane, _, _) = s.admit(&mut eng, &request(&peer_a, 60))?;
+    let resumed = eng.lane_admit(&s.gpu, Some(&s.toy.sc), &request(&long, 40), &mut |_| Ok(true))?;
+    assert_eq!(resumed.cached_tokens, 128);
+    assert_eq!(
+        eng.last_shortlist_observed_len(),
+        long.len(),
+        "resumed alone-yielded prompt must observe full prompt including never-observed cached prefix"
+    );
+    let Admission::Lane(long_lane) = resumed.outcome else {
+        panic!("expected lane admission");
+    };
+
+    // Scenario 3 (same epoch): close `long_lane` while `peer_lane` stays running (no `restart_shortlist`),
+    // then admit `long` Turn 2 (`alone == false`, `cached == 256`). Must skip the 256 already-observed tokens!
+    eng.lane_end(&s.gpu, long_lane)?;
+    let long_t2 = [&long[..], &r.tokens(32)].concat();
+    let warm_same_epoch = eng.lane_admit(&s.gpu, Some(&s.toy.sc), &request(&long_t2, 40), &mut |_| Ok(true))?;
+    assert_eq!(warm_same_epoch.cached_tokens, long.len());
+    assert_eq!(
+        eng.last_shortlist_observed_len(),
+        32,
+        "warm turn in the same shortlist epoch must only observe the uncached tail"
+    );
+    let Admission::Lane(long_lane2) = warm_same_epoch.outcome else {
+        panic!("expected lane admission");
+    };
+
+    // Scenario 2 (cross-epoch reset): close ALL lanes, admit `peer_b` (`alone == true` -> calls
+    // `restart_shortlist`, wiping `long_t2`'s dynamic shortlist tokens), then admit `long` Turn 3
+    // (`alone == false`, `cached == long_t2.len()`). Must re-observe the FULL prompt!
+    eng.lane_end(&s.gpu, long_lane2)?;
+    eng.lane_end(&s.gpu, peer_lane)?;
+    assert_eq!(eng.running_lanes(), 0);
+    let (peer_b_lane, _, _) = s.admit(&mut eng, &request(&peer_b, 60))?;
+    let long_t3 = [&long_t2[..], &r.tokens(24)].concat();
+    let warm_new_epoch = eng.lane_admit(&s.gpu, Some(&s.toy.sc), &request(&long_t3, 40), &mut |_| Ok(true))?;
+    assert_eq!(warm_new_epoch.cached_tokens, long_t2.len());
+    assert_eq!(
+        eng.last_shortlist_observed_len(),
+        long_t3.len(),
+        "warm turn after an intervening restart_shortlist must re-observe full prompt"
+    );
+    let Admission::Lane(long_lane3) = warm_new_epoch.outcome else {
+        panic!("expected lane admission");
+    };
+    eng.lane_end(&s.gpu, long_lane3)?;
+    eng.lane_end(&s.gpu, peer_b_lane)?;
+    Ok(())
+}

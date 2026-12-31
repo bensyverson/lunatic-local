@@ -1545,6 +1545,11 @@ struct AttentionBank {
     mtp_kv_len: usize,
     last_prompt_len: usize,
     last_used_tick: u64,
+    /// Shortlist epoch in which `tokens[..shortlist_observed_len]` were observed by DFlash-2.
+    #[cfg(target_os = "macos")]
+    shortlist_epoch: u64,
+    #[cfg(target_os = "macos")]
+    shortlist_observed_len: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1913,6 +1918,13 @@ pub struct Qwen4Gpu {
     cache_tick: u64,
     live_bank_idx: Option<usize>,
     live_restored_len: usize,
+    /// Monotonic epoch bumped on every `df2.restart_shortlist` so warm banks from prior epochs
+    /// (or partial checkpoints saved before `observe_tokens`) re-observe their cached prefix.
+    #[cfg(target_os = "macos")]
+    shortlist_epoch: u64,
+    /// Number of prompt tokens passed to `df2.observe_tokens` on the last lane admission (for tests).
+    #[cfg(target_os = "macos")]
+    last_shortlist_observed_len: usize,
     restored_exact_pred: Option<u32>,
     restored_exact_has_res: bool,
     restored_exact_logits: Option<Vec<f32>>,
@@ -5216,6 +5228,10 @@ impl Qwen4Gpu {
                     mtp_kv_len: 0,
                     last_prompt_len: 0,
                     last_used_tick: 0,
+                    #[cfg(target_os = "macos")]
+                    shortlist_epoch: 0,
+                    #[cfg(target_os = "macos")]
+                    shortlist_observed_len: 0,
                 });
             }
             // Allocate lightweight extra recurrent anchors (`~123 MiB` each in FP16 GDN, `0 B` extra KV!)
@@ -5446,6 +5462,10 @@ impl Qwen4Gpu {
             cache_tick: 0,
             live_bank_idx: None,
             live_restored_len: 0,
+            #[cfg(target_os = "macos")]
+            shortlist_epoch: 1,
+            #[cfg(target_os = "macos")]
+            last_shortlist_observed_len: 0,
             restored_exact_pred: None,
             restored_exact_has_res: false,
             restored_exact_logits: None,
@@ -5844,6 +5864,10 @@ impl Qwen4Gpu {
                 mtp_kv_len: 0,
                 last_prompt_len: 0,
                 last_used_tick: 0,
+                #[cfg(target_os = "macos")]
+                shortlist_epoch: 0,
+                #[cfg(target_os = "macos")]
+                shortlist_observed_len: 0,
             });
         }
         let want_slots = if roomy {
@@ -5897,6 +5921,11 @@ impl Qwen4Gpu {
             b.mtp_kv_len = 0;
             b.last_prompt_len = 0;
             b.last_used_tick = 0;
+            #[cfg(target_os = "macos")]
+            {
+                b.shortlist_epoch = 0;
+                b.shortlist_observed_len = 0;
+            }
         }
         for ps in &mut self.prefix_slots {
             ps.bank = AnchorBank::Unbanked;
@@ -6510,6 +6539,11 @@ impl Qwen4Gpu {
         let b = &mut self.attn_banks[bi];
         b.tokens.clear();
         (b.mtp_kv_len, b.last_prompt_len, b.last_used_tick) = (0, 0, 0);
+        #[cfg(target_os = "macos")]
+        {
+            b.shortlist_epoch = 0;
+            b.shortlist_observed_len = 0;
+        }
         for a in self.prefix_slots.iter_mut().filter(|a| a.bank == AnchorBank::Bank(bi)) {
             a.tokens.clear();
             a.bank = AnchorBank::Unbanked;
@@ -7373,6 +7407,11 @@ impl Qwen4Gpu {
         if sync_from < self.attn_banks[bi].tokens.len() {
             self.attn_banks[bi].tokens.truncate(sync_from);
             self.attn_banks[bi].mtp_kv_len = self.attn_banks[bi].mtp_kv_len.min(sync_from);
+            #[cfg(target_os = "macos")]
+            {
+                self.attn_banks[bi].shortlist_observed_len =
+                    self.attn_banks[bi].shortlist_observed_len.min(sync_from);
+            }
         }
         for a in &mut self.prefix_slots {
             if a.bank == AnchorBank::Bank(bi) && a.tokens.len() > sync_from {
@@ -7407,6 +7446,11 @@ impl Qwen4Gpu {
         } else {
             bank.tokens.clear();
             bank.tokens.extend_from_slice(&self.tok_hist[..pl]);
+            #[cfg(target_os = "macos")]
+            {
+                bank.shortlist_epoch = 0;
+                bank.shortlist_observed_len = 0;
+            }
         }
         if mtp_ok {
             bank.mtp_kv_len = bank.mtp_kv_len.max(pl);
@@ -7517,6 +7561,11 @@ impl Qwen4Gpu {
             if sync_from < self.attn_banks[bi].tokens.len() {
                 self.attn_banks[bi].tokens.truncate(sync_from);
                 self.attn_banks[bi].mtp_kv_len = self.attn_banks[bi].mtp_kv_len.min(sync_from);
+                #[cfg(target_os = "macos")]
+                {
+                    self.attn_banks[bi].shortlist_observed_len =
+                        self.attn_banks[bi].shortlist_observed_len.min(sync_from);
+                }
             }
             for a in &mut self.prefix_slots {
                 if a.bank == AnchorBank::Bank(bi) && a.tokens.len() > sync_from {
@@ -7600,6 +7649,11 @@ impl Qwen4Gpu {
             } else {
                 bank.tokens.clear();
                 bank.tokens.extend_from_slice(&self.tok_hist[..len]);
+                #[cfg(target_os = "macos")]
+                {
+                    bank.shortlist_epoch = 0;
+                    bank.shortlist_observed_len = 0;
+                }
             }
             if final_has_mtp {
                 bank.mtp_kv_len = bank.mtp_kv_len.max(len);
@@ -7937,6 +7991,11 @@ impl Qwen4Gpu {
             b.mtp_kv_len = snap.mtp_kv_len;
             b.last_prompt_len = snap.last_prompt_len;
             b.last_used_tick = tick;
+            #[cfg(target_os = "macos")]
+            {
+                b.shortlist_epoch = 0;
+                b.shortlist_observed_len = 0;
+            }
         }
         for a in snap.anchors {
             let si = self.push_empty_prefix_slot(gpu)?;
@@ -9803,6 +9862,13 @@ impl Qwen4Gpu {
     /// Number of tokens restored from the prefix cache into the live prompt buffer.
     pub fn live_restored_len(&self) -> usize {
         self.live_restored_len
+    }
+
+    /// Number of prompt tokens passed to `df2.observe_tokens` on the most recent lane admission.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)]
+    pub fn last_shortlist_observed_len(&self) -> usize {
+        self.last_shortlist_observed_len
     }
 
     pub fn set_cancel_flag(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
@@ -11774,7 +11840,17 @@ impl Qwen4Gpu {
         if let (Some(df2), Some(sc)) = (&mut self.dflash2, sc_tgt) {
             // Start from the loaded shortlist and show it the whole text, including a prefix served from the cache.
             df2.restart_shortlist(gpu, sc)?;
+            #[cfg(target_os = "macos")]
+            {
+                self.shortlist_epoch = self.shortlist_epoch.wrapping_add(1).max(1);
+            }
             df2.observe_tokens(gpu, sc, &self.tok_hist)?;
+            #[cfg(target_os = "macos")]
+            if let Some(bi) = self.live_bank_idx {
+                let bank = &mut self.attn_banks[bi];
+                bank.shortlist_epoch = self.shortlist_epoch;
+                bank.shortlist_observed_len = self.tok_hist.len().min(bank.tokens.len());
+            }
             if let Some(pred_toks) = prediction_tokens {
                 df2.observe_tokens(gpu, sc, pred_toks)?;
             }

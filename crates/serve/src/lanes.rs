@@ -37,6 +37,9 @@ pub(crate) const MEM_ALONE_SLICE: usize = 64;
 const MEM_ALONE_ROUNDS: usize = 12;
 /// Maximum per-prompt and combined prompt tokens admitted together in one batched cold-lane burst.
 pub(crate) const BATCH_ADMIT_MAX_TOKENS: usize = 512;
+/// Minimum rows in an admission's final chunk before updating `InterleaveState::ms_per_row_ema`
+/// (smaller remainders still accrue `decode_debt_ms` via `rows = 0` without fixed-overhead skew).
+const MIN_EMA_FINAL_ROWS: usize = 64;
 
 /// What the queue's next request needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -609,9 +612,11 @@ impl Lanes {
         let init_chunk = interleave.prefill_chunk_rows(max_chunk, contended0);
         q4.set_prefill_chunk_cap(Some(init_chunk));
         let mut prev_pos: Option<usize> = None;
+        let mut first_done_at: Option<Instant> = None;
         let mut chunk = Instant::now();
         let mut on_first = |q4: &Qwen4Gpu, t: u32, cached: usize| -> bool {
             first_emitted = true;
+            first_done_at = Some(Instant::now());
             seg.cached = cached;
             if item.slice.is_none() {
                 // Before the first token: streams report it at their start.
@@ -700,12 +705,28 @@ impl Lanes {
         );
         drop(on_first);
         q4.set_prefill_chunk_cap(saved_chunk_override);
-        if admitted.is_ok() {
-            let final_ms = chunk.elapsed().as_secs_f64() * 1e3;
-            let final_start = prev_pos.unwrap_or_else(|| q4.live_restored_len());
-            let final_rows = q4.live_prompt_len().saturating_sub(final_start);
-            if final_rows > 0 {
-                interleave.record_prefill(final_rows, final_ms, !self.running.is_empty());
+        if let Ok(a) = &admitted {
+            if !matches!(a.outcome, Admission::Alone(Why::AllLanesTaken)) {
+                let contended = !self.running.is_empty();
+                // Use `a.cached_tokens` (not `q4.live_restored_len()`) when `between` never ran:
+                // `finish_first_token_ckpt` / `save_prefix_ckpt_exact_inner` overwrites
+                // `live_restored_len = tok_hist.len()` before `lane_admit_with_first` returns.
+                let final_start = prev_pos.unwrap_or(a.cached_tokens);
+                let final_rows = item.ids.len().saturating_sub(final_start);
+                if let Some(t_first) = first_done_at {
+                    let prefill_ms = t_first.saturating_duration_since(chunk).as_secs_f64() * 1e3;
+                    let post_ms = t_first.elapsed().as_secs_f64() * 1e3;
+                    if final_rows > 0 {
+                        let ema_rows = if final_rows >= MIN_EMA_FINAL_ROWS { final_rows } else { 0 };
+                        interleave.record_prefill(ema_rows, prefill_ms, contended);
+                    }
+                    if post_ms > 0.0 {
+                        interleave.record_prefill(0, post_ms, contended);
+                    }
+                } else if final_rows > 0 {
+                    let final_ms = chunk.elapsed().as_secs_f64() * 1e3;
+                    interleave.record_prefill(0, final_ms, contended);
+                }
             }
         }
         interleave.clear_debt_if_no_decoders(!self.running.is_empty());

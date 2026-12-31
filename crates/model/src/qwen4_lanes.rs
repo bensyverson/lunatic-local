@@ -856,13 +856,12 @@ impl Qwen4Gpu {
             let chunk = self.prefill.as_ref().map_or(SHARED_CHUNK, |pf| pf.chunk_cap().min(SHARED_CHUNK));
             self.set_prefill_chunk_cap(Some(chunk));
         }
-        let eff_chunk = self.prefill.as_ref().map_or(SHARED_CHUNK, |pf| pf.chunk_cap());
         let uncached = req.prompt.len() - cached;
         // Enable `pause` even when `alone == true` so `short_waiter`, `aside_due`, and cancellation
-        // checks fire between chunks during long cold prefills; skip `pause` only when the uncached
-        // tail fits in a single verify/prefill pass so short warm tails keep `can_small_verify`.
+        // checks fire between chunks during long cold prefills; skip `pause` whenever the uncached
+        // tail is eligible for `can_small_verify` (`<= batch_m`) or too short for `prefill_fast_ex_inner` (`< 16`).
         let pause: Option<&mut dyn FnMut(&mut Self) -> Result<bool>> =
-            if uncached > eff_chunk.min(self.batch_m) { Some(&mut pause) } else { None };
+            if should_enable_admit_pause(uncached, self.batch_m) { Some(&mut pause) } else { None };
         let first_res = self.first_token_inner(gpu, &req.prompt[cached..], false, exact_hit, sample, rng.as_mut(), pause, true, None);
         self.set_prefill_chunk_cap(old_chunk);
         let (first, pending_ft) = first_res?;
@@ -903,10 +902,23 @@ impl Qwen4Gpu {
         if let (Some(df2), Some(sc)) = (&mut self.dflash2, sc) {
             if alone {
                 df2.restart_shortlist(gpu, sc)?;
+                self.shortlist_epoch = self.shortlist_epoch.wrapping_add(1).max(1);
             }
-            df2.observe_tokens(gpu, sc, shortlist_observe_slice(req.prompt, cached, alone))?;
+            let bank_ref = &self.attn_banks[bank];
+            let obs_prefix = shortlist_observed_prefix(
+                cached,
+                bank_ref.shortlist_epoch,
+                bank_ref.shortlist_observed_len,
+                self.shortlist_epoch,
+            );
+            let obs = shortlist_observe_slice(req.prompt, obs_prefix, alone);
+            self.last_shortlist_observed_len = obs.len();
+            df2.observe_tokens(gpu, sc, obs)?;
             df2.observe_tokens(gpu, sc, req.prediction.unwrap_or_default())?;
             df2.observe_tokens(gpu, sc, &[first])?;
+            let bank_mut = &mut self.attn_banks[bank];
+            bank_mut.shortlist_epoch = self.shortlist_epoch;
+            bank_mut.shortlist_observed_len = req.prompt.len();
         }
 
         let toks = self.tok_hist.clone();
@@ -1430,6 +1442,8 @@ impl Qwen4Gpu {
                         }
                         self.attn_banks[bi].tokens.clear();
                         self.attn_banks[bi].mtp_kv_len = 0;
+                        self.attn_banks[bi].shortlist_epoch = 0;
+                        self.attn_banks[bi].shortlist_observed_len = 0;
                         for a in &mut self.prefix_slots {
                             if a.bank == AnchorBank::Bank(bi) {
                                 a.tokens.clear();
@@ -1760,11 +1774,24 @@ impl Qwen4Gpu {
         // Finalize deferred drafter shortlist observation + `ShadowBurstDrafter` setup after all
         // requests in the batch have emitted token 0.
         if let (Some(df2), Some(sc)) = (&mut self.dflash2, sc) {
-            if alone_before && !deferred.is_empty() {
-                let _ = df2.restart_shortlist(gpu, sc);
+            if alone_before && !deferred.is_empty() && df2.restart_shortlist(gpu, sc).is_ok() {
+                self.shortlist_epoch = self.shortlist_epoch.wrapping_add(1).max(1);
             }
             for d in &deferred {
-                let _ = df2.observe_tokens(gpu, sc, shortlist_observe_slice(d.req.prompt, d.cached, alone_before));
+                let bank_ref = &self.attn_banks[d.bank];
+                let obs_prefix = shortlist_observed_prefix(
+                    d.cached,
+                    bank_ref.shortlist_epoch,
+                    bank_ref.shortlist_observed_len,
+                    self.shortlist_epoch,
+                );
+                let obs = shortlist_observe_slice(d.req.prompt, obs_prefix, alone_before);
+                self.last_shortlist_observed_len = obs.len();
+                if df2.observe_tokens(gpu, sc, obs).is_ok() {
+                    let bank_mut = &mut self.attn_banks[d.bank];
+                    bank_mut.shortlist_epoch = self.shortlist_epoch;
+                    bank_mut.shortlist_observed_len = d.req.prompt.len();
+                }
                 let _ = df2.observe_tokens(gpu, sc, d.req.prediction.unwrap_or_default());
                 let _ = df2.observe_tokens(gpu, sc, &[d.first]);
             }
@@ -2965,6 +2992,12 @@ impl Qwen4Gpu {
         bank.tokens = lane.toks;
         bank.mtp_kv_len = bank.mtp_kv_len.min(lane.prompt_len);
         bank.last_used_tick = tick;
+        if self.dflash2.is_some()
+            && bank.shortlist_epoch == self.shortlist_epoch
+            && bank.shortlist_observed_len >= lane.prompt_len
+        {
+            bank.shortlist_observed_len = len;
+        }
         if len == lane.prompt_len || self.prefix_slots.len() <= self.attn_banks.len() {
             return Ok(());
         }
@@ -3972,13 +4005,38 @@ impl Qwen4Gpu {
     }
 }
 
+/// Whether `lane_admit_with_first` should pass a `pause` callback into `first_token_inner`.
+/// Keeps `can_small_verify` (`uncached <= batch_m`) intact even if `chunk_cap < batch_m`, and
+/// only attaches `pause` when `first_token_inner` can enter `prefill_fast_ex_inner` (`uncached >= 16`).
+fn should_enable_admit_pause(uncached: usize, batch_m: usize) -> bool {
+    uncached > batch_m && uncached >= 16
+}
+
+/// Prefix length of `prompt[..cached]` already observed into the DFlash-2 shortlist in the
+/// current shortlist epoch (`cur_epoch`). Returns `0` whenever `bank_epoch != cur_epoch` (an
+/// intervening `restart_shortlist` wiped the dynamic ring) or the bank was saved before
+/// `observe_tokens` ran (e.g. a mid-prefill `save_prefix_ckpt` yield or `max_new <= 1`).
+fn shortlist_observed_prefix(
+    cached: usize,
+    bank_epoch: u64,
+    bank_observed_len: usize,
+    cur_epoch: u64,
+) -> usize {
+    if cur_epoch != 0 && bank_epoch == cur_epoch {
+        cached.min(bank_observed_len)
+    } else {
+        0
+    }
+}
+
 /// Slice of `prompt` to pass to `df2.observe_tokens` upon lane admission.
-/// When the shortlist was NOT restarted and `cached > 0`, skip rescanning `&prompt[..cached]` so
-/// warm multi-turn admissions don't thrash the 1,024-entry dynamic shortlist ring or stall active
-/// peer lanes. Whenever `shortlist_restarted` is true (`alone == true`), observe the full prompt.
-fn shortlist_observe_slice(prompt: &[u32], cached: usize, shortlist_restarted: bool) -> &[u32] {
-    if !shortlist_restarted && cached > 0 {
-        &prompt[cached.min(prompt.len())..]
+/// When the shortlist was NOT restarted and `observed_prefix > 0`, skip rescanning
+/// `&prompt[..observed_prefix]` so warm multi-turn admissions in the same shortlist epoch don't
+/// thrash the 1,024-entry dynamic shortlist ring or stall active peer lanes. Whenever
+/// `shortlist_restarted` is true (`alone == true`), observe the full prompt.
+fn shortlist_observe_slice(prompt: &[u32], observed_prefix: usize, shortlist_restarted: bool) -> &[u32] {
+    if !shortlist_restarted && observed_prefix > 0 {
+        &prompt[observed_prefix.min(prompt.len())..]
     } else {
         prompt
     }
@@ -4301,18 +4359,31 @@ mod tests {
 
     #[test]
     fn shortlist_observe_slice_skips_cached_only_when_not_restarted() {
-        use super::shortlist_observe_slice;
+        use super::{shortlist_observe_slice, shortlist_observed_prefix, should_enable_admit_pause};
         let prompt = [10u32, 20, 30, 40, 50];
         // Warm hit without shortlist reset: observe only the uncached tail.
         assert_eq!(shortlist_observe_slice(&prompt, 3, false), &[40, 50]);
         // Exact cache hit without shortlist reset: empty slice.
         assert_eq!(shortlist_observe_slice(&prompt, 5, false), &[] as &[u32]);
-        // Out-of-bounds cached clamps cleanly.
+        // Out-of-bounds observed_prefix clamps cleanly.
         assert_eq!(shortlist_observe_slice(&prompt, 99, false), &[] as &[u32]);
-        // Cold prompt (cached == 0): observe full prompt.
+        // Cold prompt (observed_prefix == 0): observe full prompt.
         assert_eq!(shortlist_observe_slice(&prompt, 0, false), &prompt);
         // After shortlist restart (`alone == true`): MUST observe full prompt even when cached > 0.
         assert_eq!(shortlist_observe_slice(&prompt, 3, true), &prompt);
         assert_eq!(shortlist_observe_slice(&prompt, 5, true), &prompt);
+
+        // Epoch / observed-len gating:
+        assert_eq!(shortlist_observed_prefix(128, 2, 128, 2), 128);
+        assert_eq!(shortlist_observed_prefix(128, 2, 64, 2), 64);
+        assert_eq!(shortlist_observed_prefix(128, 0, 0, 2), 0); // yielded checkpoint never observed
+        assert_eq!(shortlist_observed_prefix(128, 1, 128, 2), 0); // wiped by restart_shortlist
+
+        // `should_enable_admit_pause` preserves `can_small_verify` (`<= batch_m`) even if `chunk_cap < batch_m`:
+        assert!(!should_enable_admit_pause(8, 8));
+        assert!(!should_enable_admit_pause(12, 16));
+        assert!(!should_enable_admit_pause(15, 8));
+        assert!(should_enable_admit_pause(16, 8));
+        assert!(should_enable_admit_pause(17, 16));
     }
 }
