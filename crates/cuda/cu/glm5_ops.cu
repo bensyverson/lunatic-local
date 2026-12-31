@@ -2519,3 +2519,94 @@ extern "C" __global__ void glm5_mla_per_head_batched(Glm5MlaAbsorbArgs a) {
         }
     }
 }
+
+extern "C" __global__ void glm5_mla_prefill_tiled4(Glm5MlaAttnArgs a) {
+    // Grid: (ceil(num_tokens / 4), n_heads, 1), Block: 128 (4 elems/thread in registers, 4 queries share c_kv!)
+    int t0 = blockIdx.x * 4;
+    int h = blockIdx.y;
+    if (t0 >= a.num_tokens || h >= a.n_heads) return;
+    int cnt = a.num_tokens - t0;
+    if (cnt > 4) cnt = 4;
+
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    int kv_rank = a.kv_rank;
+    int r4 = tid * 4;
+
+    __shared__ float s_wdot[4][4]; // [warp][q]
+
+    float q0[4], q1[4], q2[4], q3[4];
+    float a0[4] = {0.f, 0.f, 0.f, 0.f};
+    float a1[4] = {0.f, 0.f, 0.f, 0.f};
+    float a2[4] = {0.f, 0.f, 0.f, 0.f};
+    float a3[4] = {0.f, 0.f, 0.f, 0.f};
+    float m_run[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    float l_run[4] = {0.f, 0.f, 0.f, 0.f};
+
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        q0[t] = 0.f; q1[t] = 0.f; q2[t] = 0.f; q3[t] = 0.f;
+        if (t < cnt && r4 < kv_rank) {
+            const bf16_t* qp = a.q_abs + ((size_t)(t0 + t) * a.n_heads + h) * kv_rank + r4;
+            uint2 qv = __ldg(reinterpret_cast<const uint2*>(qp));
+            const __nv_bfloat162* q2v = reinterpret_cast<const __nv_bfloat162*>(&qv);
+            float2 f0 = __bfloat1622float2(q2v[0]);
+            float2 f1 = __bfloat1622float2(q2v[1]);
+            q0[t] = f0.x; q1[t] = f0.y; q2[t] = f1.x; q3[t] = f1.y;
+        }
+    }
+
+    int p0 = a.pos_ptr ? *a.pos_ptr : a.start_pos;
+    int max_k = p0 + t0 + cnt - 1;
+
+    for (int k_pos = 0; k_pos <= max_k; ++k_pos) {
+        float k0 = 0.f, k1 = 0.f, k2 = 0.f, k3 = 0.f;
+        if (r4 < kv_rank) {
+            const bf16_t* kv = a.c_kv + (size_t)k_pos * kv_rank + r4;
+            uint2 kv2 = __ldg(reinterpret_cast<const uint2*>(kv));
+            const __nv_bfloat162* k2v = reinterpret_cast<const __nv_bfloat162*>(&kv2);
+            float2 f0 = __bfloat1622float2(k2v[0]);
+            float2 f1 = __bfloat1622float2(k2v[1]);
+            k0 = f0.x; k1 = f0.y; k2 = f1.x; k3 = f1.y;
+        }
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            float d = q0[t] * k0 + q1[t] * k1 + q2[t] * k2 + q3[t] * k3;
+            d = glm5_warp_sum(d);
+            if (lane == 0) s_wdot[warp][t] = d;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            if (t < cnt && k_pos <= p0 + t0 + t) {
+                float score = (s_wdot[0][t] + s_wdot[1][t] + s_wdot[2][t] + s_wdot[3][t]) * a.scale;
+                float m_new = fmaxf(m_run[t], score);
+                float alpha = expf(m_run[t] - m_new);
+                float p = expf(score - m_new);
+                l_run[t] = l_run[t] * alpha + p;
+                m_run[t] = m_new;
+                a0[t] = fmaf(p, k0, a0[t] * alpha);
+                a1[t] = fmaf(p, k1, a1[t] * alpha);
+                a2[t] = fmaf(p, k2, a2[t] * alpha);
+                a3[t] = fmaf(p, k3, a3[t] * alpha);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (r4 < kv_rank) {
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            if (t < cnt) {
+                float inv_l = (l_run[t] > 0.f) ? (1.0f / l_run[t]) : 0.f;
+                bf16_t* out_ptr = a.out_lat + ((size_t)(t0 + t) * a.n_heads + h) * kv_rank + r4;
+                out_ptr[0] = f32_to_bf16(a0[t] * inv_l);
+                out_ptr[1] = f32_to_bf16(a1[t] * inv_l);
+                out_ptr[2] = f32_to_bf16(a2[t] * inv_l);
+                out_ptr[3] = f32_to_bf16(a3[t] * inv_l);
+            }
+        }
+    }
+}

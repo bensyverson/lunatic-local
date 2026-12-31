@@ -88,8 +88,10 @@ struct Glm5DFlash2State {
     d_pos: DeviceBuffer,         // [1] i32
     d_anchor: DeviceBuffer,      // [1] i32
     d_draft: DeviceBuffer,       // [8] i32
+    d_conf: DeviceBuffer,        // [8] f32
     df_pos: usize,
     prefix_df_pos: Option<usize>,
+    trunc_thresh: f32,
 }
 
 fn discover_glm5_dflash2(model_dir: &Path, opts: CudaOpts) -> Option<PathBuf> {
@@ -226,6 +228,7 @@ pub struct Glm5Runner {
     prefix_cache: Option<Glm5PrefixCache>,
     last_prefix_hit: usize,
     decode_graph: Option<GraphExec>,
+    verify_graphs: [Option<GraphExec>; 3], // m = 4, 6, 8
     no_graph: bool,
     model_dir: PathBuf,
     dflash2: Option<Glm5DFlash2State>,
@@ -388,6 +391,7 @@ impl Glm5Runner {
             prefix_cache: None,
             last_prefix_hit: 0,
             decode_graph: None,
+            verify_graphs: [None, None, None],
             no_graph: env_flag("GLM5_NO_GRAPH"),
             model_dir: dir.to_path_buf(),
             dflash2: None,
@@ -441,6 +445,10 @@ impl Glm5Runner {
             true,
         )?;
         let taps = DeviceBuffer::alloc(&self.ctx, self.chunk_size * n_taps * self.cfg.hidden_size * 2)?;
+        let trunc_thresh = std::env::var("LUNATIC_GLM5_TRUNC_THRESH")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(0.25);
         self.dflash2 = Some(Glm5DFlash2State {
             df2,
             target_layers,
@@ -449,8 +457,10 @@ impl Glm5Runner {
             d_pos: alloc_zero(&self.ctx, 4)?,
             d_anchor: alloc_zero(&self.ctx, 4)?,
             d_draft: alloc_zero(&self.ctx, 8 * 4)?,
+            d_conf: alloc_zero(&self.ctx, 8 * 4)?,
             df_pos: 0,
             prefix_df_pos: None,
+            trunc_thresh,
         });
         Ok(())
     }
@@ -540,9 +550,11 @@ impl Glm5Runner {
                 }
             }
         }
-        if let Some(ref mut df) = self.dflash2 {
-            df.df2.reset(&self.stream)?;
-            df.df_pos = 0;
+        if self.prefix_cache.is_none() {
+            if let Some(ref mut df) = self.dflash2 {
+                df.df2.reset(&self.stream)?;
+                df.df_pos = 0;
+            }
         }
         Ok(())
     }
@@ -1195,6 +1207,28 @@ impl Glm5Runner {
                                 &mut ska,
                             )?;
                         }
+                    } else if !use_pos_ptr && pos0 + m <= self.cfg.index_topk {
+                        let mut ma = Glm5MlaAttnArgs {
+                            q_abs: self.ws.dsa_qabs.ptr(),
+                            c_kv: dst.c_kv.ptr(),
+                            topk_idx: 0,
+                            sel_counts: 0,
+                            out_lat: self.ws.dsa_olat.ptr(),
+                            pos_ptr: 0,
+                            start_pos,
+                            num_tokens: m as i32,
+                            n_heads: dsa.n_heads_local as i32,
+                            kv_rank: self.cfg.kv_lora_rank as i32,
+                            max_sel: (self.cfg.index_topk + 3) as i32,
+                            scale: 1.0 / (self.cfg.qk_nope_head_dim as f32).sqrt(),
+                        };
+                        unsafe {
+                            self.kernels.launch(
+                                "glm5_mla_prefill_tiled4",
+                                &LaunchConfig::new([(m as u32).div_ceil(4), dsa.n_heads_local as u32, 1], [128, 1, 1], &self.stream),
+                                &mut ma,
+                            )?;
+                        }
                     } else {
                         let mut ma = Glm5MlaAttnArgs {
                             q_abs: self.ws.dsa_qabs.ptr(),
@@ -1710,6 +1744,10 @@ impl Glm5Runner {
         };
         if !ok {
             self.reset()?;
+            if let Some(ref mut df) = self.dflash2 {
+                df.df2.reset(&self.stream)?;
+                df.df_pos = 0;
+            }
             return Ok(0);
         }
         for (st, ps) in self.states.iter().zip(snap.layers.iter()) {
@@ -1889,48 +1927,98 @@ impl Glm5Runner {
         self.dflash2.as_ref().is_some_and(|df| df.df_pos == self.pos)
     }
 
-    pub fn propose_block8(&mut self, anchor: u32) -> Result<[u32; 8]> {
+    pub fn propose_block_adaptive(&mut self, anchor: u32) -> Result<([u32; 8], usize)> {
         let df = self.dflash2.as_mut().ok_or_else(|| anyhow!("DFlash-2 not attached"))?;
         let p_i32 = [df.df_pos as i32];
         let a_i32 = [anchor as i32];
         df.d_pos.write(0, bytemuck::cast_slice(&p_i32))?;
         df.d_anchor.write(0, bytemuck::cast_slice(&a_i32))?;
-        df.df2.propose_block8_async(
+        df.df2.propose_block8_batch_async(
             &self.stream,
             &self.kernels,
             self.weights.embed_tokens.ptr(),
             &df.dummy_lm_head,
+            1,
             df.d_pos.ptr(),
             df.d_anchor.ptr(),
+            0,
             df.d_draft.ptr(),
+            df.d_conf.ptr(),
+            None,
+            None,
         )?;
         self.stream.synchronize()?;
         let mut raw = [0i32; 8];
+        let mut conf = [1.0f32; 8];
         df.d_draft.read(0, bytemuck::cast_slice_mut(&mut raw))?;
+        df.d_conf.read(0, bytemuck::cast_slice_mut(&mut conf))?;
         let mut out = [0u32; 8];
         for i in 0..8 {
             out[i] = raw[i] as u32;
         }
         out[0] = anchor;
-        Ok(out)
+        let thresh = df.trunc_thresh;
+        let m_verify = if thresh <= 0.0 {
+            8
+        } else {
+            let p3 = conf[0] * conf[1] * conf[2];
+            let p5 = p3 * conf[3] * conf[4];
+            if p3 < thresh {
+                4
+            } else if p5 < thresh {
+                6
+            } else {
+                8
+            }
+        };
+        Ok((out, m_verify))
     }
 
-    pub fn verify_block8_local(&mut self, block: &[u32; 8]) -> Result<[(f32, u32); 8]> {
-        ensure!(self.pos + 8 <= self.ctx_len, "context limit {} reached", self.ctx_len);
+    pub fn verify_block_local(&mut self, block: &[u32; 8], m_verify: usize) -> Result<[(f32, u32); 8]> {
+        ensure!(matches!(m_verify, 4 | 6 | 8), "m_verify must be 4, 6, or 8 (got {m_verify})");
+        ensure!(self.pos + m_verify <= self.ctx_len, "context limit {} reached", self.ctx_len);
         self.ensure_verify_snaps()?;
         let i32s: [i32; 8] = std::array::from_fn(|i| block[i] as i32);
-        self.ws.d_tok_in.write(0, bytemuck::cast_slice(&i32s))?;
-        self.forward_chunk_impl(self.ws.d_tok_in.ptr(), 8, self.pos, false, LogitsMode::All, true)?;
+        let p_i32 = [self.pos as i32];
+        self.ws.d_tok_in.write(0, bytemuck::cast_slice(&i32s[..m_verify]))?;
+        self.ws.d_pos.write(0, bytemuck::cast_slice(&p_i32))?;
+        if !self.no_graph {
+            let gslot = (m_verify - 4) / 2;
+            if self.verify_graphs[gslot].is_none() {
+                let cap = Graph::begin_capture_relaxed(&self.stream)?;
+                let cap_res = self.forward_chunk_impl(
+                    self.ws.d_tok_in.ptr(),
+                    m_verify,
+                    0,
+                    true,
+                    LogitsMode::All,
+                    true,
+                );
+                let g = cap.end()?;
+                cap_res?;
+                self.verify_graphs[gslot] = Some(g.instantiate(0)?);
+            }
+            self.verify_graphs[gslot].as_ref().unwrap().launch(&self.stream)?;
+        } else {
+            self.forward_chunk_impl(
+                self.ws.d_tok_in.ptr(),
+                m_verify,
+                self.pos,
+                false,
+                LogitsMode::All,
+                true,
+            )?;
+        }
         self.stream.synchronize()?;
         let mut vals = [0.0f32; 8];
         let mut idxs = [0i32; 8];
-        self.ws.d_argmax_val.read(0, bytemuck::cast_slice_mut(&mut vals))?;
-        self.ws.d_argmax_idx.read(0, bytemuck::cast_slice_mut(&mut idxs))?;
+        self.ws.d_argmax_val.read(0, bytemuck::cast_slice_mut(&mut vals[..m_verify]))?;
+        self.ws.d_argmax_idx.read(0, bytemuck::cast_slice_mut(&mut idxs[..m_verify]))?;
         Ok(std::array::from_fn(|i| (vals[i], idxs[i] as u32)))
     }
 
-    pub fn commit_verify_local(&mut self, n_accept: usize, accepted_toks: &[u32]) -> Result<()> {
-        ensure!((1..=8).contains(&n_accept) && accepted_toks.len() == n_accept);
+    pub fn commit_verify_local(&mut self, n_accept: usize, m_verify: usize, accepted_toks: &[u32]) -> Result<()> {
+        ensure!(n_accept >= 1 && n_accept <= m_verify && accepted_toks.len() == n_accept);
         let snaps = self.verify_snaps.as_ref().ok_or_else(|| anyhow!("missing verify_snaps"))?;
         for (st, sp) in self.states.iter().zip(snaps.iter()) {
             match (st, sp) {
@@ -1948,7 +2036,7 @@ impl Glm5Runner {
                         head_dim,
                     },
                 ) => {
-                    if n_accept < 8 {
+                    if n_accept < m_verify {
                         let slot = n_accept - 1;
                         let c_len = k.conv_state.len();
                         copy_dtod_async(k.conv_state.ptr(), conv_snap.ptr() + (slot * c_len) as u64, c_len, &self.stream)?;
@@ -1975,7 +2063,7 @@ impl Glm5Runner {
                                 &mut ra,
                             )?;
                         }
-                    } else if n_accept < 8 {
+                    } else if n_accept < m_verify {
                         let slot = n_accept - 1;
                         let s_len = k.state.len();
                         copy_dtod_async(
@@ -1987,7 +2075,7 @@ impl Glm5Runner {
                     }
                 }
                 (LayerStateGpu::Dsa(d), VerifyLayerSnap::Dsa { tail_k_snap, tail_g_snap }) => {
-                    if n_accept < 8 {
+                    if n_accept < m_verify {
                         let slot = n_accept - 1;
                         let tk_len = d.tail_k.len();
                         let tg_len = d.tail_g.len();
@@ -2038,17 +2126,17 @@ impl Glm5Runner {
         let mut emitted = 1usize;
         if sample.is_greedy() && self.dflash_ready() {
             while emitted < max_new && self.pos + 8 <= self.ctx_len {
-                let draft = self.propose_block8(tok)?;
-                let preds = self.verify_block8_local(&draft)?;
+                let (draft, m_verify) = self.propose_block_adaptive(tok)?;
+                let preds = self.verify_block_local(&draft, m_verify)?;
                 let mut n_accept = 1usize;
-                while n_accept < 8 && draft[n_accept] == preds[n_accept - 1].1 {
+                while n_accept < m_verify && draft[n_accept] == preds[n_accept - 1].1 {
                     n_accept += 1;
                 }
                 let next_tok = preds[n_accept - 1].1;
-                self.commit_verify_local(n_accept, &draft[..n_accept])?;
+                self.commit_verify_local(n_accept, m_verify, &draft[..n_accept])?;
                 stats.rounds += 1;
                 stats.accepted += n_accept.saturating_sub(1);
-                stats.drafted += 7;
+                stats.drafted += m_verify - 1;
                 let mut keep = true;
                 for k in 1..n_accept {
                     if emitted >= max_new {
@@ -2707,27 +2795,31 @@ impl Glm5Tp2 {
                 let mut emitted = 1usize;
                 if use_dflash_now {
                     while keep && emitted < max_new && self.rank0.pos + 8 <= self.rank0.ctx_len {
-                        let draft = self.rank0.propose_block8(tok)?;
-                        mailbox.send_bytes(seq, &pack_draft8(&draft))?;
+                        let (draft, m_verify) = self.rank0.propose_block_adaptive(tok)?;
+                        mailbox.send_bytes(seq, &pack_draft_var(&draft, m_verify))?;
                         seq += 1;
 
-                        let p0 = self.rank0.verify_block8_local(&draft)?;
+                        let p0 = self.rank0.verify_block_local(&draft, m_verify)?;
                         let raw = mailbox
                             .recv_bytes(seq)
                             .ok_or_else(|| anyhow!("RDMA mailbox closed during DFlash-2 verify"))?;
                         seq += 1;
                         let p1 = unpack_argmax8(&raw)?;
                         let preds: [u32; 8] = std::array::from_fn(|k| {
-                            pick_best_argmax(p0[k].0, p0[k].1, p1[k].0, p1[k].1)
+                            if k < m_verify {
+                                pick_best_argmax(p0[k].0, p0[k].1, p1[k].0, p1[k].1)
+                            } else {
+                                0
+                            }
                         });
                         let mut n_accept = 1usize;
-                        while n_accept < 8 && draft[n_accept] == preds[n_accept - 1] {
+                        while n_accept < m_verify && draft[n_accept] == preds[n_accept - 1] {
                             n_accept += 1;
                         }
                         let next_tok = preds[n_accept - 1];
                         stats.rounds += 1;
                         stats.accepted += n_accept.saturating_sub(1);
-                        stats.drafted += 7;
+                        stats.drafted += m_verify - 1;
 
                         for k in 1..n_accept {
                             if emitted >= max_new {
@@ -2751,7 +2843,7 @@ impl Glm5Tp2 {
                         }
                         mailbox.send_bytes(seq, &pack_step_reply(n_accept as u32, keep))?;
                         seq += 1;
-                        self.rank0.commit_verify_local(n_accept, &draft[..n_accept])?;
+                        self.rank0.commit_verify_local(n_accept, m_verify, &draft[..n_accept])?;
                         tok = next_tok;
                     }
                 } else {
@@ -2845,21 +2937,23 @@ fn unpack_argmax8(b: &[u8]) -> Result<[(f32, u32); 8]> {
     Ok(out)
 }
 
-fn pack_draft8(block: &[u32; 8]) -> [u8; 32] {
-    let mut b = [0u8; 32];
+fn pack_draft_var(block: &[u32; 8], m_verify: usize) -> [u8; 36] {
+    let mut b = [0u8; 36];
     for (i, &t) in block.iter().enumerate() {
         b[i * 4..i * 4 + 4].copy_from_slice(&t.to_le_bytes());
     }
+    b[32..36].copy_from_slice(&(m_verify as u32).to_le_bytes());
     b
 }
 
-fn unpack_draft8(b: &[u8]) -> Result<[u32; 8]> {
-    ensure!(b.len() == 32, "bad draft8 payload len {}", b.len());
+fn unpack_draft_var(b: &[u8]) -> Result<([u32; 8], usize)> {
+    ensure!(b.len() == 36, "bad draft_var payload len {}", b.len());
     let mut out = [0u32; 8];
     for i in 0..8 {
         out[i] = u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
     }
-    Ok(out)
+    let mv = u32::from_le_bytes(b[32..36].try_into().unwrap()) as usize;
+    Ok((out, mv))
 }
 
 fn pick_best_argmax(v0: f32, i0: u32, v1: f32, i1: u32) -> u32 {
@@ -3198,10 +3292,10 @@ pub fn run_glm5_worker(
                         while keep && emitted < max_new && r1.pos + 8 <= r1.ctx_len {
                             let raw_d = mailbox
                                 .recv_bytes(seq)
-                                .ok_or_else(|| anyhow!("RDMA mailbox closed waiting for draft8"))?;
+                                .ok_or_else(|| anyhow!("RDMA mailbox closed waiting for draft_var"))?;
                             seq += 1;
-                            let draft = unpack_draft8(&raw_d)?;
-                            let p1 = r1.verify_block8_local(&draft)?;
+                            let (draft, m_verify) = unpack_draft_var(&raw_d)?;
+                            let p1 = r1.verify_block_local(&draft, m_verify)?;
                             mailbox.send_bytes(seq, &pack_argmax8(&p1))?;
                             seq += 1;
                             let raw_c = mailbox
@@ -3210,7 +3304,7 @@ pub fn run_glm5_worker(
                             seq += 1;
                             let (n_acc_u32, nk) = unpack_step_reply(&raw_c)?;
                             let n_acc = n_acc_u32 as usize;
-                            r1.commit_verify_local(n_acc, &draft[..n_acc])?;
+                            r1.commit_verify_local(n_acc, m_verify, &draft[..n_acc])?;
                             keep = nk;
                             emitted += n_acc;
                         }
