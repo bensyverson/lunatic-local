@@ -812,13 +812,23 @@ impl Glm5Runner {
                             head_dim: kda.head_dim as i32,
                             _pad: 0,
                         };
-                        let kname = if m == 1 { "glm5_kda_step_m1" } else { "glm5_kda_prefill" };
-                        unsafe {
-                            self.kernels.launch(
-                                kname,
-                                &LaunchConfig::new([kda.n_heads_local as u32, 1, 1], [kda.head_dim as u32, 1, 1], &self.stream),
-                                &mut ra,
-                            )?;
+                        if m > 1 && kda.head_dim == 128 {
+                            unsafe {
+                                self.kernels.launch(
+                                    "glm5_kda_prefill_reg128",
+                                    &LaunchConfig::new([kda.n_heads_local as u32, 8, 1], [128, 1, 1], &self.stream),
+                                    &mut ra,
+                                )?;
+                            }
+                        } else {
+                            let kname = if m == 1 { "glm5_kda_step_m1" } else { "glm5_kda_prefill" };
+                            unsafe {
+                                self.kernels.launch(
+                                    kname,
+                                    &LaunchConfig::new([kda.n_heads_local as u32, 1, 1], [kda.head_dim as u32, 1, 1], &self.stream),
+                                    &mut ra,
+                                )?;
+                            }
                         }
                     }
                     if prof { let _ = self.stream.synchronize(); t_kda_core += tc0.elapsed().as_secs_f64(); }
@@ -880,11 +890,23 @@ impl Glm5Runner {
                         out_dim: self.cfg.kv_lora_rank as i32,
                     };
                     unsafe {
-                        self.kernels.launch(
-                            "glm5_mla_absorb_q",
-                            &LaunchConfig::new([(m * dsa.n_heads_local * self.cfg.kv_lora_rank) as u32, 1, 1], [32, 1, 1], &self.stream),
-                            &mut ab,
-                        )?;
+                        if m > 1 && (self.cfg.qk_nope_head_dim & 7) == 0 {
+                            self.kernels.launch(
+                                "glm5_mla_per_head_batched",
+                                &LaunchConfig::new(
+                                    [(m as u32).div_ceil(8), dsa.n_heads_local as u32, (self.cfg.kv_lora_rank as u32).div_ceil(4)],
+                                    [128, 1, 1],
+                                    &self.stream,
+                                ),
+                                &mut ab,
+                            )?;
+                        } else {
+                            self.kernels.launch(
+                                "glm5_mla_absorb_q",
+                                &LaunchConfig::new([(m * dsa.n_heads_local * self.cfg.kv_lora_rank) as u32, 1, 1], [32, 1, 1], &self.stream),
+                                &mut ab,
+                            )?;
+                        }
                     }
 
                     // KV latent path: kv_a -> RMSNorm -> write to c_kv cache
@@ -1090,11 +1112,23 @@ impl Glm5Runner {
                         out_dim: self.cfg.v_head_dim as i32,
                     };
                     unsafe {
-                        self.kernels.launch(
-                            "glm5_mla_project_v",
-                            &LaunchConfig::new([(m * dsa.n_heads_local * self.cfg.v_head_dim) as u32, 1, 1], [32, 1, 1], &self.stream),
-                            &mut pv,
-                        )?;
+                        if m > 1 && (self.cfg.kv_lora_rank & 7) == 0 {
+                            self.kernels.launch(
+                                "glm5_mla_per_head_batched",
+                                &LaunchConfig::new(
+                                    [(m as u32).div_ceil(8), dsa.n_heads_local as u32, (self.cfg.v_head_dim as u32).div_ceil(4)],
+                                    [128, 1, 1],
+                                    &self.stream,
+                                ),
+                                &mut pv,
+                            )?;
+                        } else {
+                            self.kernels.launch(
+                                "glm5_mla_project_v",
+                                &LaunchConfig::new([(m * dsa.n_heads_local * self.cfg.v_head_dim) as u32, 1, 1], [32, 1, 1], &self.stream),
+                                &mut pv,
+                            )?;
+                        }
                     }
                     self.launch_linear(&dsa.o_proj, self.ws.dsa_ohead.ptr(), self.ws.sub_out.ptr(), m, 0)?;
                     if prof { let _ = self.stream.synchronize(); t_dsa_core += td0.elapsed().as_secs_f64(); }

@@ -2368,3 +2368,143 @@ extern "C" __global__ void glm5_moe_reduce_partials_add(Glm5MoeReduceArgs a) {
     }
     a.out[(size_t)tok * a.dim + col] = f32_to_bf16(sum);
 }
+
+// ============================================================================
+// 8. Register-resident KDA prefill (head_dim == 128, 8 CTAs/head, 0 global S traffic in loop)
+//    + 8-token batched MLA per-head projection (absorb_q / project_v)
+// ============================================================================
+
+extern "C" __global__ void glm5_kda_prefill_reg128(Glm5KdaRecurArgs a) {
+    // Grid: (n_heads, 8, 1), Block: 128 (k_grp = tid >> 4 in 0..7, v_local = tid & 15 in 0..15)
+    int h = blockIdx.x;
+    int v_blk = blockIdx.y;
+    if (h >= a.n_heads || v_blk >= 8) return;
+
+    int tid = threadIdx.x;
+    int k_grp = tid >> 4;
+    int v_loc = tid & 15;
+    int k0 = k_grp * 16;
+    int v_idx = v_blk * 16 + v_loc;
+
+    __shared__ float s_q[128];
+    __shared__ float s_k[128];
+    __shared__ float s_eg[128];
+    __shared__ float s_v[16];
+    __shared__ float s_delta[16];
+    __shared__ float s_red[8][17];
+    __shared__ float smem[32];
+
+    float* S = a.state + (size_t)h * 128 * 128;
+    float r_S[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        r_S[i] = S[(k0 + i) * 128 + v_idx];
+    }
+
+    const float q_scale = rsqrtf(128.0f);
+
+    for (int tok = 0; tok < a.num_tokens; ++tok) {
+        size_t off = (size_t)tok * (a.n_heads * 128) + (size_t)h * 128;
+        float qv = a.q[off + tid];
+        float kv = a.k[off + tid];
+        float gv = a.g[off + tid];
+        float beta = a.beta[(size_t)tok * a.n_heads + h];
+
+        float q_ss = glm5_block_sum(qv * qv, smem);
+        float k_ss = glm5_block_sum(kv * kv, smem);
+        s_q[tid] = (qv * rsqrtf(q_ss + 1e-6f)) * q_scale;
+        s_k[tid] = kv * rsqrtf(k_ss + 1e-6f);
+        s_eg[tid] = expf(gv);
+        if (tid < 16) {
+            s_v[tid] = a.v[off + v_blk * 16 + tid];
+        }
+        __syncthreads();
+
+        float kv_part = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            kv_part = fmaf(r_S[i] * s_eg[k0 + i], s_k[k0 + i], kv_part);
+        }
+        s_red[k_grp][v_loc] = kv_part;
+        __syncthreads();
+
+        if (k_grp == 0) {
+            float kv_mem = s_red[0][v_loc] + s_red[1][v_loc] + s_red[2][v_loc] + s_red[3][v_loc]
+                         + s_red[4][v_loc] + s_red[5][v_loc] + s_red[6][v_loc] + s_red[7][v_loc];
+            s_delta[v_loc] = (s_v[v_loc] - kv_mem) * beta;
+        }
+        __syncthreads();
+
+        float dlt = s_delta[v_loc];
+        float out_part = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            float ns = fmaf(s_k[k0 + i], dlt, r_S[i] * s_eg[k0 + i]);
+            r_S[i] = ns;
+            out_part = fmaf(ns, s_q[k0 + i], out_part);
+        }
+        s_red[k_grp][v_loc] = out_part;
+        __syncthreads();
+
+        if (k_grp == 0) {
+            float ov = s_red[0][v_loc] + s_red[1][v_loc] + s_red[2][v_loc] + s_red[3][v_loc]
+                     + s_red[4][v_loc] + s_red[5][v_loc] + s_red[6][v_loc] + s_red[7][v_loc];
+            a.out[off + v_idx] = ov;
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        S[(k0 + i) * 128 + v_idx] = r_S[i];
+    }
+}
+
+extern "C" __global__ void glm5_mla_per_head_batched(Glm5MlaAbsorbArgs a) {
+    // Grid: (ceil(num_tokens / 8), n_heads, ceil(out_dim / 4)), Block: 128 (4 warps = 4 output rows)
+    int t0 = blockIdx.x * 8;
+    int h = blockIdx.y;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int o = blockIdx.z * 4 + warp;
+    if (t0 >= a.num_tokens || h >= a.n_heads || o >= a.out_dim) return;
+    int cnt = a.num_tokens - t0;
+    if (cnt > 8) cnt = 8;
+
+    const bf16_t* w = a.w + ((size_t)h * a.out_dim + o) * a.in_dim;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    int n8 = a.in_dim >> 3;
+    const uint4* w8 = reinterpret_cast<const uint4*>(w);
+    size_t tok_stride8 = ((size_t)a.n_heads * a.in_dim) >> 3;
+    const uint4* x0_8 = reinterpret_cast<const uint4*>(a.inp + ((size_t)t0 * a.n_heads + h) * a.in_dim);
+
+    for (int i = lane; i < n8; i += 32) {
+        uint4 wv = __ldg(w8 + i);
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        float2 wf0 = __bfloat1622float2(w2[0]);
+        float2 wf1 = __bfloat1622float2(w2[1]);
+        float2 wf2 = __bfloat1622float2(w2[2]);
+        float2 wf3 = __bfloat1622float2(w2[3]);
+        for (int t = 0; t < cnt; ++t) {
+            uint4 xv = __ldg(x0_8 + (size_t)t * tok_stride8 + i);
+            const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            float2 xf0 = __bfloat1622float2(x2[0]);
+            float2 xf1 = __bfloat1622float2(x2[1]);
+            float2 xf2 = __bfloat1622float2(x2[2]);
+            float2 xf3 = __bfloat1622float2(x2[3]);
+            float s = acc[t];
+            s = fmaf(xf0.x, wf0.x, s); s = fmaf(xf0.y, wf0.y, s);
+            s = fmaf(xf1.x, wf1.x, s); s = fmaf(xf1.y, wf1.y, s);
+            s = fmaf(xf2.x, wf2.x, s); s = fmaf(xf2.y, wf2.y, s);
+            s = fmaf(xf3.x, wf3.x, s); s = fmaf(xf3.y, wf3.y, s);
+            acc[t] = s;
+        }
+    }
+    for (int t = 0; t < cnt; ++t) {
+        float v = glm5_warp_sum(acc[t]);
+        if (lane == 0) {
+            a.out[((size_t)(t0 + t) * a.n_heads + h) * a.out_dim + o] = f32_to_bf16(v);
+        }
+    }
+}
