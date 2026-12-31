@@ -498,6 +498,7 @@ pub async fn serve_with_opts(
                 if let Err(e) = eng.save_kv_snapshot() {
                     eprintln!("lunatic-local serve: kv snapshot not saved: {e:#}");
                 }
+                eng.shutdown_cluster();
             }
             return Ok(());
         };
