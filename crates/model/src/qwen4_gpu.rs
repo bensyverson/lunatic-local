@@ -9403,7 +9403,8 @@ impl Qwen4Gpu {
                 continue;
             }
 
-            let chunk_n = safe_idx_ring_chunk(pos, eff_rem.min(chunk_cap));
+            let cur_chunk_cap = self.prefill.as_ref().map(|pf| pf.chunk_cap()).unwrap_or(PF_CHUNK);
+            let chunk_n = safe_idx_ring_chunk(pos, eff_rem.min(cur_chunk_cap));
             let slice = &prompt[off..off + chunk_n];
             let is_middle_chunk = off + chunk_n < prompt.len();
             let want_mtp_emb = with_mtp && self.has_mtp;
@@ -9781,6 +9782,27 @@ impl Qwen4Gpu {
         if let Some(ref mut pf) = self.prefill {
             pf.set_chunk_override(cap);
         }
+    }
+
+    /// Effective prefill chunk cap (honoring explicit overrides, env vars, and `n_cap`).
+    pub fn prefill_chunk_cap(&self) -> usize {
+        self.prefill.as_ref().map(|pf| pf.chunk_cap()).unwrap_or(PF_CHUNK)
+    }
+
+    /// Explicit prefill chunk override set via `set_prefill_chunk_cap`, if any.
+    #[cfg(target_os = "macos")]
+    pub fn prefill_chunk_override(&self) -> Option<usize> {
+        self.prefill.as_ref().and_then(|pf| pf.chunk_override())
+    }
+
+    /// Number of tokens currently in the live prompt buffer (`tok_hist`).
+    pub fn live_prompt_len(&self) -> usize {
+        self.tok_hist.len()
+    }
+
+    /// Number of tokens restored from the prefix cache into the live prompt buffer.
+    pub fn live_restored_len(&self) -> usize {
+        self.live_restored_len
     }
 
     pub fn set_cancel_flag(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {

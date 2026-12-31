@@ -2100,3 +2100,109 @@ fn decode_ahead_3_lane_matches_legacy_greedy_and_sampled_bit_for_bit() -> Result
     assert_eq!(cont_da, cont_ref, "3-lane post-need_exact_rewind continuation mismatch DA=1 vs DA=0");
     Ok(())
 }
+
+/// Long cold prefill when `running_lanes() == 0` (`alone == true`) must still invoke `between`
+/// between chunks so callers can check `short_waiter`, `aside_due`, and cancellation, save a
+/// checkpoint via `save_prefix_ckpt`, admit a short peer, and resume `long` reusing 100% of
+/// already-prefilled chunks with exact parity against uninterrupted cold prefill.
+#[test]
+fn alone_cold_prefill_invokes_between_and_resumes_with_exact_parity() -> Result<()> {
+    let Some(s) = setup()? else { return Ok(()) };
+    let mut eng = s.engine(2048, true, 4, 4)?;
+    eng.set_prefill_chunk_cap(Some(64));
+    let r = &mut Rng(0xA10E_0001);
+    let long = r.tokens(400);
+    let short = r.tokens(48);
+
+    // Uninterrupted cold baseline for `long`.
+    eng.reset_state(&s.gpu)?;
+    let want_first = eng.prefill_fast(&s.gpu, &long, false)?.0;
+    let want_state = eng.conversation_state(&s.gpu, None, long.len())?;
+
+    // Start with zero running lanes (`alone == true`) and yield after 2 chunks (128 tokens).
+    eng.reset_state(&s.gpu)?;
+    assert_eq!(eng.running_lanes(), 0);
+    let mut pauses = 0usize;
+    let first_attempt = eng.lane_admit(&s.gpu, Some(&s.toy.sc), &request(&long, 40), &mut |q4| {
+        pauses += 1;
+        if pauses == 2 {
+            q4.save_prefix_ckpt(&s.gpu, false)?;
+            return Ok(false);
+        }
+        Ok(true)
+    });
+    assert!(
+        first_attempt.is_err() && pauses == 2,
+        "alone == true prefill must invoke `between` and yield at chunk 2 (pauses={pauses}, ok={})",
+        first_attempt.is_ok()
+    );
+    assert_eq!(eng.running_lanes(), 0);
+
+    // Admit a short peer and decode 2 rounds while `long`'s partial checkpoint sits in a bank.
+    let (short_lane, short_cached, short_first) = s.admit(&mut eng, &request(&short, 60))?;
+    assert_eq!(short_cached, 0);
+    let mut out = vec![Vec::new(); 4];
+    out[short_lane].push(short_first);
+    s.rounds(&mut eng, 2, &mut out)?;
+
+    // Resume `long` alongside the running short peer: must reuse 100% of the 128 saved tokens
+    // and reach the exact same first token and conversation state as the uninterrupted run.
+    let mut resume_pauses = 0usize;
+    let resumed = eng.lane_admit(&s.gpu, Some(&s.toy.sc), &request(&long, 40), &mut |q4| {
+        resume_pauses += 1;
+        let _ = q4.lanes_round(&s.gpu, Some(&s.toy.sc), &mut |lane, tok| {
+            out[lane].push(tok);
+            true
+        })?;
+        Ok(true)
+    })?;
+    assert_eq!(resumed.cached_tokens, 128, "resume must reuse 100% of saved chunks");
+    assert_eq!(resumed.first, Some(want_first), "resumed first token must match cold baseline");
+    let Admission::Lane(long_lane) = resumed.outcome else {
+        panic!("expected lane admission, got {:?}", resumed.outcome);
+    };
+    assert!(resume_pauses >= 4, "resumed prefill of 272 remaining tokens at cap=64 should pause >=4 times");
+    assert_same(
+        &eng.conversation_state(&s.gpu, Some(long_lane), long.len())?,
+        &want_state,
+        "resumed alone-yielded long prompt",
+    );
+    eng.lane_end(&s.gpu, long_lane)?;
+    eng.lane_end(&s.gpu, short_lane)?;
+    Ok(())
+}
+
+/// Updating `set_prefill_chunk_cap` inside `between` must take effect on the very next chunk of
+/// the same `lane_admit` call so adaptive contended chunk sizing responds mid-prefill.
+#[test]
+fn dynamic_chunk_cap_update_in_between_applies_to_next_chunk() -> Result<()> {
+    let Some(s) = setup()? else { return Ok(()) };
+    let mut eng = s.engine(2048, false, 4, 4)?;
+    let r = &mut Rng(0xA10E_0002);
+    let peer = r.tokens(48);
+    let long = r.tokens(320);
+
+    eng.reset_state(&s.gpu)?;
+    let (peer_lane, _, _) = s.admit(&mut eng, &request(&peer, 200))?;
+    eng.set_prefill_chunk_cap(Some(64));
+    let mut pauses = 0usize;
+    let admitted = eng.lane_admit(&s.gpu, Some(&s.toy.sc), &request(&long, 20), &mut |q4| {
+        pauses += 1;
+        if pauses == 1 {
+            // Raise chunk cap from 64 -> 128 after chunk 1: remaining 256 tokens take 2 chunks
+            // (128 + 128), so only 1 more middle pause (total 2 pauses instead of 4).
+            q4.set_prefill_chunk_cap(Some(128));
+        }
+        Ok(true)
+    })?;
+    let Admission::Lane(long_lane) = admitted.outcome else {
+        panic!("expected lane admission, got {:?}", admitted.outcome);
+    };
+    assert_eq!(
+        pauses, 2,
+        "dynamic chunk_cap 64->128 after chunk 1 on 320 tokens should produce 2 pauses (64, 128, 128), got {pauses}"
+    );
+    eng.lane_end(&s.gpu, long_lane)?;
+    eng.lane_end(&s.gpu, peer_lane)?;
+    Ok(())
+}
