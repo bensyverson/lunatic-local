@@ -1383,6 +1383,7 @@ enum Q4Rank1Cmd {
     GenerateDFlash {
         ids: Vec<u32>,
         max_new: usize,
+        sample: Option<(CudaSampleCfg, u64)>,
         epoch: u64,
         gate: Arc<TpTokenGate>,
         draft_sync: Arc<TpDraftSync>,
@@ -1820,13 +1821,19 @@ fn execute_q4_rank1_cmd(runner: &mut Qwen4Cuda, cmd: Q4Rank1Cmd) -> Result<Q4Ran
             runner.attach_dflash_tp2_worker(max_b, &g1, &sc1)?;
             Ok(Q4Rank1Ack::Ok)
         }
-        Q4Rank1Cmd::GenerateDFlash { ids, max_new, gate, draft_sync, .. } => {
+        Q4Rank1Cmd::GenerateDFlash { ids, max_new, sample, gate, draft_sync, .. } => {
             let mut seq = 0u64;
             runner
-                .generate_stream_dflash_synced(&ids, max_new, Some((&draft_sync, false)), &mut |_t| {
-                    seq += 1;
-                    gate.wait(seq)
-                })
+                .generate_stream_dflash_synced_sampled(
+                    &ids,
+                    max_new,
+                    sample.as_ref().map(|(c, s)| (c, *s)),
+                    Some((&draft_sync, false)),
+                    &mut |_t| {
+                        seq += 1;
+                        gate.wait(seq)
+                    },
+                )
                 .map(|_| Q4Rank1Ack::Ok)
         }
         Q4Rank1Cmd::VramUsed => Ok(Q4Rank1Ack::Vram(runner.vram_used_bytes())),
@@ -2360,6 +2367,54 @@ impl Tp2Qwen4 {
         mut rng: u64,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<CudaSpecStats> {
+        if !cfg.has_presence_penalty()
+            && !matches!(self.comm.mode(), TpTransportMode::RdmaProxy)
+            && self.rank0.has_dflash()
+            && self.rank0.dflash_is_synced()
+        {
+            let (epoch, gate, draft_sync) = self.next_sync_pair();
+            if let Ok(mut g) = self.active_draft_sync.lock() {
+                *g = Some(Arc::clone(&draft_sync));
+            }
+            self.send_peers(Q4Rank1Cmd::GenerateDFlash {
+                ids: prompt.to_vec(),
+                max_new,
+                sample: Some((*cfg, rng)),
+                epoch,
+                gate: Arc::clone(&gate),
+                draft_sync: Arc::clone(&draft_sync),
+            })?;
+            let mut seq = 0u64;
+            let comm_ref = &self.comm;
+            let r0 = self.rank0.generate_stream_dflash_synced_sampled(
+                prompt,
+                max_new,
+                Some((cfg, rng)),
+                Some((&draft_sync, true)),
+                &mut |t| {
+                    if comm_ref.is_rdma_aborted() {
+                        return false;
+                    }
+                    let ok = sink(t);
+                    seq += 1;
+                    gate.publish(seq, ok);
+                    ok
+                },
+            );
+            draft_sync.abort();
+            if let Ok(mut g) = self.active_draft_sync.lock() {
+                *g = None;
+            }
+            if r0.is_err() {
+                gate.abort();
+            }
+            let r1 = self.wait_ok();
+            if self.is_rdma_aborted() {
+                return Err(self.rdma_lost_err());
+            }
+            r1?;
+            return r0;
+        }
         if Qwen4Cuda::can_gpu_sample(cfg) {
             if self.rank0.has_mtp
                 && self.n_draft > 0
@@ -6164,13 +6219,14 @@ impl CudaEngine {
     }
 
     /// `serve --kv-snapshot`: dump the live conversation on supported `TP = 1` engines
-    /// (`Qwen4Tp1`, `Qwen35Tp1`, `Glimmer`, `GlimmerTp1`); every other engine returns `false`.
+    /// (`Qwen4Tp1`, `Qwen35Tp1`, `Glimmer`, `GlimmerTp1`, `FlintTp1`, `Dory2`); others return `false`.
     pub fn save_kv_snapshot(&mut self) -> Result<bool> {
         match self {
             Self::Qwen4Tp1 { runner, .. } => runner.save_kv_snapshot(),
             Self::Qwen35Tp1 { runner, .. } => runner.save_kv_snapshot(),
             Self::Glimmer(r) => r.save_kv_snapshot(),
             Self::GlimmerTp1(r) => r.save_kv_snapshot(),
+            Self::FlintTp1(r) => r.save_kv_snapshot(),
             other => {
                 static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if crate::kv_snapshot::env_path(Path::new("")).is_some()
@@ -6189,6 +6245,7 @@ impl CudaEngine {
             Self::Qwen35Tp1 { runner, .. } => runner.restore_kv_snapshot(),
             Self::Glimmer(r) => r.restore_kv_snapshot(),
             Self::GlimmerTp1(r) => r.restore_kv_snapshot(),
+            Self::FlintTp1(r) => r.restore_kv_snapshot(),
             _ => Ok(false),
         }
     }
@@ -6199,6 +6256,7 @@ impl CudaEngine {
             Self::Qwen35Tp1 { runner, .. } => runner.tok_hist(),
             Self::Glimmer(r) => r.tok_hist(),
             Self::GlimmerTp1(r) => r.tok_hist(),
+            Self::FlintTp1(r) => r.tok_hist(),
             _ => &[],
         }
     }
@@ -7459,6 +7517,7 @@ impl CudaEngine {
                     tp.send_peers(Q4Rank1Cmd::GenerateDFlash {
                         ids: ids.to_vec(),
                         max_new,
+                        sample: None,
                         epoch,
                         gate: Arc::clone(&gate),
                         draft_sync: Arc::clone(&draft_sync),
@@ -9108,6 +9167,7 @@ fn decode_q4_wire_cmd(
         Q4WireCmd::GenerateDFlash { ids, max_new, epoch } => Q4Rank1Cmd::GenerateDFlash {
             ids,
             max_new,
+            sample: None,
             epoch,
             gate: Arc::new(TpTokenGate::new_remote(Arc::clone(mailbox), false, epoch)),
             draft_sync: Arc::new(TpDraftSync::new_remote(Arc::clone(mailbox), false, epoch)),

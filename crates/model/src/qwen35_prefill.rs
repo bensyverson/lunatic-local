@@ -147,6 +147,9 @@ pub(crate) struct Qwen35Prefill {
     pipes: Vec<Pipe>,
     trunk_steps: Vec<PfStep>,
     mtp_steps: Vec<PfStep>,
+    /// Intel Xe: dense `qwen4_mm` prefill GEMMs dispatch with the token tiles fastest (SWAP_GRID,
+    /// grid `(token tiles, row tiles)`) so one weight block stays in L2 across its N tiles.
+    swap_mm: bool,
     pub i_pf_frame: usize,
     pub i_pf_h: usize,
     pub i_pf_tok_emb: usize,
@@ -251,6 +254,9 @@ impl Qwen35Prefill {
         };
 
         // Helper: add a dense projection using native XMX CoopMat (`qwen4_mm`) OR 0-VRAM `gemv.comp` fallback!
+        let swap_mm = !cfg!(target_os = "macos")
+            && gpu.coop_mat_i8_xmx
+            && std::env::var("LUNATIC_PREFILL_SWAP").map(|v| v != "0").unwrap_or(true);
         let add_dense = |steps: &mut Vec<PfStep>,
                          pipes: &mut Vec<Pipe>,
                          w: &DenseW,
@@ -284,9 +290,9 @@ impl Qwen35Prefill {
                 } else {
                     tab
                 };
-                let p_sm = push_pipe(pipes, pipe_q4_mm(gpu, fmt, true, om, bm_sm, bn_sm, &keep[w.ci], &keep[w.pi], x_f16_buf, y_buf, aux_in, dummy)?);
+                let p_sm = push_pipe(pipes, pipe_q4_mm_acc_grid(gpu, fmt, true, om, bm_sm, bn_sm, false, swap_mm, &keep[w.ci], &keep[w.pi], x_f16_buf, y_buf, aux_in, dummy)?);
                 let p_lg = if bm_lg != bm_sm || bn_lg != bn_sm {
-                    push_pipe(pipes, pipe_q4_mm(gpu, fmt, true, om, bm_lg, bn_lg, &keep[w.ci], &keep[w.pi], x_f16_buf, y_buf, aux_in, dummy)?)
+                    push_pipe(pipes, pipe_q4_mm_acc_grid(gpu, fmt, true, om, bm_lg, bn_lg, false, swap_mm, &keep[w.ci], &keep[w.pi], x_f16_buf, y_buf, aux_in, dummy)?)
                 } else {
                     p_sm
                 };
@@ -439,8 +445,8 @@ impl Qwen35Prefill {
                         let pgu = mk_moe(pipes, 0, gu, &bufs[i_cur_f16], dummy, &bufs[i_big2])?;
                         steps.push(PfStep::MoeMm { layer_idx, pipes_by_src: pgu, m: 2 * n_ff_exp as u32, k: e as u32, k_exp: k_exp as u32, bar: true });
                         let p_sw = push_pipe(pipes, pipe_q4_pf_op(gpu, PF_OP_SWIGLU_F16, &bufs[i_big2], dummy, &bufs[i_med0_f16], dummy, dummy, dummy)?);
-                        // Vulkan `qwen4_moe_mm` reads BF16 intermediates for NVFP4 `down` (FMT=3, MODE=2).
-                        let bf16_mid = u32::from(!cfg!(target_os = "macos") && w_down_exps.canon == Canonical::Nvfp4);
+                        // Metal `qwen4_moe_mm` always uses BF16 intermediates for `MODE=2`; Vulkan uses BF16 for NVFP4 `down`.
+                        let bf16_mid = u32::from(cfg!(target_os = "macos") || w_down_exps.canon == Canonical::Nvfp4);
                         steps.push(PfStep::OpScaled {
                             pi: p_sw,
                             push: q4_op_push(PF_OP_SWIGLU_F16, n_ff_exp as u32, 0, 2, bf16_mid, 0, 0.0, 0.0),
@@ -732,6 +738,7 @@ impl Qwen35Prefill {
             i_ba,
             i_ttab,
             mtp_steps,
+            swap_mm,
             i_pf_frame,
             i_pf_h,
             i_pf_tok_emb,
@@ -1044,7 +1051,8 @@ impl Qwen35Prefill {
                         } else if use_lg { (*pi_lg, *bm_lg, *bn_lg) } else { (*pi_sm, *bm_sm, *bn_sm) };
                         let pc = PcQ4Mm { m: *m, n: n32, k: *k, split_k: 1, hc: 1 };
                         cur_pushes.push(bytemuck::bytes_of(&pc).to_vec());
-                        cur_meta.push((pi, m.div_ceil(bm), n32.div_ceil(bn), 1, *bar));
+                        let (gx, gy) = if self.swap_mm { (n32.div_ceil(bn), m.div_ceil(bm)) } else { (m.div_ceil(bm), n32.div_ceil(bn)) };
+                        cur_meta.push((pi, gx, gy, 1, *bar));
                     }
                     PfStep::GemvFallback { pi, push, gx, bar } => {
                         cur_pushes.push(push.clone());
@@ -1117,7 +1125,8 @@ impl Qwen35Prefill {
                     } else if use_lg { (*pi_lg, *bm_lg, *bn_lg) } else { (*pi_sm, *bm_sm, *bn_sm) };
                     let pc = PcQ4Mm { m: *m, n: n32, k: *k, split_k: 1, hc: 1 };
                     pushes.push(bytemuck::bytes_of(&pc).to_vec());
-                    meta.push((pi, m.div_ceil(bm), n32.div_ceil(bn), 1, *bar));
+                    let (gx, gy) = if self.swap_mm { (n32.div_ceil(bn), m.div_ceil(bm)) } else { (m.div_ceil(bm), n32.div_ceil(bn)) };
+                    meta.push((pi, gx, gy, 1, *bar));
                 }
                 PfStep::GemvFallback { pi, push, gx, bar } => {
                     pushes.push(push.clone());

@@ -3,9 +3,32 @@ use crate::burst_draft::{ShadowBurstDrafter, SpecGovernor};
 use crate::sample::{self, Rng, SampleCfg};
 use anyhow::{ensure, Context, Result};
 use gguf::Gguf;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
+
+const GLIMMER_METAL_KV_MAGIC: u32 = 0x534D_4C47; // "GLMS"
+const GLIMMER_METAL_KV_VERSION: u32 = 1;
+const GLIMMER_METAL_KV_MIN_TOKENS: usize = 16;
+
+fn gl_metal_kv_ident(path: &Path) -> [u64; 3] {
+    let mut name_hash = 0xcbf2_9ce4_8422_2325u64;
+    if let Some(n) = path.file_name().and_then(|s| s.to_str()) {
+        for &b in n.as_bytes() {
+            name_hash ^= b as u64;
+            name_hash = name_hash.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    let meta = std::fs::metadata(path).ok();
+    let size = meta.as_ref().map_or(0, |m| m.len());
+    let mtime = meta
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos() as u64);
+    [name_hash, size, mtime]
+}
 
 pub const CHUNK: u32 = 64;
 const MAX_CHUNK: u32 = 256;
@@ -239,6 +262,7 @@ mod batch;
 mod dflash;
 mod q4ku;
 use batch::BatchAttnKind;
+pub use batch::{GlimmerPrefillSlot, GlimmerPrefillWaveResult};
 use dflash::{Draft, DraftTree, TreeConfig, VerifyMode, MAX_TREE_NODES};
 const MSL: &str = concat!(
     include_str!("glimmer.metal"),
@@ -1752,6 +1776,8 @@ pub struct Glimmer {
     live_saved_logits: Option<(Vec<u32>, usize, Vec<f32>)>,
     bank_cache: GlimmerHistoryCache,
     active_bank: Option<usize>,
+    slot_banks: [Option<usize>; batch::MAX_METAL_SLOTS],
+    kv_snapshot: Option<(PathBuf, [u64; 3])>,
     governor: SpecGovernor,
     verify_budget: crate::qwen4_spec::VerifyBudget,
     lookup_acceptance: crate::qwen4_spec::LookupAcceptance,
@@ -1803,6 +1829,17 @@ impl Glimmer {
         draft: Option<(&Gguf, usize)>,
         slots: usize,
         cli_chunk: Option<usize>,
+    ) -> Result<Self> {
+        Self::build_with_slots_kv(g, gpu, ctx, draft, slots, cli_chunk, kv_q8_enabled())
+    }
+    fn build_with_slots_kv(
+        g: &Gguf,
+        gpu: &Gpu,
+        ctx: u32,
+        draft: Option<(&Gguf, usize)>,
+        slots: usize,
+        cli_chunk: Option<usize>,
+        kv_q8: bool,
     ) -> Result<Self> {
         ensure!(
             (1..=batch::MAX_METAL_SLOTS).contains(&slots),
@@ -1899,7 +1936,6 @@ impl Glimmer {
         if !streaming {
             advise_gguf_willneed(g, gpu.device_local_heap_bytes());
         }
-        let kv_q8 = kv_q8_enabled();
         let target_q4ku_hint = !streaming && q4ku::q4ku_enabled(gpu) && q4ku::target_looks_q4ku(g);
         let draft_q4ku_hint = !streaming
             && q4ku::q4ku_enabled(gpu)
@@ -3037,10 +3073,255 @@ impl Glimmer {
             live_saved_logits: None,
             bank_cache: GlimmerHistoryCache::new(0),
             active_bank: None,
+            slot_banks: [None; batch::MAX_METAL_SLOTS],
+            kv_snapshot: std::env::var("LUNATIC_KV_SNAPSHOT")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|s| (PathBuf::from(s), gl_metal_kv_ident(&g.path))),
             governor: SpecGovernor::new(),
             verify_budget: crate::qwen4_spec::VerifyBudget::new(),
             lookup_acceptance: crate::qwen4_spec::LookupAcceptance::new(),
         })
+    }
+
+    pub fn set_kv_snapshot(&mut self, path: Option<PathBuf>, gguf_path: &Path) {
+        self.kv_snapshot = path.map(|p| (p, gl_metal_kv_ident(gguf_path)));
+    }
+
+    fn kv_snapshot_header(&self, ident: [u64; 3]) -> Vec<u8> {
+        let draft_specs = self.draft.as_ref().map(|d| d.kv_specs()).unwrap_or(&[]);
+        let mut w = Vec::with_capacity(8 * 11);
+        for v in [
+            GLIMMER_METAL_KV_MAGIC as u64 | ((GLIMMER_METAL_KV_VERSION as u64) << 32),
+            ident[0],
+            ident[1],
+            ident[2],
+            self.ctx as u64,
+            self.swa_ring as u64,
+            self.kv_q8 as u64,
+            self.kv_paged as u64,
+            self.target_kv_specs.len() as u64,
+            draft_specs.len() as u64,
+            self.n_slots as u64,
+        ] {
+            w.extend_from_slice(&v.to_le_bytes());
+        }
+        w
+    }
+
+    fn kv_slice_rows(&self, len: usize, is_local: bool, is_draft: bool) -> usize {
+        let swa_cap = self.swa_ring as usize;
+        if is_draft || is_local {
+            if len > swa_cap {
+                swa_cap
+            } else if !is_draft && self.kv_paged {
+                len.next_multiple_of(32).min(swa_cap)
+            } else {
+                len
+            }
+        } else if self.kv_paged {
+            len.next_multiple_of(32).min(self.ctx)
+        } else {
+            len.min(self.ctx)
+        }
+    }
+
+    /// Dump live SWA + Global KV (and optional DFlash-2 draft KV) to `<path>.tmp`, then atomically
+    /// rename onto `<path>` so the next `serve` / proxy reload skips cold re-prefill.
+    pub fn save_kv_snapshot(&self, gpu: &Gpu) -> Result<bool> {
+        let Some((path, ident)) = self.kv_snapshot.clone() else {
+            return Ok(false);
+        };
+        if self.n_slots > 1 || self.decode.len() > 1 {
+            return Ok(false);
+        }
+        let len = self.history.len();
+        if len < GLIMMER_METAL_KV_MIN_TOKENS {
+            eprintln!("Glimmer: kv snapshot skipped: live history holds only {len} tokens");
+            return Ok(false);
+        }
+        let t0 = Instant::now();
+        let draft_specs = self.draft.as_ref().map(|d| d.kv_specs()).unwrap_or(&[]);
+        let mut max_bytes = 16u64;
+        for &(_, is_local, row_b) in &self.target_kv_specs {
+            let n = (self.kv_slice_rows(len, is_local, false) * row_b) as u64;
+            max_bytes = max_bytes.max(n);
+        }
+        for &(_, row_b) in draft_specs {
+            let n = (self.kv_slice_rows(len, true, true) * row_b) as u64;
+            max_bytes = max_bytes.max(n);
+        }
+        let stage = gpu.alloc_readback(max_bytes)?;
+        let mut buf = vec![0u8; stage.size as usize];
+
+        let tmp = path.with_extension("tmp");
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+        let file = std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+        let mut out = std::io::BufWriter::new(file);
+        out.write_all(&self.kv_snapshot_header(ident))?;
+        out.write_all(&(len as u64).to_le_bytes())?;
+        out.write_all(&(self.oldest as u64).to_le_bytes())?;
+        out.write_all(bytemuck::cast_slice(&self.history[..len]))?;
+
+        for &(buf_idx, is_local, row_b) in &self.target_kv_specs {
+            let n = self.kv_slice_rows(len, is_local, false) * row_b;
+            if n > 0 {
+                gpu.run_items(&[Item::Copy(&self.buffers[buf_idx], 0, &stage, 0, n as u64)], 1)?;
+                gpu.read_buf_at(&stage, 0, &mut buf[..n])?;
+                out.write_all(&buf[..n])?;
+            }
+        }
+        for &(buf_idx, row_b) in draft_specs {
+            let n = self.kv_slice_rows(len, true, true) * row_b;
+            if n > 0 {
+                gpu.run_items(&[Item::Copy(&self.buffers[buf_idx], 0, &stage, 0, n as u64)], 1)?;
+                gpu.read_buf_at(&stage, 0, &mut buf[..n])?;
+                out.write_all(&buf[..n])?;
+            }
+        }
+        out.flush()?;
+        let written = out.into_inner()?.metadata().map(|m| m.len()).unwrap_or(0);
+        std::fs::rename(&tmp, &path)
+            .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+        eprintln!(
+            "Glimmer: wrote kv snapshot {} ({len} tokens, draft={}, {:.1} MiB) in {:.1} ms",
+            path.display(),
+            !draft_specs.is_empty(),
+            written as f64 / (1u64 << 20) as f64,
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        Ok(true)
+    }
+
+    /// Reload a `--kv-snapshot` written by the previous process into live SWA + Global KV
+    /// (and optional draft KV). Missing, mismatched, or corrupt files log a warning and start cold.
+    pub fn restore_kv_snapshot(&mut self, gpu: &Gpu) -> Result<bool> {
+        let Some((path, ident)) = self.kv_snapshot.clone() else {
+            return Ok(false);
+        };
+        if self.n_slots > 1 || self.decode.len() > 1 {
+            return Ok(false);
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                eprintln!("Glimmer: kv snapshot {} unreadable ({e}); starting cold", path.display());
+                return Ok(false);
+            }
+        };
+        let t0 = Instant::now();
+        let header = self.kv_snapshot_header(ident);
+        if bytes.len() < header.len() + 16 || bytes[..header.len()] != header[..] {
+            eprintln!(
+                "Glimmer: kv snapshot {} ignored: written for a different model, context, or KV geometry",
+                path.display()
+            );
+            return Ok(false);
+        }
+        let mut off = header.len();
+        let read_u64 = |b: &[u8], o: &mut usize| -> Option<u64> {
+            let sl = b.get(*o..*o + 8)?;
+            *o += 8;
+            Some(u64::from_le_bytes(sl.try_into().ok()?))
+        };
+        let Some(len_u64) = read_u64(&bytes, &mut off) else {
+            eprintln!("Glimmer: kv snapshot {} truncated; starting cold", path.display());
+            return Ok(false);
+        };
+        let Some(oldest_u64) = read_u64(&bytes, &mut off) else {
+            eprintln!("Glimmer: kv snapshot {} truncated; starting cold", path.display());
+            return Ok(false);
+        };
+        let len = len_u64 as usize;
+        let oldest = oldest_u64 as usize;
+        let min_oldest = len.saturating_sub(self.swa_ring as usize);
+        if len < GLIMMER_METAL_KV_MIN_TOKENS || len > self.ctx || oldest < min_oldest || oldest > len {
+            eprintln!("Glimmer: kv snapshot {} has invalid bounds (len={len}, oldest={oldest}, min_oldest={min_oldest}); starting cold", path.display());
+            return Ok(false);
+        }
+        let Some(tok_bytes) = len.checked_mul(4) else {
+            return Ok(false);
+        };
+        let Some(tok_sl) = bytes.get(off..off.saturating_add(tok_bytes)) else {
+            eprintln!("Glimmer: kv snapshot {} truncated tokens; starting cold", path.display());
+            return Ok(false);
+        };
+        let mut tokens = vec![0u32; len];
+        bytemuck::cast_slice_mut(&mut tokens).copy_from_slice(tok_sl);
+        off += tok_bytes;
+
+        let draft_specs: Vec<(usize, usize)> = self.draft.as_ref().map(|d| d.kv_specs().to_vec()).unwrap_or_default();
+        let mut expected_kv = 0usize;
+        for &(_, is_local, row_b) in &self.target_kv_specs {
+            let Some(n) = self.kv_slice_rows(len, is_local, false).checked_mul(row_b) else {
+                return Ok(false);
+            };
+            let Some(sum) = expected_kv.checked_add(n) else { return Ok(false); };
+            expected_kv = sum;
+        }
+        for &(_, row_b) in &draft_specs {
+            let Some(n) = self.kv_slice_rows(len, true, true).checked_mul(row_b) else {
+                return Ok(false);
+            };
+            let Some(sum) = expected_kv.checked_add(n) else { return Ok(false); };
+            expected_kv = sum;
+        }
+        if off.checked_add(expected_kv) != Some(bytes.len()) {
+            eprintln!(
+                "Glimmer: kv snapshot {} size mismatch ({} vs {}); starting cold",
+                path.display(),
+                bytes.len(),
+                off + expected_kv
+            );
+            return Ok(false);
+        }
+
+        let mut max_bytes = 16u64;
+        for &(_, is_local, row_b) in &self.target_kv_specs {
+            max_bytes = max_bytes.max((self.kv_slice_rows(len, is_local, false) * row_b) as u64);
+        }
+        for &(_, row_b) in &draft_specs {
+            max_bytes = max_bytes.max((self.kv_slice_rows(len, true, true) * row_b) as u64);
+        }
+        let stage = gpu.alloc_readback(max_bytes)?;
+        for &(buf_idx, is_local, row_b) in &self.target_kv_specs {
+            let n = self.kv_slice_rows(len, is_local, false) * row_b;
+            if n > 0 {
+                gpu.write_buf_at(&stage, 0, &bytes[off..off + n])?;
+                gpu.run_items(&[Item::Copy(&stage, 0, &self.buffers[buf_idx], 0, n as u64)], 1)?;
+                off += n;
+            }
+        }
+        for &(buf_idx, row_b) in &draft_specs {
+            let n = self.kv_slice_rows(len, true, true) * row_b;
+            if n > 0 {
+                gpu.write_buf_at(&stage, 0, &bytes[off..off + n])?;
+                gpu.run_items(&[Item::Copy(&stage, 0, &self.buffers[buf_idx], 0, n as u64)], 1)?;
+                off += n;
+            }
+        }
+
+        self.history = tokens;
+        self.oldest = oldest;
+        self.live_saved_logits = None;
+        self.cached_plain = None;
+        self.bank_cache.clear();
+        self.active_bank = None;
+        self.slot_banks = [None; batch::MAX_METAL_SLOTS];
+        if self.bank_cache.max_banks > 0 {
+            let _ = self.sync_kv_bank(gpu, false);
+        }
+        eprintln!(
+            "Glimmer: restored kv snapshot {} ({len} tokens, draft={}, {:.1} MiB) in {:.1} ms",
+            path.display(),
+            !draft_specs.is_empty(),
+            bytes.len() as f64 / (1u64 << 20) as f64,
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        Ok(true)
     }
 
     /// Enable up to 4–6 compact grow-on-demand GPU KV history banks for multi-conversation HTTP serving
@@ -3831,6 +4112,7 @@ impl Glimmer {
         self.oldest = 0;
         self.live_saved_logits = None;
         self.active_bank = None;
+        self.slot_banks = [None; batch::MAX_METAL_SLOTS];
         self.bank_cache.clear();
         self.cached_plain = None;
         if let Some(ref mut d) = self.draft {
@@ -3881,19 +4163,36 @@ impl Glimmer {
         best
     }
 
-    /// Delta-sync `self.history` KV into the active `GlimmerKvBank` (GPU-to-GPU `Item::Copy`, residency-checked).
-    fn sync_kv_bank(&mut self, gpu: &Gpu, save_prompt_logits: bool) -> Result<()> {
-        if self.bank_cache.max_banks == 0 || self.history.is_empty() || self.decode.len() > 1 {
-            return Ok(());
+    /// Delta-sync a slot's KV region (`slot = 0..n_slots`) into `bank_cache` (GPU-to-GPU
+    /// `Item::Copy`, residency-checked, preserving 32-row page alignment when `kv_paged`).
+    ///
+    /// - Reuses `affinity` in place when valid so multi-turn conversations do not evict sibling
+    ///   banks.
+    /// - When evicting, skips banks pinned in `self.slot_banks` by other active slots (and
+    ///   `self.active_bank` for non-zero slots).
+    /// - Captures `prompt_anchor` when `save_prompt_anchor && tokens.len() > swa_ring`.
+    pub(super) fn sync_kv_region_to_bank(
+        &mut self,
+        gpu: &Gpu,
+        slot: usize,
+        tokens: &[u32],
+        oldest: usize,
+        affinity: Option<usize>,
+        save_prompt_anchor: bool,
+        save_prompt_logits: bool,
+    ) -> Result<Option<usize>> {
+        if self.bank_cache.max_banks == 0 || tokens.is_empty() || self.decode.len() > 1 {
+            return Ok(None);
         }
-        let len = self.history.len();
-        if len > self.ctx {
-            return Ok(());
+        let len = tokens.len();
+        let slot_cap = self.slot_glob_ring(slot) as usize;
+        if len > slot_cap || len > self.ctx {
+            return Ok(None);
         }
         self.bank_cache.tick += 1;
         let tick = self.bank_cache.tick;
 
-        let bi = match self.active_bank {
+        let bi = match affinity {
             Some(idx) if idx < self.bank_cache.banks.len() => idx,
             _ => {
                 if self.bank_cache.banks.len() < self.bank_cache.max_banks {
@@ -3908,32 +4207,55 @@ impl Glimmer {
                         prompt_logits: None,
                         last_used_tick: tick,
                     });
-                    let idx = self.bank_cache.banks.len() - 1;
-                    self.active_bank = Some(idx);
-                    idx
+                    self.bank_cache.banks.len() - 1
                 } else {
+                    let is_pinned = |idx: usize| -> bool {
+                        self.slot_banks
+                            .iter()
+                            .enumerate()
+                            .any(|(s, &b)| s != slot && b == Some(idx))
+                            || (slot != 0 && self.active_bank == Some(idx))
+                    };
                     let victim = self
                         .bank_cache
                         .banks
                         .iter()
                         .enumerate()
+                        .filter(|&(i, _)| !is_pinned(i))
                         .min_by_key(|(_, b)| b.last_used_tick)
+                        .or_else(|| {
+                            self.bank_cache
+                                .banks
+                                .iter()
+                                .enumerate()
+                                .min_by_key(|(_, b)| b.last_used_tick)
+                        })
                         .map(|(i, _)| i)
                         .unwrap_or(0);
+                    for sb in &mut self.slot_banks {
+                        if *sb == Some(victim) {
+                            *sb = None;
+                        }
+                    }
+                    if self.active_bank == Some(victim) {
+                        self.active_bank = None;
+                    }
                     let b = &mut self.bank_cache.banks[victim];
                     b.tokens.clear();
                     b.oldest = 0;
                     b.prompt_anchor = None;
                     b.prompt_logits = None;
                     b.last_used_tick = tick;
-                    self.active_bank = Some(victim);
                     victim
                 }
             }
         };
 
         let swa_cap_max = self.swa_ring as usize;
-        let common = common_prefix_len_gl(&self.bank_cache.banks[bi].tokens, &self.history);
+        let prev_len = self.bank_cache.banks[bi].tokens.len();
+        let prev_oldest = self.bank_cache.banks[bi].oldest;
+        let swa_was_wrapped = prev_len > swa_cap_max || prev_oldest > 0;
+        let common = common_prefix_len_gl(&self.bank_cache.banks[bi].tokens, tokens);
         if common < self.bank_cache.banks[bi].tokens.len() {
             let b = &mut self.bank_cache.banks[bi];
             b.tokens.truncate(common);
@@ -3945,12 +4267,17 @@ impl Glimmer {
             }
         }
 
+        let full_swa_snap = len > swa_cap_max || oldest > 0;
         let need_glob = len
             .max(GLIMMER_BANK_STRIDE)
             .div_ceil(GLIMMER_BANK_STRIDE)
             .saturating_mul(GLIMMER_BANK_STRIDE)
             .min(self.ctx);
-        let need_swa = need_glob.min(swa_cap_max);
+        let need_swa = if full_swa_snap {
+            swa_cap_max
+        } else {
+            need_glob.min(swa_cap_max)
+        };
         let draft_specs = self.draft.as_ref().map(|d| d.kv_specs()).unwrap_or(&[]);
 
         if need_glob > self.bank_cache.banks[bi].cap_global_rows
@@ -3971,7 +4298,7 @@ impl Glimmer {
                 drop(new_tgt);
                 drop(new_dft);
                 let _ = gpu.nonresident_import_bytes();
-                return Ok(());
+                return Ok(None);
             }
             // Preserve previously synced `[0..common)` global rows when growing an existing bank!
             if common > 0 && self.bank_cache.banks[bi].target_bufs.len() == new_tgt.len() {
@@ -3989,7 +4316,10 @@ impl Glimmer {
                             common
                         };
                         grow_items.push(Item::Copy(old_b, 0, new_b, 0, (rows * row_b) as u64));
-                    } else if len <= swa_cap_max && common <= self.bank_cache.banks[bi].cap_swa_rows {
+                    } else if !full_swa_snap
+                        && !swa_was_wrapped
+                        && common <= self.bank_cache.banks[bi].cap_swa_rows
+                    {
                         let rows = if self.kv_paged {
                             common.next_multiple_of(32).min(self.bank_cache.banks[bi].cap_swa_rows)
                         } else {
@@ -3998,7 +4328,8 @@ impl Glimmer {
                         grow_items.push(Item::Copy(old_b, 0, new_b, 0, (rows * row_b) as u64));
                     }
                 }
-                if len <= swa_cap_max
+                if !full_swa_snap
+                    && !swa_was_wrapped
                     && common <= self.bank_cache.banks[bi].cap_swa_rows
                     && self.bank_cache.banks[bi].draft_bufs.len() == new_dft.len()
                 {
@@ -4021,9 +4352,14 @@ impl Glimmer {
             b.cap_swa_rows = need_swa;
         }
 
+        let swa_base = self.slot_swa_base(slot) as usize;
+        let glob_base = self.slot_glob_base(slot) as usize;
         let delta = len.saturating_sub(common);
-        let full_swa_snap = len > swa_cap_max;
-        if delta > 0 || full_swa_snap {
+        let need_swa_linear_reset = swa_was_wrapped && !full_swa_snap;
+        let need_swa_copy = (full_swa_snap
+            && (delta > 0 || prev_oldest != oldest || prev_len != len))
+            || need_swa_linear_reset;
+        if delta > 0 || need_swa_copy {
             let b = &self.bank_cache.banks[bi];
             let mut items = Vec::with_capacity(self.target_kv_specs.len() + draft_specs.len());
             for (&(buf_idx, is_local, row_b), dst) in self.target_kv_specs.iter().zip(&b.target_bufs) {
@@ -4034,27 +4370,81 @@ impl Glimmer {
                         } else {
                             (common, len)
                         };
-                        let off = (start_r * row_b) as u64;
-                        items.push(Item::Copy(&self.buffers[buf_idx], off, dst, off, ((end_r - start_r) * row_b) as u64));
+                        let src_off = ((glob_base + start_r) * row_b) as u64;
+                        let dst_off = (start_r * row_b) as u64;
+                        items.push(Item::Copy(
+                            &self.buffers[buf_idx],
+                            src_off,
+                            dst,
+                            dst_off,
+                            ((end_r - start_r) * row_b) as u64,
+                        ));
                     }
                 } else if full_swa_snap {
-                    items.push(Item::Copy(&self.buffers[buf_idx], 0, dst, 0, (swa_cap_max * row_b) as u64));
+                    items.push(Item::Copy(
+                        &self.buffers[buf_idx],
+                        (swa_base * row_b) as u64,
+                        dst,
+                        0,
+                        (swa_cap_max * row_b) as u64,
+                    ));
+                } else if need_swa_linear_reset {
+                    let rows = if self.kv_paged {
+                        len.next_multiple_of(32).min(b.cap_swa_rows)
+                    } else {
+                        len
+                    };
+                    items.push(Item::Copy(
+                        &self.buffers[buf_idx],
+                        (swa_base * row_b) as u64,
+                        dst,
+                        0,
+                        (rows * row_b) as u64,
+                    ));
                 } else if delta > 0 {
                     let (start_r, end_r) = if self.kv_paged {
                         (common & !31, len.next_multiple_of(32).min(b.cap_swa_rows))
                     } else {
                         (common, len)
                     };
-                    let off = (start_r * row_b) as u64;
-                    items.push(Item::Copy(&self.buffers[buf_idx], off, dst, off, ((end_r - start_r) * row_b) as u64));
+                    let src_off = ((swa_base + start_r) * row_b) as u64;
+                    let dst_off = (start_r * row_b) as u64;
+                    items.push(Item::Copy(
+                        &self.buffers[buf_idx],
+                        src_off,
+                        dst,
+                        dst_off,
+                        ((end_r - start_r) * row_b) as u64,
+                    ));
                 }
             }
             for (&(buf_idx, row_b), dst) in draft_specs.iter().zip(&b.draft_bufs) {
                 if full_swa_snap {
-                    items.push(Item::Copy(&self.buffers[buf_idx], 0, dst, 0, (swa_cap_max * row_b) as u64));
+                    items.push(Item::Copy(
+                        &self.buffers[buf_idx],
+                        (swa_base * row_b) as u64,
+                        dst,
+                        0,
+                        (swa_cap_max * row_b) as u64,
+                    ));
+                } else if need_swa_linear_reset {
+                    items.push(Item::Copy(
+                        &self.buffers[buf_idx],
+                        (swa_base * row_b) as u64,
+                        dst,
+                        0,
+                        (len * row_b) as u64,
+                    ));
                 } else if delta > 0 {
-                    let off = (common * row_b) as u64;
-                    items.push(Item::Copy(&self.buffers[buf_idx], off, dst, off, (delta * row_b) as u64));
+                    let src_off = ((swa_base + common) * row_b) as u64;
+                    let dst_off = (common * row_b) as u64;
+                    items.push(Item::Copy(
+                        &self.buffers[buf_idx],
+                        src_off,
+                        dst,
+                        dst_off,
+                        (delta * row_b) as u64,
+                    ));
                 }
             }
             if !items.is_empty() {
@@ -4064,87 +4454,114 @@ impl Glimmer {
 
         let b = &mut self.bank_cache.banks[bi];
         b.last_used_tick = tick;
-        b.oldest = self.oldest;
+        b.oldest = oldest;
         if len > b.tokens.len() {
-            b.tokens.extend_from_slice(&self.history[common..]);
+            b.tokens.extend_from_slice(&tokens[common..]);
         }
         if save_prompt_logits {
-            b.prompt_logits = Some((len, self.oldest, self.logits.clone()));
+            b.prompt_logits = Some((len, oldest, self.logits.clone()));
+        }
+        if save_prompt_anchor && len > swa_cap_max {
             // Preserve a lightweight SWA+draft anchor at prompt_end for long prompts (> swa_ring)
             // so post-generation KV advances never evict follow-up or branching document hits.
-            if len > swa_cap_max {
-                let n_local = self.target_kv_specs.iter().filter(|&&(_, loc, _)| loc).count();
-                let need_alloc = b.prompt_anchor.as_ref().is_none_or(|a| {
-                    a.swa_bufs.len() != n_local || a.draft_bufs.len() != draft_specs.len()
-                });
-                let mut anchor_ready = !need_alloc;
-                if need_alloc {
-                    let mut swa_bufs = Vec::with_capacity(n_local);
-                    let mut draft_bufs = Vec::with_capacity(draft_specs.len());
-                    let mut ok = true;
-                    for &(_, is_local, row_b) in &self.target_kv_specs {
-                        if is_local {
-                            match gpu.alloc((swa_cap_max * row_b).max(16) as u64) {
-                                Ok(buf) => swa_bufs.push(buf),
-                                Err(_) => { ok = false; break; }
+            let n_local = self.target_kv_specs.iter().filter(|&&(_, loc, _)| loc).count();
+            let need_alloc = b.prompt_anchor.as_ref().is_none_or(|a| {
+                a.swa_bufs.len() != n_local || a.draft_bufs.len() != draft_specs.len()
+            });
+            let mut anchor_ready = !need_alloc;
+            if need_alloc {
+                let mut swa_bufs = Vec::with_capacity(n_local);
+                let mut draft_bufs = Vec::with_capacity(draft_specs.len());
+                let mut ok = true;
+                for &(_, is_local, row_b) in &self.target_kv_specs {
+                    if is_local {
+                        match gpu.alloc((swa_cap_max * row_b).max(16) as u64) {
+                            Ok(buf) => swa_bufs.push(buf),
+                            Err(_) => {
+                                ok = false;
+                                break;
                             }
                         }
-                    }
-                    if ok {
-                        for &(_, row_b) in draft_specs {
-                            match gpu.alloc((swa_cap_max * row_b).max(16) as u64) {
-                                Ok(buf) => draft_bufs.push(buf),
-                                Err(_) => { ok = false; break; }
-                            }
-                        }
-                    }
-                    if ok && !(gpu.has_metal4() && gpu.nonresident_import_bytes() > 0) {
-                        b.prompt_anchor = Some(SwaAnchor {
-                            pos: len,
-                            oldest: self.oldest.max(len.saturating_sub(swa_cap_max)),
-                            swa_bufs,
-                            draft_bufs,
-                        });
-                        anchor_ready = true;
-                    } else {
-                        drop(swa_bufs);
-                        drop(draft_bufs);
-                        let _ = gpu.nonresident_import_bytes();
-                        b.prompt_anchor = None;
                     }
                 }
-                if anchor_ready {
-                    let a = b.prompt_anchor.as_mut().unwrap();
-                    a.pos = len;
-                    a.oldest = self.oldest.max(len.saturating_sub(swa_cap_max));
-                    let mut items = Vec::with_capacity(n_local + draft_specs.len());
-                    let mut li = 0usize;
-                    for &(buf_idx, is_local, row_b) in &self.target_kv_specs {
-                        if is_local {
-                            items.push(Item::Copy(
-                                &self.buffers[buf_idx],
-                                0,
-                                &a.swa_bufs[li],
-                                0,
-                                (swa_cap_max * row_b) as u64,
-                            ));
-                            li += 1;
+                if ok {
+                    for &(_, row_b) in draft_specs {
+                        match gpu.alloc((swa_cap_max * row_b).max(16) as u64) {
+                            Ok(buf) => draft_bufs.push(buf),
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
                         }
                     }
-                    for (&(buf_idx, row_b), dst) in draft_specs.iter().zip(&a.draft_bufs) {
+                }
+                if ok && !(gpu.has_metal4() && gpu.nonresident_import_bytes() > 0) {
+                    b.prompt_anchor = Some(SwaAnchor {
+                        pos: len,
+                        oldest: oldest.max(len.saturating_sub(swa_cap_max)),
+                        swa_bufs,
+                        draft_bufs,
+                    });
+                    anchor_ready = true;
+                } else {
+                    drop(swa_bufs);
+                    drop(draft_bufs);
+                    let _ = gpu.nonresident_import_bytes();
+                    b.prompt_anchor = None;
+                }
+            }
+            if anchor_ready {
+                let a = b.prompt_anchor.as_mut().unwrap();
+                a.pos = len;
+                a.oldest = oldest.max(len.saturating_sub(swa_cap_max));
+                let mut items = Vec::with_capacity(n_local + draft_specs.len());
+                let mut li = 0usize;
+                for &(buf_idx, is_local, row_b) in &self.target_kv_specs {
+                    if is_local {
                         items.push(Item::Copy(
                             &self.buffers[buf_idx],
-                            0,
-                            dst,
+                            (swa_base * row_b) as u64,
+                            &a.swa_bufs[li],
                             0,
                             (swa_cap_max * row_b) as u64,
                         ));
-                    }
-                    if !items.is_empty() {
-                        gpu.run_items(&items, 1)?;
+                        li += 1;
                     }
                 }
+                for (&(buf_idx, row_b), dst) in draft_specs.iter().zip(&a.draft_bufs) {
+                    items.push(Item::Copy(
+                        &self.buffers[buf_idx],
+                        (swa_base * row_b) as u64,
+                        dst,
+                        0,
+                        (swa_cap_max * row_b) as u64,
+                    ));
+                }
+                if !items.is_empty() {
+                    gpu.run_items(&items, 1)?;
+                }
             }
+        }
+        Ok(Some(bi))
+    }
+
+    /// Delta-sync `self.history` KV into the active `GlimmerKvBank` (GPU-to-GPU `Item::Copy`, residency-checked).
+    fn sync_kv_bank(&mut self, gpu: &Gpu, save_prompt_logits: bool) -> Result<()> {
+        let hist = std::mem::take(&mut self.history);
+        let oldest = self.oldest;
+        let affinity = self.active_bank;
+        let res = self.sync_kv_region_to_bank(
+            gpu,
+            0,
+            &hist,
+            oldest,
+            affinity,
+            save_prompt_logits,
+            save_prompt_logits,
+        );
+        self.history = hist;
+        if let Some(bi) = res? {
+            self.active_bank = Some(bi);
         }
         Ok(())
     }
@@ -4239,7 +4656,7 @@ impl Glimmer {
                         b.oldest
                     };
                     if !live_swa_ok && b_hit > 0 {
-                        let full_swa = snap_pos > swa_cap_max;
+                        let full_swa = snap_pos > swa_cap_max || snap_oldest > 0;
                         let mut items = Vec::with_capacity(self.target_kv_specs.len() + draft_specs.len());
                         let mut li = 0usize;
                         for (&(buf_idx, is_local, row_b), bank_buf) in self.target_kv_specs.iter().zip(&b.target_bufs) {

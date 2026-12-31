@@ -88,12 +88,11 @@ fn upload_f32(keep: &mut Vec<Buf>, gpu: &Gpu, data: &[f32]) -> Result<usize> {
 
 // ---------------------------------------------------------------------------------------------
 // KV snapshot file (`serve --kv-snapshot`): one conversation bank plus up to
-// `KV_SNAPSHOT_MAX_ANCHORS` recurrent anchors, dumped at shutdown and reloaded at startup.
-// shortcut: Qwen4 GPU banks only, no DFlash2 KV and no exact-prompt logits (such runs start cold); upgrade when a
-// second engine needs it.
+// `KV_SNAPSHOT_MAX_ANCHORS` recurrent anchors (including per-anchor DFlash-2 KV ring when loaded),
+// dumped at shutdown and reloaded at startup.
 
 const KV_SNAPSHOT_MAGIC: u32 = 0x3152_4B51; // "QKR1"
-const KV_SNAPSHOT_VERSION: u32 = 1;
+const KV_SNAPSHOT_VERSION: u32 = 2;
 const KV_SNAPSHOT_MAX_ANCHORS: usize = 3;
 
 /// `(model file name hash, size, mtime)`: rejects a snapshot written for a different model file.
@@ -152,11 +151,12 @@ struct SnapshotAnchor {
     kind: prefix_cache::AnchorKind,
     tokens: Vec<u32>,
     has_mtp: bool,
-    session: u64,
+    df2_from: usize,
     tick: u64,
     tail_base: u64,
     /// `[gdn state | gdn conv | ple conv | raw index tail | mtp hidden if has_mtp]`.
     bufs: Vec<Vec<u8>>,
+    df2_kv: Vec<u8>,
 }
 
 struct KvSnapshot {
@@ -202,6 +202,7 @@ fn parse_kv_snapshot(q4: &Qwen4Gpu, bytes: &[u8], ident: [u64; 3]) -> Result<KvS
     let n_anchors = field!();
     ensure!(n_anchors <= KV_SNAPSHOT_MAX_ANCHORS, "{n_anchors} anchors");
     let mut anchors = Vec::with_capacity(n_anchors);
+    let df2_snap_bytes = q4.dflash2.as_ref().map_or(0usize, |d| d.kv_snapshot_bytes() as usize);
     for _ in 0..n_anchors {
         let kind = match c.u64()? {
             0 => AnchorKind::GenEnd,
@@ -212,7 +213,7 @@ fn parse_kv_snapshot(q4: &Qwen4Gpu, bytes: &[u8], ident: [u64; 3]) -> Result<KvS
             k => bail!("anchor kind {k}"),
         };
         let has_mtp = c.u64()? == 1;
-        let session = c.u64()?;
+        let df2_from = field!();
         let tick = c.u64()?;
         let tail_base = c.u64()?;
         let tok_len = field!();
@@ -225,8 +226,10 @@ fn parse_kv_snapshot(q4: &Qwen4Gpu, bytes: &[u8], ident: [u64; 3]) -> Result<KvS
             if has_mtp { q4.cfg.hc_dim() as usize * 4 } else { 0 },
         ];
         let bufs = sizes.iter().map(|&n| Ok(c.bytes(n)?.to_vec())).collect::<Result<_>>()?;
+        let df2_kv = if df2_snap_bytes > 0 { c.bytes(df2_snap_bytes)?.to_vec() } else { Vec::new() };
         ensure!(tok_len >= prefix_cache::MIN_ANCHOR_LEN && tok_len <= len, "anchor holds {tok_len} of {len} tokens");
-        anchors.push(SnapshotAnchor { kind, tokens, has_mtp, session, tick, tail_base, bufs });
+        ensure!(df2_from <= tok_len, "anchor df2_from {df2_from} > {tok_len}");
+        anchors.push(SnapshotAnchor { kind, tokens, has_mtp, df2_from, tick, tail_base, bufs, df2_kv });
     }
     ensure!(c.pos == bytes.len(), "{} trailing bytes", bytes.len() - c.pos);
     Ok(KvSnapshot { len, mtp_kv_len, last_prompt_len, tick, tokens, layers, anchors })
@@ -1287,13 +1290,13 @@ impl ExpsW {
         })
     }
 
-    fn stub(i_dummy: usize) -> Self {
+    fn stub(i_dummy: usize, canon: Canonical) -> Self {
         Self {
             ci: i_dummy,
             pi: i_dummy,
             stage_ci: [i_dummy, i_dummy],
             stage_pi: [i_dummy, i_dummy],
-            canon: Canonical::Q4K,
+            canon,
             k: 256,
             rows: 1,
             exp_c_bytes: 0,
@@ -1541,10 +1544,17 @@ struct AttentionBank {
     pool: Buf,
     /// Token rows this bank's storage holds (multiple of 4, <= ctx): its layer stride, not its validity.
     cap: usize,
+    /// Rows to keep on eviction. Compact auto banks can start smaller than a growth step.
+    empty_cap: usize,
     tokens: Vec<u32>,
     mtp_kv_len: usize,
     last_prompt_len: usize,
     last_used_tick: u64,
+    /// Shortlist epoch in which `tokens[..shortlist_observed_len]` were observed by DFlash-2.
+    #[cfg(target_os = "macos")]
+    shortlist_epoch: u64,
+    #[cfg(target_os = "macos")]
+    shortlist_observed_len: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1611,9 +1621,7 @@ fn exact_verify(gpu: &Gpu) -> bool {
     }
 }
 
-/// Auto-discover an external sibling `mtp-*.gguf` (or `LUNATIC_QWEN4_MTP` / `../MTP/mtp-*.gguf`)
-/// holding `blk.{n_layer}.nextn.eh_proj.weight` (used by `ggml-org`, `unsloth`, and `OpenUncensored`).
-/// History banks start at this many token rows and grow in steps of it (`QWEN4_FULL_BANKS=1`: full ctx up front).
+/// History banks grow in these steps. Explicit banks also start here unless full banks are requested.
 const BANK_STEP: usize = 4096;
 /// Rows of headroom a growing bank gets beyond what it needs now, so a conversation grows every few turns, not each.
 const BANK_HEADROOM: usize = 8192;
@@ -1706,6 +1714,8 @@ fn anchor_stride(chunk_cap: usize) -> usize {
     std::env::var("QWEN4_ANCHOR_STRIDE").ok().and_then(|s| s.parse().ok()).unwrap_or(chunk_cap).clamp(16, 8192)
 }
 
+/// Auto-discover an external sibling `mtp-*.gguf` (or `LUNATIC_QWEN4_MTP` / `../MTP/mtp-*.gguf`)
+/// holding `blk.{n_layer}.nextn.eh_proj.weight` (used by `ggml-org`, `unsloth`, and `OpenUncensored`).
 pub fn find_external_mtp_gguf(model_path: &Path, n_layer: usize) -> Option<std::path::PathBuf> {
     let target = format!("blk.{n_layer}.nextn.eh_proj.weight");
     let has_mtp_blk = |p: &Path| -> bool {
@@ -1913,6 +1923,13 @@ pub struct Qwen4Gpu {
     cache_tick: u64,
     live_bank_idx: Option<usize>,
     live_restored_len: usize,
+    /// Monotonic epoch bumped on every `df2.restart_shortlist` so warm banks from prior epochs
+    /// (or partial checkpoints saved before `observe_tokens`) re-observe their cached prefix.
+    #[cfg(target_os = "macos")]
+    shortlist_epoch: u64,
+    /// Number of prompt tokens passed to `df2.observe_tokens` on the last lane admission (for tests).
+    #[cfg(target_os = "macos")]
+    last_shortlist_observed_len: usize,
     restored_exact_pred: Option<u32>,
     restored_exact_has_res: bool,
     restored_exact_logits: Option<Vec<f32>>,
@@ -2037,20 +2054,27 @@ fn kv_snapshot_round_trip_is_byte_exact() -> Result<()> {
             .find(|ps| ps.bank == AnchorBank::Bank(bi) && ps.tokens.len() == len)
             .context("no anchor on bank 0")?;
         let idx_tail_bytes = (q4.n_qsa_total * 4 * q4.cfg.idx_head_dim as usize * 2) as u64;
+        let df2_bytes = q4.dflash2.as_ref().map_or(0u64, |d| d.kv_snapshot_bytes());
         let sizes = [
             (ps.i_gdn, q4.gdn_state_bytes as u64),
             (ps.i_gconv, q4.gdn_conv_bytes as u64),
             (ps.i_pconv, q4.ple_conv_bytes as u64),
             (ps.i_idx_tail, idx_tail_bytes),
             (ps.i_mtp_h, if ps.has_mtp { q4.cfg.hc_dim() as u64 * 4 } else { 0 }),
+            (ps.i_df2_kv.unwrap_or(ps.i_gdn), if ps.i_df2_kv.is_some() { df2_bytes } else { 0 }),
         ];
         let mut anchor = Vec::new();
         for (i, n) in sizes {
             let mut v = vec![0u8; n as usize];
-            gpu.read_buf_at(&q4.keep[i], 0, &mut v)?;
+            if n > 0 {
+                gpu.read_buf_at(&q4.keep[i], 0, &mut v)?;
+            }
             anchor.push(v);
         }
-        ensure!(len == prompt.len() && anchor.last().unwrap().len() > 0, "prompt-end anchor lacks MTP state");
+        ensure!(
+            len == prompt.len() && (anchor[4].len() > 0 || (anchor[5].len() > 0 && ps.df2_from < len)),
+            "prompt-end anchor lacks MTP/DFlash-2 state"
+        );
         Ok((bank, anchor))
     };
     let (live_bank, live_anchor) = grab(&q4)?;
@@ -2192,6 +2216,29 @@ fn qwen4_kv_fmt_from(ctx_aligned: u32, hd: usize, exact: bool, env_fmt: Option<&
     }
 }
 
+fn kv_context_rows(ctx: u32) -> u32 {
+    ctx.next_multiple_of(8).max(64)
+}
+
+fn concurrent_slots(slots: usize) -> usize {
+    if slots > 1 { slots.min(8) } else { 0 }
+}
+
+/// KV to reserve before choosing resident weight placement. Concurrent slots use
+/// a full scratch region as well. Reserve for that fallback even if lanes may fit.
+/// Count the optional MTP layer only when requested. Excludes index and history buffers.
+pub fn kv_reservation_bytes(gpu: &Gpu, cfg: &Qwen4Config, ctx: u32, slots: usize, mtp: bool) -> u64 {
+    let rows = kv_context_rows(ctx);
+    let hd = cfg.head_dim as usize;
+    let fmt = qwen4_kv_fmt(rows, hd, exact_verify(gpu));
+    let layers = u64::from(cfg.n_qsa_layers()) + u64::from(mtp);
+    let regions = concurrent_slots(slots) + 1;
+    layers.saturating_mul(u64::from(cfg.head_count_kv) * 2)
+        .saturating_mul(u64::from(rows))
+        .saturating_mul(fmt.head_bytes(hd) as u64)
+        .saturating_mul(regions as u64)
+}
+
 fn qwen4_kv_fmt(ctx_aligned: u32, hd: usize, exact: bool) -> Qwen4KvFmt {
     qwen4_kv_fmt_from(
         ctx_aligned,
@@ -2204,6 +2251,8 @@ fn qwen4_kv_fmt(ctx_aligned: u32, hd: usize, exact: bool) -> Qwen4KvFmt {
 
 #[test]
 fn qwen4_kv_fmt_selection_rules() {
+    assert_eq!([0, 1, 2, 8, 64].map(concurrent_slots), [0, 0, 2, 8, 8]);
+    assert_eq!([1, 8192, 8193].map(kv_context_rows), [64, 8192, 8200]);
     // Explicit QWEN4_KV_FMT takes precedence over legacy QWEN4_KV_Q8.
     assert_eq!(qwen4_kv_fmt_from(4096, 256, false, Some("f16"), Some("1")), Qwen4KvFmt::F16);
     assert_eq!(qwen4_kv_fmt_from(4096, 256, false, Some("q8"), Some("0")), Qwen4KvFmt::Q8);
@@ -2494,7 +2543,7 @@ impl Qwen4Gpu {
             && kernels::qwen4::verify_nax_ok(gpu)
             && !matches!(std::env::var("LUNATIC_QWEN4_M16").ok().as_deref(), Some("0" | "false"));
         let m_cap = batch_m.max(1).max(df2_bs).max(if allow_m16 { 16 } else { 0 });
-        let ctx_aligned = ctx.next_multiple_of(8).max(64);
+        let ctx_aligned = kv_context_rows(ctx);
         if slots == 0 {
             bail!("Qwen4: --slots must be positive");
         }
@@ -2750,7 +2799,14 @@ impl Qwen4Gpu {
             let (w_gate_exps, w_up_exps, w_down_exps) = if !bsc.bundles().is_empty()
                 && bsc.tensor(&pfx("ffn_down_exps.weight")).is_none()
             {
-                (ExpsW::stub(i_dummy), ExpsW::stub(i_dummy), ExpsW::stub(i_dummy))
+                // Validate the actual expert formats before binding the streaming buffers.
+                let bundle = bsc.bundle_for_layer(il as u32)
+                    .with_context(|| format!("missing expert bundle for layer {il}"))?;
+                (
+                    ExpsW::stub(i_dummy, bundle.w13_canon),
+                    ExpsW::stub(i_dummy, bundle.up_canon),
+                    ExpsW::stub(i_dummy, bundle.dn_canon),
+                )
             } else {
                 (
                     ExpsW::upload(gpu, bg, bsc, keep, i_dummy, &pfx("ffn_gate_exps.weight"), n_exp)?,
@@ -2985,15 +3041,32 @@ impl Qwen4Gpu {
         };
         let moe_streamer = if is_moe_streaming {
             let kv_head_u32_est = kv_fmt.head_u32(hd) as u64;
+            let conc_est = concurrent_slots(slots);
+            let regions_est = (conc_est + 1) as u64;
             let kv_bytes_exact = (ctx_aligned as u64)
                 .saturating_mul(n_qsa_total as u64)
                 .saturating_mul(2 * (nkv as u64) * kv_head_u32_est * 4)
-                .saturating_mul(slots.max(1) as u64);
+                .saturating_mul(regions_est);
             let idx_pool_exact = (n_qsa_total as u64)
                 .saturating_mul((ctx_aligned / 4) as u64)
-                .saturating_mul((idx_hd * 2) as u64);
+                .saturating_mul((idx_hd * 2) as u64)
+                .saturating_mul(regions_est);
+            let idx_raw_exact = (n_qsa_total as u64)
+                .saturating_mul(4096)
+                .saturating_mul((idx_hd * 2) as u64)
+                .saturating_mul(regions_est);
+            let extra_state_exact = if conc_est > 0 {
+                let per_slot = (n_gdn * nv * d_state * d_state * 2
+                    + n_gdn * conv_dim * (cfg.conv_kernel as usize - 1) * 4
+                    + hc_dim * cfg.ple_conv_hist().max(1) as usize * 4) as u64;
+                per_slot.saturating_mul((2 * conc_est) as u64)
+            } else {
+                0
+            };
             let kv_res = kv_bytes_exact
                 .saturating_add(idx_pool_exact)
+                .saturating_add(idx_raw_exact)
+                .saturating_add(extra_state_exact)
                 .saturating_add(256u64 << 20);
             let ms = crate::moe_stream::ModelMoeStreamer::new(
                 gpu,
@@ -3130,12 +3203,27 @@ impl Qwen4Gpu {
         let gdn_f16 = !matches!(std::env::var("QWEN4_GDN_F32").ok().as_deref(), Some("1" | "true"));
         let replay_ssm = m_cap > 1
             && !matches!(std::env::var("QWEN4_NO_REPLAY_SSM").ok().as_deref(), Some("1" | "true"));
-        // Concurrent decode slots (`--slots N`, N > 1, Linux Vulkan): `N` user slots plus the
-        // single-sequence scratch at region/state slot 0 (per-slot prefill runs into region 0 and
-        // copies across; the c=1 path keeps region 0). History banks are off in this mode.
-        // Linux Vulkan only: the macOS `.metal` shader copies do not implement the multislot frame.
-        // One batched pass decodes at most `M = 8` rows, so `--slots N` serves `min(N, 8)` concurrent slots.
-        let n_conc_slots = if slots > 1 && !cfg!(target_os = "macos") { slots.min(8) } else { 0 };
+        // On macOS M5+, prefer `lanes` for `--slots 2..=4` when it fits (supports sampled + DFlash-2);
+        // otherwise fall back to `n_conc_slots` (`--slots 2..=8` greedy concurrent decode, M1-M5+).
+        #[cfg(target_os = "macos")]
+        let lanes = {
+            let ok = lanes > 1
+                && lanes <= lanes::MAX_LANES
+                && replay_ssm
+                && gdn_f16
+                && (8..=lanes::PASS_ROWS).contains(&m_cap)
+                && !is_moe_streaming
+                && mtp_w.is_none()
+                && q6kp_lo2_u32.is_none()
+                && lanes::fits(gpu, cfg, &blocks, [&w_out_hc_down, &w_out_hc_up, &w_output], qctx);
+            if ok { lanes.min(lanes::MAX_LANES) } else { 0 }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let lanes = 0usize;
+        // Concurrent decode slots (`--slots N`, N > 1, Vulkan & macOS Metal when `lanes == 0`):
+        // `N` user slots (capped at 8) plus the single-sequence scratch at region/state slot 0.
+        // History banks are off in this mode.
+        let n_conc_slots = if lanes == 0 { concurrent_slots(slots) } else { 0 };
         let conc_regions = if n_conc_slots > 0 { n_conc_slots + 1 } else { 1 };
         let base_state_slots = if replay_ssm || m_cap <= 1 { 1 } else { m_cap + 1 };
         let n_slots_state = base_state_slots.max(conc_regions);
@@ -3164,18 +3252,6 @@ impl Qwen4Gpu {
         let i_idx_raw = alloc_bytes(&mut keep, gpu, conc_regions as u64 * (n_qsa_total * 4096 * idx_hd * 2) as u64)?;
         let i_idx_pool = alloc_bytes(&mut keep, gpu, conc_regions as u64 * (n_qsa_total * max_pool * idx_hd * 2) as u64)?;
         // Rows of the pass's scratch: more where one pass serves several conversations.
-        #[cfg(target_os = "macos")]
-        let lanes = {
-            let ok = lanes > 1
-                && replay_ssm
-                && gdn_f16
-                && (8..=lanes::PASS_ROWS).contains(&m_cap)
-                && !is_moe_streaming
-                && mtp_w.is_none()
-                && q6kp_lo2_u32.is_none()
-                && lanes::fits(gpu, cfg, &blocks, [&w_out_hc_down, &w_out_hc_up, &w_output], qctx);
-            if ok { lanes.min(lanes::MAX_LANES) } else { 0 }
-        };
         #[cfg(target_os = "macos")]
         let (row_cap, qctx) = if lanes > 0 {
             (lanes::PASS_ROWS, QuantCtx { nax_rows: lanes::PASS_ROWS as u32, ..qctx })
@@ -3383,6 +3459,7 @@ impl Qwen4Gpu {
             rope_base: cfg.rope_base,
             eps,
             exact: qctx.exact,
+            multislot: n_conc_slots > 0,
         };
         // The live conversation's state and the pass's row buffers from row 0.
         let live_state = |res_hc: usize, frame: usize| StateBufs {
@@ -5184,10 +5261,15 @@ impl Qwen4Gpu {
                     kv: gpu.alloc(kv0)?,
                     pool: gpu.alloc(pool0)?,
                     cap: cap0,
+                    empty_cap: cap0.min(BANK_STEP),
                     tokens: Vec::new(),
                     mtp_kv_len: 0,
                     last_prompt_len: 0,
                     last_used_tick: 0,
+                    #[cfg(target_os = "macos")]
+                    shortlist_epoch: 0,
+                    #[cfg(target_os = "macos")]
+                    shortlist_observed_len: 0,
                 });
             }
             // Allocate lightweight extra recurrent anchors (`~123 MiB` each in FP16 GDN, `0 B` extra KV!)
@@ -5418,6 +5500,10 @@ impl Qwen4Gpu {
             cache_tick: 0,
             live_bank_idx: None,
             live_restored_len: 0,
+            #[cfg(target_os = "macos")]
+            shortlist_epoch: 1,
+            #[cfg(target_os = "macos")]
+            last_shortlist_observed_len: 0,
             restored_exact_pred: None,
             restored_exact_has_res: false,
             restored_exact_logits: None,
@@ -5767,8 +5853,8 @@ impl Qwen4Gpu {
         Ok(secs)
     }
 
-    /// Enable up to `target_banks` compact grow-on-demand prompt history banks (`~20 MiB/bank` initial
-    /// footprint at 1,024 rows) in HTTP serving so rotating across multiple distinct prompts (`A -> B -> C -> A`)
+    /// Enable up to `target_banks` compact grow-on-demand prompt history banks (initially up to 512 rows
+    /// unless full banks are requested) in HTTP serving so rotating across multiple distinct prompts (`A -> B -> C -> A`)
     /// preserves every prompt's KV + recurrent + DFlash2 cache in VRAM. Banks made for `--slots` count towards the
     /// target; only a Mac with room adds to them.
     pub fn enable_auto_history_banks(&mut self, gpu: &Gpu, target_banks: usize) -> Result<()> {
@@ -5812,10 +5898,15 @@ impl Qwen4Gpu {
                 kv: gpu.alloc(kv0)?,
                 pool: gpu.alloc(pool0)?,
                 cap: cap0,
+                empty_cap: cap0.min(BANK_STEP),
                 tokens: Vec::new(),
                 mtp_kv_len: 0,
                 last_prompt_len: 0,
                 last_used_tick: 0,
+                #[cfg(target_os = "macos")]
+                shortlist_epoch: 0,
+                #[cfg(target_os = "macos")]
+                shortlist_observed_len: 0,
             });
         }
         let want_slots = if roomy {
@@ -5869,6 +5960,11 @@ impl Qwen4Gpu {
             b.mtp_kv_len = 0;
             b.last_prompt_len = 0;
             b.last_used_tick = 0;
+            #[cfg(target_os = "macos")]
+            {
+                b.shortlist_epoch = 0;
+                b.shortlist_observed_len = 0;
+            }
         }
         for ps in &mut self.prefix_slots {
             ps.bank = AnchorBank::Unbanked;
@@ -6224,8 +6320,11 @@ impl Qwen4Gpu {
             2
         } else if b <= 4 && self.cmd_m4.is_some() {
             4
+        } else if b <= 8 && self.cmd_m8.is_some() {
+            8
         } else {
             anyhow::ensure!(self.cmd_batch.is_some(), "step_decode_slots requires a batched graph (batch_m > 1)");
+            anyhow::ensure!(self.batch_m <= 8, "step_decode_slots requires cmd_m8 when batch_m > 8 (got {})", self.batch_m);
             self.batch_m
         };
         let e = self.cfg.n_embd as usize;
@@ -6270,7 +6369,7 @@ impl Qwen4Gpu {
             frame[16 + m] = positions[m] as u32;
             frame[24 + m] = (slot_ids[m] + 1) as u32;
         }
-        for m in b..m_graph.max(b) {
+        for m in b..m_graph.min(8).max(b) {
             frame[16 + m] = 0;
             frame[24 + m] = (slot_ids[0] + 1) as u32;
         }
@@ -6279,6 +6378,7 @@ impl Qwen4Gpu {
             1 => &self.cmd_m1,
             2 if self.cmd_m2.is_some() => self.cmd_m2.as_ref().unwrap(),
             4 if self.cmd_m4.is_some() => self.cmd_m4.as_ref().unwrap(),
+            8 if self.cmd_m8.is_some() => self.cmd_m8.as_ref().unwrap(),
             _ => self.cmd_batch.as_ref().unwrap(),
         };
         if self.moe_streamer.is_some() {
@@ -6478,6 +6578,11 @@ impl Qwen4Gpu {
         let b = &mut self.attn_banks[bi];
         b.tokens.clear();
         (b.mtp_kv_len, b.last_prompt_len, b.last_used_tick) = (0, 0, 0);
+        #[cfg(target_os = "macos")]
+        {
+            b.shortlist_epoch = 0;
+            b.shortlist_observed_len = 0;
+        }
         for a in self.prefix_slots.iter_mut().filter(|a| a.bank == AnchorBank::Bank(bi)) {
             a.tokens.clear();
             a.bank = AnchorBank::Unbanked;
@@ -6493,28 +6598,28 @@ impl Qwen4Gpu {
         self.bank_cap_bytes.or_else(|| roomy_mac(gpu).then(|| cache_cap(gpu.device_local_heap_bytes())))
     }
 
-    /// Rows and bytes of a bank emptied to make room.
-    fn emptied_bank(&self) -> (usize, u64) {
-        let small = BANK_STEP.min(self.ctx_rows()) & !3;
-        let (kv_b, pool_b) = self.bank_bytes(small);
-        (small, kv_b + pool_b)
-    }
-
     /// Whether emptying bank `i` helps bank `bi` grow.
     fn can_empty_bank(&self, i: usize, bi: usize) -> bool {
-        i != bi && self.attn_banks[i].cap > self.emptied_bank().0 && !self.pinned_bank(i)
+        i != bi && self.attn_banks[i].cap > self.attn_banks[i].empty_cap && !self.pinned_bank(i)
+    }
+
+    /// Capacity available from other banks after returning each to its own eviction floor.
+    fn reclaimable_bank_bytes(&self, bi: usize) -> u64 {
+        self.attn_banks.iter().enumerate()
+            .filter(|&(i, _)| self.can_empty_bank(i, bi))
+            .map(|(_, b)| {
+                let (kv, pool) = self.bank_bytes(b.empty_cap);
+                b.kv.size + b.pool.size - (kv + pool)
+            })
+            .sum()
     }
 
     /// Fails if `bytes` of new storage for bank `bi` would pass the cap even with every other bank emptied and its old
     /// storage gone. Called before anything is given up, so then all banks stay as they are and the prompt is not saved.
     fn check_bank_fits(&self, gpu: &Gpu, bi: usize, bytes: u64, old_goes_first: bool) -> Result<()> {
         let Some(cap) = self.bank_cap(gpu) else { return Ok(()) };
-        let size = |b: &AttentionBank| b.kv.size + b.pool.size;
-        let freed = size(&self.attn_banks[bi])
-            + (0..self.attn_banks.len())
-                .filter(|&i| self.can_empty_bank(i, bi))
-                .map(|i| size(&self.attn_banks[i]) - self.emptied_bank().1)
-                .sum::<u64>();
+        let b = &self.attn_banks[bi];
+        let freed = b.kv.size + b.pool.size + self.reclaimable_bank_bytes(bi);
         let stub = if old_goes_first {
             let (kv_b, pool_b) = self.bank_bytes(MIN_BANK_ROWS);
             kv_b + pool_b
@@ -6536,7 +6641,7 @@ impl Qwen4Gpu {
                 .filter(|&i| self.can_empty_bank(i, bi))
                 .min_by_key(|&i| (Some(i) == self.live_bank_idx, self.attn_banks[i].last_used_tick));
             let Some(i) = victim else { break };
-            let small = self.emptied_bank().0;
+            let small = self.attn_banks[i].empty_cap;
             let (kv_b, pool_b) = self.bank_bytes(small);
             let (kv, pool) = alloc_bank(gpu, kv_b, pool_b)?;
             self.replace_bank_storage(gpu, i, kv, pool, small);
@@ -7341,6 +7446,11 @@ impl Qwen4Gpu {
         if sync_from < self.attn_banks[bi].tokens.len() {
             self.attn_banks[bi].tokens.truncate(sync_from);
             self.attn_banks[bi].mtp_kv_len = self.attn_banks[bi].mtp_kv_len.min(sync_from);
+            #[cfg(target_os = "macos")]
+            {
+                self.attn_banks[bi].shortlist_observed_len =
+                    self.attn_banks[bi].shortlist_observed_len.min(sync_from);
+            }
         }
         for a in &mut self.prefix_slots {
             if a.bank == AnchorBank::Bank(bi) && a.tokens.len() > sync_from {
@@ -7375,6 +7485,11 @@ impl Qwen4Gpu {
         } else {
             bank.tokens.clear();
             bank.tokens.extend_from_slice(&self.tok_hist[..pl]);
+            #[cfg(target_os = "macos")]
+            {
+                bank.shortlist_epoch = 0;
+                bank.shortlist_observed_len = 0;
+            }
         }
         if mtp_ok {
             bank.mtp_kv_len = bank.mtp_kv_len.max(pl);
@@ -7485,6 +7600,11 @@ impl Qwen4Gpu {
             if sync_from < self.attn_banks[bi].tokens.len() {
                 self.attn_banks[bi].tokens.truncate(sync_from);
                 self.attn_banks[bi].mtp_kv_len = self.attn_banks[bi].mtp_kv_len.min(sync_from);
+                #[cfg(target_os = "macos")]
+                {
+                    self.attn_banks[bi].shortlist_observed_len =
+                        self.attn_banks[bi].shortlist_observed_len.min(sync_from);
+                }
             }
             for a in &mut self.prefix_slots {
                 if a.bank == AnchorBank::Bank(bi) && a.tokens.len() > sync_from {
@@ -7568,6 +7688,11 @@ impl Qwen4Gpu {
             } else {
                 bank.tokens.clear();
                 bank.tokens.extend_from_slice(&self.tok_hist[..len]);
+                #[cfg(target_os = "macos")]
+                {
+                    bank.shortlist_epoch = 0;
+                    bank.shortlist_observed_len = 0;
+                }
             }
             if final_has_mtp {
                 bank.mtp_kv_len = bank.mtp_kv_len.max(len);
@@ -7905,6 +8030,11 @@ impl Qwen4Gpu {
             b.mtp_kv_len = snap.mtp_kv_len;
             b.last_prompt_len = snap.last_prompt_len;
             b.last_used_tick = tick;
+            #[cfg(target_os = "macos")]
+            {
+                b.shortlist_epoch = 0;
+                b.shortlist_observed_len = 0;
+            }
         }
         for a in snap.anchors {
             let si = self.push_empty_prefix_slot(gpu)?;
@@ -7913,9 +8043,14 @@ impl Qwen4Gpu {
             for (buf, dst) in a.bufs.iter().zip(dsts) {
                 gpu.write_buf_at(&self.keep[dst], 0, buf)?;
             }
+            if !a.df2_kv.is_empty() {
+                if let Some(i_df2) = ps.i_df2_kv {
+                    gpu.write_buf_at(&self.keep[i_df2], 0, &a.df2_kv)?;
+                }
+            }
             let ps = &mut self.prefix_slots[si];
             ps.bank = AnchorBank::Bank(bi);
-            ps.df2_from = a.tokens.len();
+            ps.df2_from = if !a.df2_kv.is_empty() { a.df2_from } else { a.tokens.len() };
             ps.tokens = a.tokens;
             ps.has_mtp = a.has_mtp;
             ps.kind = a.kind;
@@ -7983,7 +8118,11 @@ impl Qwen4Gpu {
         let idx_bytes = self.cfg.idx_head_dim as u64 * 2;
         let hc_bytes = self.cfg.hc_dim() as u64 * 4;
         let idx_tail_bytes = self.n_qsa_total as u64 * 4 * idx_bytes;
-        let anchor_bytes = (self.gdn_state_bytes + self.gdn_conv_bytes + self.ple_conv_bytes) as u64 + idx_tail_bytes + hc_bytes;
+        let df2_snap_bytes = self.dflash2.as_ref().map_or(0u64, |d| d.kv_snapshot_bytes());
+        let anchor_bytes = (self.gdn_state_bytes + self.gdn_conv_bytes + self.ple_conv_bytes) as u64
+            + idx_tail_bytes
+            + hc_bytes
+            + df2_snap_bytes;
         let kv_layer = self.attn_banks[bi].tokens.len() as u64 * self.kv_token_bytes;
         let pool_layer = (self.attn_banks[bi].tokens.len() / 4) as u64 * idx_bytes;
         let stage_bytes = (kv_layer + pool_layer).max(anchor_bytes);
@@ -8028,7 +8167,7 @@ impl Qwen4Gpu {
             for v in [
                 ps.kind as u64,
                 ps.has_mtp as u64,
-                0u64,
+                ps.df2_from as u64,
                 ps.last_used_tick,
                 ps.tail_base_slot as u64,
                 ps.tokens.len() as u64,
@@ -8043,6 +8182,10 @@ impl Qwen4Gpu {
                 (&self.keep[ps.i_pconv], self.ple_conv_bytes as u64),
                 (&self.keep[ps.i_idx_tail], idx_tail_bytes),
                 (&self.keep[ps.i_mtp_h], if ps.has_mtp { hc_bytes } else { 0 }),
+                (
+                    &self.keep[ps.i_df2_kv.unwrap_or(ps.i_gdn)],
+                    if ps.i_df2_kv.is_some() { df2_snap_bytes } else { 0 },
+                ),
             ];
             let mut items = Vec::new();
             let (mut off, mut total) = (0u64, 0u64);
@@ -8127,7 +8270,7 @@ impl Qwen4Gpu {
             self.ple_conv_bytes as u64,
             self.cfg.hc_dim() as u64,
             self.has_mtp as u64,
-            self.dflash2.is_some() as u64,
+            self.dflash2.as_ref().map_or(0u64, |d| d.kv_snapshot_bytes()),
         ]) {
             put_u64(&mut w, v);
         }
@@ -9371,7 +9514,8 @@ impl Qwen4Gpu {
                 continue;
             }
 
-            let chunk_n = safe_idx_ring_chunk(pos, eff_rem.min(chunk_cap));
+            let cur_chunk_cap = self.prefill.as_ref().map(|pf| pf.chunk_cap()).unwrap_or(PF_CHUNK);
+            let chunk_n = safe_idx_ring_chunk(pos, eff_rem.min(cur_chunk_cap));
             let slice = &prompt[off..off + chunk_n];
             let is_middle_chunk = off + chunk_n < prompt.len();
             let want_mtp_emb = with_mtp && self.has_mtp;
@@ -9749,6 +9893,34 @@ impl Qwen4Gpu {
         if let Some(ref mut pf) = self.prefill {
             pf.set_chunk_override(cap);
         }
+    }
+
+    /// Effective prefill chunk cap (honoring explicit overrides, env vars, and `n_cap`).
+    pub fn prefill_chunk_cap(&self) -> usize {
+        self.prefill.as_ref().map(|pf| pf.chunk_cap()).unwrap_or(PF_CHUNK)
+    }
+
+    /// Explicit prefill chunk override set via `set_prefill_chunk_cap`, if any.
+    #[cfg(target_os = "macos")]
+    pub fn prefill_chunk_override(&self) -> Option<usize> {
+        self.prefill.as_ref().and_then(|pf| pf.chunk_override())
+    }
+
+    /// Number of tokens currently in the live prompt buffer (`tok_hist`).
+    pub fn live_prompt_len(&self) -> usize {
+        self.tok_hist.len()
+    }
+
+    /// Number of tokens restored from the prefix cache into the live prompt buffer.
+    pub fn live_restored_len(&self) -> usize {
+        self.live_restored_len
+    }
+
+    /// Number of prompt tokens passed to `df2.observe_tokens` on the most recent lane admission.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)]
+    pub fn last_shortlist_observed_len(&self) -> usize {
+        self.last_shortlist_observed_len
     }
 
     pub fn set_cancel_flag(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
@@ -11720,7 +11892,17 @@ impl Qwen4Gpu {
         if let (Some(df2), Some(sc)) = (&mut self.dflash2, sc_tgt) {
             // Start from the loaded shortlist and show it the whole text, including a prefix served from the cache.
             df2.restart_shortlist(gpu, sc)?;
+            #[cfg(target_os = "macos")]
+            {
+                self.shortlist_epoch = self.shortlist_epoch.wrapping_add(1).max(1);
+            }
             df2.observe_tokens(gpu, sc, &self.tok_hist)?;
+            #[cfg(target_os = "macos")]
+            if let Some(bi) = self.live_bank_idx {
+                let bank = &mut self.attn_banks[bi];
+                bank.shortlist_epoch = self.shortlist_epoch;
+                bank.shortlist_observed_len = self.tok_hist.len().min(bank.tokens.len());
+            }
             if let Some(pred_toks) = prediction_tokens {
                 df2.observe_tokens(gpu, sc, pred_toks)?;
             }

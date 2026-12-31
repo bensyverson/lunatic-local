@@ -28,8 +28,8 @@ pub const MAX_LANES: usize = crate::qwen4_dflash2_lanes::MAX_LANES;
 pub(super) const PASS_ROWS: usize = kernels::qwen4::VERIFY_NAX_TOKENS as usize;
 /// Rows of the recorded passes (multiples of 4 up to `PASS_ROWS = 32`).
 pub(super) const PASS_WIDTHS: [u32; 8] = [4, 8, 12, 16, 20, 24, 28, 32];
-/// Tokens of a prefill chunk while lanes wait for it: about 0.4 s on an M5 Pro.
-const SHARED_CHUNK: usize = 1024;
+/// Maximum prefill chunk size during lane admission (contended chunks adapt below this via `InterleaveState`).
+pub const SHARED_CHUNK: usize = 1024;
 
 /// A pass's steps that treat all rows alike. Before step `cuts[i]` go the lanes' steps of `LaneLayer` i.
 pub(super) struct Pass {
@@ -245,6 +245,8 @@ pub(super) struct Lanes {
     lanes: Vec<Option<Lane>>,
     /// Greedy (`[0]`) and sampled (`[1]`) multi-lane pass cost models.
     pass_costs: [LanePassCosts; 2],
+    // The newcomer owns the live slot while other lanes run between its prefill chunks.
+    prefill_paused: bool,
     pending_draft: Option<PendingAsyncLaneDraft>,
     /// Tokens whose DFlash-2 shortlist observation was deferred while a `DecodeAhead` draft tail ran
     /// and later drained before `draft_for_lanes` could observe them (e.g. lane arrival/eviction/bank grow).
@@ -423,6 +425,7 @@ impl Lanes {
             recordings: Vec::new(),
             lanes: (0..n).map(|_| None).collect(),
             pass_costs: [LanePassCosts::m5_pro_default(), LanePassCosts::m5_pro_default()],
+            prefill_paused: false,
             pending_draft: None,
             pending_observe: Vec::new(),
             totals: LaneTotals::default(),
@@ -707,8 +710,7 @@ impl Qwen4Gpu {
         let bytes = self.lane_state_bytes();
         let used = || gpu.allocated.load(std::sync::atomic::Ordering::Relaxed);
         // Look before any history is given up.
-        let banks = (0..self.attn_banks.len()).filter(|&i| self.can_empty_bank(i, usize::MAX)).map(|i| &self.attn_banks[i]);
-        let freed: u64 = banks.map(|b| b.kv.size + b.pool.size - self.emptied_bank().1).sum();
+        let freed = self.reclaimable_bank_bytes(usize::MAX);
         if self.bank_cap(gpu).is_some_and(|cap| used() + bytes > cap + freed) {
             bail!("{} MiB for lanes would pass the GPU memory cap", bytes >> 20);
         }
@@ -847,7 +849,10 @@ impl Qwen4Gpu {
         let mut rng = req.sample.map(|(_, seed)| Rng::new(seed));
         let sample = req.sample.map(|(cfg, _)| cfg);
         let mut pause = |eng: &mut Self| -> Result<bool> {
-            let go_on = between(eng)?;
+            eng.lanes.as_mut().unwrap().prefill_paused = true;
+            let result = between(eng);
+            eng.lanes.as_mut().unwrap().prefill_paused = false;
+            let go_on = result?;
             eng.flush_lanes(gpu)?; // the next chunk overwrites what pending commits read
             Ok(go_on)
         };
@@ -856,7 +861,12 @@ impl Qwen4Gpu {
             let chunk = self.prefill.as_ref().map_or(SHARED_CHUNK, |pf| pf.chunk_cap().min(SHARED_CHUNK));
             self.set_prefill_chunk_cap(Some(chunk));
         }
-        let pause: Option<&mut dyn FnMut(&mut Self) -> Result<bool>> = if alone { None } else { Some(&mut pause) };
+        let uncached = req.prompt.len() - cached;
+        // Enable `pause` even when `alone == true` so `short_waiter`, `aside_due`, and cancellation
+        // checks fire between chunks during long cold prefills; skip `pause` whenever the uncached
+        // tail is eligible for `can_small_verify` (`<= batch_m`) or too short for `prefill_fast_ex_inner` (`< 16`).
+        let pause: Option<&mut dyn FnMut(&mut Self) -> Result<bool>> =
+            if should_enable_admit_pause(uncached, self.batch_m) { Some(&mut pause) } else { None };
         let first_res = self.first_token_inner(gpu, &req.prompt[cached..], false, exact_hit, sample, rng.as_mut(), pause, true, None);
         self.set_prefill_chunk_cap(old_chunk);
         let (first, pending_ft) = first_res?;
@@ -897,10 +907,23 @@ impl Qwen4Gpu {
         if let (Some(df2), Some(sc)) = (&mut self.dflash2, sc) {
             if alone {
                 df2.restart_shortlist(gpu, sc)?;
+                self.shortlist_epoch = self.shortlist_epoch.wrapping_add(1).max(1);
             }
-            df2.observe_tokens(gpu, sc, req.prompt)?;
+            let bank_ref = &self.attn_banks[bank];
+            let obs_prefix = shortlist_observed_prefix(
+                cached,
+                bank_ref.shortlist_epoch,
+                bank_ref.shortlist_observed_len,
+                self.shortlist_epoch,
+            );
+            let obs = shortlist_observe_slice(req.prompt, obs_prefix, alone);
+            self.last_shortlist_observed_len = obs.len();
+            df2.observe_tokens(gpu, sc, obs)?;
             df2.observe_tokens(gpu, sc, req.prediction.unwrap_or_default())?;
             df2.observe_tokens(gpu, sc, &[first])?;
+            let bank_mut = &mut self.attn_banks[bank];
+            bank_mut.shortlist_epoch = self.shortlist_epoch;
+            bank_mut.shortlist_observed_len = req.prompt.len();
         }
 
         let toks = self.tok_hist.clone();
@@ -992,6 +1015,7 @@ impl Qwen4Gpu {
             lane: usize,
             bank: usize,
             first: u32,
+            cached: usize,
             toks: Vec<u32>,
             df2_from: usize,
             req: &'a LaneRequest<'a>,
@@ -1423,6 +1447,8 @@ impl Qwen4Gpu {
                         }
                         self.attn_banks[bi].tokens.clear();
                         self.attn_banks[bi].mtp_kv_len = 0;
+                        self.attn_banks[bi].shortlist_epoch = 0;
+                        self.attn_banks[bi].shortlist_observed_len = 0;
                         for a in &mut self.prefix_slots {
                             if a.bank == AnchorBank::Bank(bi) {
                                 a.tokens.clear();
@@ -1598,6 +1624,7 @@ impl Qwen4Gpu {
                             lane: meta.lane,
                             bank: bi,
                             first: post.chosen,
+                            cached: 0,
                             toks,
                             df2_from,
                             req,
@@ -1741,7 +1768,7 @@ impl Qwen4Gpu {
                 };
                 let l = self.lanes.as_mut().unwrap();
                 l.lanes[lane] = Some(placeholder);
-                deferred.push(DeferredLane { lane, bank, first, toks, df2_from, req, rng });
+                deferred.push(DeferredLane { lane, bank, first, cached, toks, df2_from, req, rng });
                 admitted(Admission::Lane(lane))
             })();
             slot_results[idx] = Some(res);
@@ -1752,11 +1779,24 @@ impl Qwen4Gpu {
         // Finalize deferred drafter shortlist observation + `ShadowBurstDrafter` setup after all
         // requests in the batch have emitted token 0.
         if let (Some(df2), Some(sc)) = (&mut self.dflash2, sc) {
-            if alone_before && !deferred.is_empty() {
-                let _ = df2.restart_shortlist(gpu, sc);
+            if alone_before && !deferred.is_empty() && df2.restart_shortlist(gpu, sc).is_ok() {
+                self.shortlist_epoch = self.shortlist_epoch.wrapping_add(1).max(1);
             }
             for d in &deferred {
-                let _ = df2.observe_tokens(gpu, sc, d.req.prompt);
+                let bank_ref = &self.attn_banks[d.bank];
+                let obs_prefix = shortlist_observed_prefix(
+                    d.cached,
+                    bank_ref.shortlist_epoch,
+                    bank_ref.shortlist_observed_len,
+                    self.shortlist_epoch,
+                );
+                let obs = shortlist_observe_slice(d.req.prompt, obs_prefix, alone_before);
+                self.last_shortlist_observed_len = obs.len();
+                if df2.observe_tokens(gpu, sc, obs).is_ok() {
+                    let bank_mut = &mut self.attn_banks[d.bank];
+                    bank_mut.shortlist_epoch = self.shortlist_epoch;
+                    bank_mut.shortlist_observed_len = d.req.prompt.len();
+                }
                 let _ = df2.observe_tokens(gpu, sc, d.req.prediction.unwrap_or_default());
                 let _ = df2.observe_tokens(gpu, sc, &[d.first]);
             }
@@ -1840,7 +1880,8 @@ impl Qwen4Gpu {
 
     /// One round: commit what the last one accepted, draft for every lane, verify all drafts in one pass, and hand the
     /// accepted tokens to `sink(lane, token)`, which returns `false` to end that lane's reply. Returns the lanes that ended.
-    /// The turn's end of those is in the prefix cache, as after `generate_stream_spec`.
+    /// The turn's end goes to the prefix cache. If a sink stops inside an already committed draft
+    /// during another prompt's prefill, only the stopped lane's prompt is retained.
     ///
     /// After an error all lanes are gone, without a trace in the prefix cache but for their prompts.
     pub fn lanes_round(&mut self, gpu: &Gpu, sc: Option<&Sidecar>, sink: &mut dyn FnMut(usize, u32) -> bool) -> Result<Vec<(usize, LaneEnd)>> {
@@ -2940,6 +2981,11 @@ impl Qwen4Gpu {
             let bank_idx = lane.bank;
             self.attn_banks[bank_idx].tokens.truncate(lane.prompt_len);
             self.attn_banks[bank_idx].mtp_kv_len = self.attn_banks[bank_idx].mtp_kv_len.min(lane.prompt_len);
+            // Replaying even one token here would overwrite the newcomer's live state.
+            // Keep PromptEnd and let a retry compute the suffix on its own turn.
+            if l.prefill_paused {
+                return Ok(());
+            }
             self.flush_lanes(gpu)?;
             let target = lane.toks;
             let hit = self.restore_prefix_or_reset(gpu, &target, false)?;
@@ -2957,6 +3003,12 @@ impl Qwen4Gpu {
         bank.tokens = lane.toks;
         bank.mtp_kv_len = bank.mtp_kv_len.min(lane.prompt_len);
         bank.last_used_tick = tick;
+        if self.dflash2.is_some()
+            && bank.shortlist_epoch == self.shortlist_epoch
+            && bank.shortlist_observed_len >= lane.prompt_len
+        {
+            bank.shortlist_observed_len = len;
+        }
         if len == lane.prompt_len || self.prefix_slots.len() <= self.attn_banks.len() {
             return Ok(());
         }
@@ -3964,6 +4016,43 @@ impl Qwen4Gpu {
     }
 }
 
+/// Whether `lane_admit_with_first` should pass a `pause` callback into `first_token_inner`.
+/// Keeps `can_small_verify` (`uncached <= batch_m`) intact even if `chunk_cap < batch_m`, and
+/// only attaches `pause` when `first_token_inner` can enter `prefill_fast_ex_inner` (`uncached >= 16`).
+fn should_enable_admit_pause(uncached: usize, batch_m: usize) -> bool {
+    uncached > batch_m && uncached >= 16
+}
+
+/// Prefix length of `prompt[..cached]` already observed into the DFlash-2 shortlist in the
+/// current shortlist epoch (`cur_epoch`). Returns `0` whenever `bank_epoch != cur_epoch` (an
+/// intervening `restart_shortlist` wiped the dynamic ring) or the bank was saved before
+/// `observe_tokens` ran (e.g. a mid-prefill `save_prefix_ckpt` yield or `max_new <= 1`).
+fn shortlist_observed_prefix(
+    cached: usize,
+    bank_epoch: u64,
+    bank_observed_len: usize,
+    cur_epoch: u64,
+) -> usize {
+    if cur_epoch != 0 && bank_epoch == cur_epoch {
+        cached.min(bank_observed_len)
+    } else {
+        0
+    }
+}
+
+/// Slice of `prompt` to pass to `df2.observe_tokens` upon lane admission.
+/// When the shortlist was NOT restarted and `observed_prefix > 0`, skip rescanning
+/// `&prompt[..observed_prefix]` so warm multi-turn admissions in the same shortlist epoch don't
+/// thrash the 1,024-entry dynamic shortlist ring or stall active peer lanes. Whenever
+/// `shortlist_restarted` is true (`alone == true`), observe the full prompt.
+fn shortlist_observe_slice(prompt: &[u32], observed_prefix: usize, shortlist_restarted: bool) -> &[u32] {
+    if !shortlist_restarted && observed_prefix > 0 {
+        &prompt[observed_prefix.min(prompt.len())..]
+    } else {
+        prompt
+    }
+}
+
 /// Packs accepted tree node indices into 4-bit nibbles (up to 16 slots across `frame[12]` and `frame[15]`).
 fn pack_pending_path(nodes: &[usize], start_slot: usize) -> u64 {
     let total = start_slot.checked_add(nodes.len()).expect("Pending::path slot count overflow");
@@ -4277,5 +4366,35 @@ mod tests {
         // Greedy mid-tree <think> with child -> bucket 1; if truncated so <think> is leaf -> bucket 0.
         assert_eq!(lanes_pass_cost_idx(Some(relax), [(false, false, &[1u32, THINK_O, 2][..])]), 1);
         assert_eq!(lanes_pass_cost_idx(Some(relax), [(false, false, &[1u32, THINK_O][..])]), 0);
+    }
+
+    #[test]
+    fn shortlist_observe_slice_skips_cached_only_when_not_restarted() {
+        use super::{shortlist_observe_slice, shortlist_observed_prefix, should_enable_admit_pause};
+        let prompt = [10u32, 20, 30, 40, 50];
+        // Warm hit without shortlist reset: observe only the uncached tail.
+        assert_eq!(shortlist_observe_slice(&prompt, 3, false), &[40, 50]);
+        // Exact cache hit without shortlist reset: empty slice.
+        assert_eq!(shortlist_observe_slice(&prompt, 5, false), &[] as &[u32]);
+        // Out-of-bounds observed_prefix clamps cleanly.
+        assert_eq!(shortlist_observe_slice(&prompt, 99, false), &[] as &[u32]);
+        // Cold prompt (observed_prefix == 0): observe full prompt.
+        assert_eq!(shortlist_observe_slice(&prompt, 0, false), &prompt);
+        // After shortlist restart (`alone == true`): MUST observe full prompt even when cached > 0.
+        assert_eq!(shortlist_observe_slice(&prompt, 3, true), &prompt);
+        assert_eq!(shortlist_observe_slice(&prompt, 5, true), &prompt);
+
+        // Epoch / observed-len gating:
+        assert_eq!(shortlist_observed_prefix(128, 2, 128, 2), 128);
+        assert_eq!(shortlist_observed_prefix(128, 2, 64, 2), 64);
+        assert_eq!(shortlist_observed_prefix(128, 0, 0, 2), 0); // yielded checkpoint never observed
+        assert_eq!(shortlist_observed_prefix(128, 1, 128, 2), 0); // wiped by restart_shortlist
+
+        // `should_enable_admit_pause` preserves `can_small_verify` (`<= batch_m`) even if `chunk_cap < batch_m`:
+        assert!(!should_enable_admit_pause(8, 8));
+        assert!(!should_enable_admit_pause(12, 16));
+        assert!(!should_enable_admit_pause(15, 8));
+        assert!(should_enable_admit_pause(16, 8));
+        assert!(should_enable_admit_pause(17, 16));
     }
 }
