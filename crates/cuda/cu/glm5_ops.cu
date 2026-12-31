@@ -455,6 +455,28 @@ struct Glm5ArgmaxBatchArgs {
 };
 static_assert(sizeof(Glm5ArgmaxBatchArgs) == 40, "Glm5ArgmaxBatchArgs layout");
 
+struct Glm5MoeSortArgs {
+    const int32_t* topk_idx;
+    int32_t* dst2src;
+    int32_t* expert_offsets;
+    int32_t num_tokens;
+    int32_t top_k;
+    int32_t n_experts;
+    int32_t _pad;
+};
+static_assert(sizeof(Glm5MoeSortArgs) == 40, "Glm5MoeSortArgs layout");
+
+struct Glm5MoeReduceArgs {
+    const float* partials;   // [num_tokens * top_k, dim]
+    const bf16_t* shared;    // [num_tokens, dim]
+    bf16_t* out;             // [num_tokens, dim]
+    int32_t num_tokens;
+    int32_t top_k;
+    int32_t dim;
+    int32_t _pad;
+};
+static_assert(sizeof(Glm5MoeReduceArgs) == 40, "Glm5MoeReduceArgs layout");
+
 // ============================================================================
 // Device helpers
 // ============================================================================
@@ -2282,4 +2304,67 @@ extern "C" __global__ void glm5_argmax_batch_f32(Glm5ArgmaxBatchArgs a) {
         a.out_vals[row] = s_val[0];
         a.out_idxs[row] = s_idx[0] + a.vocab_start;
     }
+}
+
+extern "C" __global__ void glm5_moe_sort_offsets(Glm5MoeSortArgs a) {
+    // Grid: 1, Block: 256
+    __shared__ int s_cnt[512];
+    __shared__ int s_off[512];
+    int tid = threadIdx.x;
+    int n_exp = a.n_experts;
+    int total_pairs = a.num_tokens * a.top_k;
+
+    for (int e = tid; e < n_exp; e += blockDim.x) s_cnt[e] = 0;
+    __syncthreads();
+
+    for (int p = tid; p < total_pairs; p += blockDim.x) {
+        int e = a.topk_idx[p];
+        if (e >= 0 && e < n_exp) atomicAdd(&s_cnt[e], 1);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int run = 0;
+        int n_act = 0;
+        for (int e = 0; e < n_exp; ++e) {
+            a.expert_offsets[e] = run;
+            s_off[e] = run;
+            int c = s_cnt[e];
+            if (c > 0 && a.num_tokens > 1 && a.num_tokens <= 8) {
+                a.expert_offsets[n_exp + 2 + n_act] = e;
+                n_act += 1;
+            }
+            run += c;
+        }
+        a.expert_offsets[n_exp] = run;
+        if (a.num_tokens == 1) {
+            for (int k = 0; k < a.top_k; ++k) {
+                a.expert_offsets[n_exp + 1 + k] = a.topk_idx[k];
+            }
+        } else if (a.num_tokens <= 8) {
+            a.expert_offsets[n_exp + 1] = n_act;
+        }
+    }
+    __syncthreads();
+
+    for (int p = tid; p < total_pairs; p += blockDim.x) {
+        int e = a.topk_idx[p];
+        if (e >= 0 && e < n_exp) {
+            int dst = atomicAdd(&s_off[e], 1);
+            a.dst2src[dst] = p;
+        }
+    }
+}
+
+extern "C" __global__ void glm5_moe_reduce_partials_add(Glm5MoeReduceArgs a) {
+    // Grid: (num_tokens, ceil(dim / 256), 1), Block: 256
+    int tok = blockIdx.x;
+    int col = blockIdx.y * 256 + threadIdx.x;
+    if (tok >= a.num_tokens || col >= a.dim) return;
+    float sum = bf16_to_f32(a.shared[(size_t)tok * a.dim + col]);
+    const float* pbase = a.partials + (size_t)tok * a.top_k * a.dim + col;
+    for (int k = 0; k < a.top_k; ++k) {
+        sum += pbase[(size_t)k * a.dim];
+    }
+    a.out[(size_t)tok * a.dim + col] = f32_to_bf16(sum);
 }

@@ -1,7 +1,7 @@
 //! Streaming shard-by-shard HF safetensors loader for GLM-5.3-Flash (`glm5_next`) on CUDA `TP=1|2`.
 
 use crate::glm5_config::{Glm5Config, Glm5LayerKind, Glm5MlpKind};
-use crate::qsc_cuda::QscLinear;
+use crate::qsc_cuda::{QscLinear, QscMoeExperts};
 use crate::runtime::{Context as CudaContext, DeviceBuffer, Kernels, Sm, Stream};
 use crate::safetensors::{Dtype, Safetensors};
 use anyhow::{bail, ensure, Context, Result};
@@ -89,9 +89,10 @@ pub struct Glm5MoEGpu {
     pub inter_local: usize,
     pub router_w: QscLinear,               // [n_experts, hidden] bf16
     pub router_bias: DeviceBuffer,         // [n_experts] f32
-    pub gate_codes: DeviceBuffer,          // [E, inter_local, hidden/2] u8 or [E, inter_local, hidden] bf16
-    pub gate_params: Option<DeviceBuffer>, // [E, inter_local, hidden/16] fp8_e4m3
-    pub gate_scales: DeviceBuffer,         // [E] f32
+    pub qsc_moe: Option<QscMoeExperts>,    // packed Qsc NVFP4 routed experts (uses Blackwell sm_120a Tensor-Core / LPT / M1 kernels)
+    pub gate_codes: DeviceBuffer,          // BF16 fallback [E, inter_local, hidden] bf16
+    pub gate_params: Option<DeviceBuffer>,
+    pub gate_scales: DeviceBuffer,
     pub up_codes: DeviceBuffer,
     pub up_params: Option<DeviceBuffer>,
     pub up_scales: DeviceBuffer,
@@ -338,6 +339,51 @@ fn load_hc(
         base: upload_raw(ctx, bytemuck::cast_slice(&base_f32), vram)?,
         scale: upload_raw(ctx, bytemuck::cast_slice(&scale_f32), vram)?,
     })
+}
+
+fn slice_modelopt_nvfp4_qsc(
+    st: &Safetensors,
+    prefix: &str,
+    row0: usize,
+    nrows: usize,
+    col0: usize,
+    ncols: usize,
+) -> Result<(Vec<u8>, Vec<u8>, f32)> {
+    ensure!((col0 & 63) == 0 && (ncols & 63) == 0, "{prefix}: Qsc NVFP4 col slice must be 64-aligned");
+    let scale_2 = read_validated_scale_2(st, prefix)?;
+    let wname = format!("{prefix}.weight");
+    let sname = format!("{prefix}.weight_scale");
+    let (wv, w_raw) = st.raw(&wname)?;
+    let (sv, s_raw) = st.raw(&sname)?;
+    ensure!(wv.dtype == Dtype::U8, "{wname}: expected U8");
+    ensure!(sv.dtype == Dtype::F8E4M3, "{sname}: expected F8E4M3");
+    let total_cols = wv.shape[1] * 2;
+    let w_row_len = total_cols / 2;
+    let s_row_len = total_cols / 16;
+    let blocks_per_row = ncols / 64;
+    let n_blocks = nrows * blocks_per_row;
+    let mut codes = vec![0u8; n_blocks * 32];
+    let mut params = vec![0u8; n_blocks * 4];
+    for r in 0..nrows {
+        let sr = row0 + r;
+        let w_row = &w_raw[sr * w_row_len..(sr + 1) * w_row_len];
+        let s_row = &s_raw[sr * s_row_len..(sr + 1) * s_row_len];
+        for g_out in 0..(ncols / 16) {
+            let g_src = (col0 / 16) + g_out;
+            let b = r * blocks_per_row + (g_out / 4);
+            let gg = g_out % 4;
+            params[b * 4 + gg] = s_row[g_src] & 0x7F;
+            let pg = &w_row[g_src * 8..g_src * 8 + 8];
+            let dst = &mut codes[b * 32 + gg * 8..b * 32 + gg * 8 + 8];
+            for j in 0..8 {
+                let sh = (j & 1) * 4;
+                let e_lo = (pg[j / 2] >> sh) & 0x0F;
+                let e_hi = (pg[4 + j / 2] >> sh) & 0x0F;
+                dst[j] = e_lo | (e_hi << 4);
+            }
+        }
+    }
+    Ok((codes, params, scale_2))
 }
 
 fn slice_modelopt_nvfp4_raw(
@@ -627,7 +673,83 @@ impl Glm5Weights {
                     let e0_gate_scale = format!("{lp}.mlp.experts.0.gate_proj.weight_scale");
                     let is_nvfp4 = st.has(&e0_gate_scale);
 
-                    if is_nvfp4 {
+                    if is_nvfp4 && (d & 63) == 0 && (inter_loc & 63) == 0 {
+                        let g_c_stride = inter_loc * (d / 2);
+                        let g_p_stride = inter_loc * (d / 16);
+                        let d_c_stride = d * (inter_loc / 2);
+                        let d_p_stride = d * (inter_loc / 16);
+
+                        let w13_codes = DeviceBuffer::alloc(ctx, n_exp * 2 * g_c_stride)?;
+                        let w13_params = DeviceBuffer::alloc(ctx, n_exp * 2 * g_p_stride)?;
+                        let w2_codes = DeviceBuffer::alloc(ctx, n_exp * d_c_stride)?;
+                        let w2_params = DeviceBuffer::alloc(ctx, n_exp * d_p_stride)?;
+                        vram += w13_codes.len() + w13_params.len() + w2_codes.len() + w2_params.len();
+
+                        let mut w13_scales = vec![1.0f32; 2 * n_exp];
+                        let mut d_scales = vec![1.0f32; n_exp];
+
+                        for e in 0..n_exp {
+                            let ep = format!("{lp}.mlp.experts.{e}");
+                            let (gc, gp, gs) = slice_modelopt_nvfp4_qsc(&st, &format!("{ep}.gate_proj"), i0, inter_loc, 0, d)?;
+                            w13_codes.write((2 * e) * g_c_stride, &gc)?;
+                            w13_params.write((2 * e) * g_p_stride, &gp)?;
+                            w13_scales[e] = gs;
+
+                            let (uc, up, us) = slice_modelopt_nvfp4_qsc(&st, &format!("{ep}.up_proj"), i0, inter_loc, 0, d)?;
+                            w13_codes.write((2 * e + 1) * g_c_stride, &uc)?;
+                            w13_params.write((2 * e + 1) * g_p_stride, &up)?;
+                            w13_scales[n_exp + e] = us;
+
+                            let (dc, dp, ds) = slice_modelopt_nvfp4_qsc(&st, &format!("{ep}.down_proj"), 0, d, i0, inter_loc)?;
+                            w2_codes.write(e * d_c_stride, &dc)?;
+                            w2_params.write(e * d_p_stride, &dp)?;
+                            d_scales[e] = ds;
+                        }
+
+                        let w13_exp_scale = upload_raw(ctx, bytemuck::cast_slice(&w13_scales), &mut vram)?;
+                        let w2_exp_scale = upload_raw(ctx, bytemuck::cast_slice(&d_scales), &mut vram)?;
+                        let nvfp4_fmt = sidecar::canonical_id(Canonical::Nvfp4) as i32;
+                        let qsc_moe = QscMoeExperts {
+                            w13_codes,
+                            w13_params: Some(w13_params),
+                            w13_exp_scale: Some(w13_exp_scale),
+                            w13_canonical: Canonical::Nvfp4,
+                            w13_fmt: nvfp4_fmt,
+                            w3_codes: None,
+                            w3_params: None,
+                            w3_canonical: None,
+                            w3_fmt: 0,
+                            w2_codes,
+                            w2_params: Some(w2_params),
+                            w2_exp_scale: Some(w2_exp_scale),
+                            w2_canonical: Canonical::Nvfp4,
+                            w2_fmt: nvfp4_fmt,
+                            n_experts: n_exp,
+                            inter: inter_loc,
+                            hidden: d,
+                        };
+
+                        Glm5FfnGpu::MoE(Glm5MoEGpu {
+                            is_nvfp4: true,
+                            n_experts: n_exp,
+                            inter_local: inter_loc,
+                            router_w,
+                            router_bias,
+                            qsc_moe: Some(qsc_moe),
+                            gate_codes: DeviceBuffer::alloc(ctx, 4)?,
+                            gate_params: None,
+                            gate_scales: DeviceBuffer::alloc(ctx, 4)?,
+                            up_codes: DeviceBuffer::alloc(ctx, 4)?,
+                            up_params: None,
+                            up_scales: DeviceBuffer::alloc(ctx, 4)?,
+                            down_codes: DeviceBuffer::alloc(ctx, 4)?,
+                            down_params: None,
+                            down_scales: DeviceBuffer::alloc(ctx, 4)?,
+                            shared_gate,
+                            shared_up,
+                            shared_down,
+                        })
+                    } else if is_nvfp4 {
                         let g_c_stride = inter_loc * (d / 2);
                         let g_p_stride = inter_loc * (d / 16);
                         let d_c_stride = d * (inter_loc / 2);
@@ -678,6 +800,7 @@ impl Glm5Weights {
                             inter_local: inter_loc,
                             router_w,
                             router_bias,
+                            qsc_moe: None,
                             gate_codes,
                             gate_params: Some(gate_params),
                             gate_scales,
@@ -741,6 +864,7 @@ impl Glm5Weights {
                             inter_local: inter_loc,
                             router_w,
                             router_bias,
+                            qsc_moe: None,
                             gate_codes,
                             gate_params: None,
                             gate_scales,

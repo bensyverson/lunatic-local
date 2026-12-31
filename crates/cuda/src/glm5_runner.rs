@@ -9,7 +9,7 @@ use crate::glm5_config::{Glm5Config, Glm5LayerKind};
 use crate::glm5_weights::{Glm5FfnGpu, Glm5MixerGpu, Glm5TpShard, Glm5Weights};
 use crate::host::inkling_sample_seed;
 use crate::params::*;
-use crate::qsc_cuda::QscLinear;
+use crate::qsc_cuda::{QscLinear, QscMoeScratch};
 use crate::qwen4_config::DFlash2Config;
 use crate::qwen4_dflash2::Qwen4DFlash2;
 use crate::rdma_proxy::RdmaMailbox;
@@ -194,6 +194,7 @@ struct Glm5Workspace {
     moe_tile_cnt: DeviceBuffer,
     moe_num_tiles: DeviceBuffer,
     moe_acc_f32: DeviceBuffer,
+    qsc_moe: QscMoeScratch,
     // Device scalars for CUDA graph
     d_tok_in: DeviceBuffer,     // [chunk] i32
     d_pos: DeviceBuffer,        // [1] i32
@@ -349,6 +350,14 @@ impl Glm5Runner {
             moe_tile_cnt: DeviceBuffer::alloc(&ctx, max_moe_tiles * 4)?,
             moe_num_tiles: alloc_zero(&ctx, 4)?,
             moe_acc_f32: DeviceBuffer::alloc(&ctx, eff_chunk * d * 4)?,
+            qsc_moe: QscMoeScratch::allocate(
+                &ctx,
+                eff_chunk,
+                cfg.n_routed_experts,
+                cfg.num_experts_per_tok,
+                moe_inter_loc,
+                d,
+            )?,
             d_tok_in: DeviceBuffer::alloc(&ctx, eff_chunk * 4)?,
             d_pos: alloc_zero(&ctx, 4)?,
             d_argmax_val: DeviceBuffer::alloc(&ctx, 8 * 4)?,
@@ -1192,7 +1201,66 @@ impl Glm5Runner {
 
                     // Routed experts gate+up+clamped SwiGLU -> down+weighted sum+shared add
                     let tgu = mark();
-                    if m > 1 && moe.is_nvfp4 {
+                    if let Some(ref qmoe) = moe.qsc_moe {
+                        let mut sa = Glm5MoeSortArgs {
+                            topk_idx: self.ws.moe_tidx.ptr(),
+                            dst2src: self.ws.qsc_moe.dst2src.ptr(),
+                            expert_offsets: self.ws.qsc_moe.offsets.ptr(),
+                            num_tokens: m as i32,
+                            top_k: self.cfg.num_experts_per_tok as i32,
+                            n_experts: moe.n_experts as i32,
+                            _pad: 0,
+                        };
+                        unsafe {
+                            self.kernels.launch(
+                                "glm5_moe_sort_offsets",
+                                &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream),
+                                &mut sa,
+                            )?;
+                        }
+                        let act_kind = if m == 1 {
+                            2 | 0x100
+                        } else if m <= 8 {
+                            2 | 0x200
+                        } else {
+                            2
+                        };
+                        qmoe.launch(
+                            &self.kernels,
+                            &self.stream,
+                            self.ws.normed.ptr(),
+                            self.ws.x_q8.ptr(),
+                            self.ws.x_ds.ptr(),
+                            self.ws.qsc_moe.dst2src.ptr(),
+                            self.ws.qsc_moe.offsets.ptr(),
+                            self.ws.moe_tw.ptr(),
+                            self.ws.qsc_moe.mid_q8.ptr(),
+                            self.ws.qsc_moe.mid_ds.ptr(),
+                            self.ws.qsc_moe.partials.ptr(),
+                            m,
+                            self.cfg.num_experts_per_tok,
+                            act_kind,
+                            self.cfg.swiglu_limit,
+                            self.cfg.swiglu_limit,
+                        )?;
+                        let mut rda = Glm5MoeReduceArgs {
+                            partials: self.ws.qsc_moe.partials.ptr(),
+                            shared: self.ws.moe_shared_out.ptr(),
+                            out: self.ws.sub_out.ptr(),
+                            num_tokens: m as i32,
+                            top_k: self.cfg.num_experts_per_tok as i32,
+                            dim: d as i32,
+                            _pad: 0,
+                        };
+                        unsafe {
+                            self.kernels.launch(
+                                "glm5_moe_reduce_partials_add",
+                                &LaunchConfig::new([m as u32, (d as u32).div_ceil(256), 1], [256, 1, 1], &self.stream),
+                                &mut rda,
+                            )?;
+                        }
+                        if prof { let _ = self.stream.synchronize(); t_moe_gu += tgu.elapsed().as_secs_f64(); }
+                    } else if m > 1 && moe.is_nvfp4 {
                         let total_pairs = m * self.cfg.num_experts_per_tok;
                         let max_tiles = moe.n_experts + total_pairs.div_ceil(8);
                         let mut ta = Glm5MoeTileArgs {

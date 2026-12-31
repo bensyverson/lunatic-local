@@ -4077,6 +4077,32 @@ pub struct Glm5ArgmaxBatchArgs {
 }
 const _: () = assert!(std::mem::size_of::<Glm5ArgmaxBatchArgs>() == 40);
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5MoeSortArgs {
+    pub topk_idx: DPtr,
+    pub dst2src: DPtr,
+    pub expert_offsets: DPtr,
+    pub num_tokens: i32,
+    pub top_k: i32,
+    pub n_experts: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5MoeSortArgs>() == 40);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glm5MoeReduceArgs {
+    pub partials: DPtr,
+    pub shared: DPtr,
+    pub out: DPtr,
+    pub num_tokens: i32,
+    pub top_k: i32,
+    pub dim: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<Glm5MoeReduceArgs>() == 40);
+
 impl_kargs!(
     Glm5EmbedArgs,
     Glm5NormArgs,
@@ -4097,6 +4123,8 @@ impl_kargs!(
     Glm5KdaRecurSnapArgs,
     Glm5KpoolSnapArgs,
     Glm5ArgmaxBatchArgs,
+    Glm5MoeSortArgs,
+    Glm5MoeReduceArgs,
     Glm5MhcPrepArgs,
     Glm5MhcCombineArgs,
     Glm5MhcHeadArgs,
