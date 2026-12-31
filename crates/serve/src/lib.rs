@@ -13,6 +13,7 @@ pub mod dory2_chat;
 pub mod glimmer_chat;
 pub mod http;
 pub mod inkling_chat;
+pub mod interleave;
 #[cfg(all(feature = "vulkan", target_os = "macos"))]
 mod lanes;
 mod logprobs;
@@ -6637,6 +6638,187 @@ fn pop_metal_glimmer_admit(
     q.remove(pick)
 }
 
+/// Minimum remaining output tokens required before a solo `c = 1` Metal Glimmer request steps
+/// aside into multi-slot batching (mirroring Qwen4 `lanes::WORTH_MOVING`).
+#[cfg(any(test, all(feature = "vulkan", target_os = "macos")))]
+const GLIMMER_STEP_ASIDE_MIN_LEFT: usize = 16;
+/// Minimum context headroom below `slot_ctx_cap` required to step aside into multi-slot batching
+/// (avoids stepping aside only to hand right back to `c = 1`).
+#[cfg(any(test, all(feature = "vulkan", target_os = "macos")))]
+const GLIMMER_STEP_ASIDE_CAP_HEADROOM: usize = 16;
+
+/// Whether a solo batch-eligible Metal Glimmer request decoding on `c = 1` should step aside so it
+/// and a newly arrived batch-eligible peer can immediately enter multi-slot batching together.
+#[cfg(any(test, all(feature = "vulkan", target_os = "macos")))]
+fn metal_glimmer_single_steps_aside(
+    item: &QueuedGenReq,
+    written: usize,
+    slot_ctx_cap: usize,
+    q: &std::collections::VecDeque<QueuedGenReq>,
+) -> bool {
+    if metal_glimmer_needs_c1(item, slot_ctx_cap) {
+        return false;
+    }
+    if item.max_new.saturating_sub(written) < GLIMMER_STEP_ASIDE_MIN_LEFT {
+        return false;
+    }
+    if item.ids.len().saturating_add(written).saturating_add(GLIMMER_STEP_ASIDE_CAP_HEADROOM) > slot_ctx_cap {
+        return false;
+    }
+    let mut has_eligible_peer = false;
+    for r in q.iter() {
+        if r.tx.is_closed() || r.cancel.load(std::sync::atomic::Ordering::Acquire) {
+            continue;
+        }
+        if metal_glimmer_needs_c1(r, slot_ctx_cap) {
+            if r.slice.is_some() || r.mm.is_some() {
+                return false;
+            }
+        } else {
+            has_eligible_peer = true;
+        }
+    }
+    has_eligible_peer
+}
+
+#[cfg(any(test, all(feature = "vulkan", target_os = "macos")))]
+struct MetalGlimmerPrefillItem {
+    slot: usize,
+    order: u64,
+    overtaken_ms: f64,
+    req: QueuedGenReq,
+    seg: slice::Segment,
+    #[cfg_attr(not(all(feature = "vulkan", target_os = "macos")), allow(dead_code))]
+    sample: Option<(model::sample::SampleCfg, model::sample::Rng)>,
+    #[cfg(all(feature = "vulkan", target_os = "macos"))]
+    state: model::glimmer::GlimmerPrefillSlot,
+    #[cfg(not(all(feature = "vulkan", target_os = "macos")))]
+    offset: usize,
+    #[cfg(not(all(feature = "vulkan", target_os = "macos")))]
+    oldest: usize,
+}
+
+#[cfg(any(test, all(feature = "vulkan", target_os = "macos")))]
+impl MetalGlimmerPrefillItem {
+    #[cfg(test)]
+    fn new_for_test(
+        slot: usize,
+        order: u64,
+        offset: usize,
+        oldest: usize,
+        req: QueuedGenReq,
+    ) -> Self {
+        #[cfg(all(feature = "vulkan", target_os = "macos"))]
+        let prompt_len = req.ids.len();
+        let seg = slice::Segment {
+            toks: Vec::new(),
+            cached: offset,
+            started: std::time::Instant::now(),
+            first_ms: None,
+        };
+        Self {
+            slot,
+            order,
+            overtaken_ms: 0.0,
+            req,
+            seg,
+            sample: None,
+            #[cfg(all(feature = "vulkan", target_os = "macos"))]
+            state: model::glimmer::GlimmerPrefillSlot {
+                slot,
+                prompt_len,
+                cached_hit: offset,
+                offset,
+                oldest,
+                bank_hint: None,
+            },
+            #[cfg(not(all(feature = "vulkan", target_os = "macos")))]
+            offset,
+            #[cfg(not(all(feature = "vulkan", target_os = "macos")))]
+            oldest,
+        }
+    }
+
+    fn current_offset(&self) -> usize {
+        #[cfg(all(feature = "vulkan", target_os = "macos"))]
+        {
+            self.state.offset
+        }
+        #[cfg(not(all(feature = "vulkan", target_os = "macos")))]
+        {
+            self.offset
+        }
+    }
+
+    fn current_oldest(&self) -> usize {
+        #[cfg(all(feature = "vulkan", target_os = "macos"))]
+        {
+            self.state.oldest
+        }
+        #[cfg(not(all(feature = "vulkan", target_os = "macos")))]
+        {
+            self.oldest
+        }
+    }
+
+    fn remaining_rows(&self) -> usize {
+        self.req.ids.len().saturating_sub(self.current_offset())
+    }
+
+    fn lane_view(&self) -> crate::interleave::PrefillLaneView {
+        crate::interleave::PrefillLaneView {
+            order: self.order,
+            remaining_rows: self.remaining_rows(),
+            overtaken_ms: self.overtaken_ms,
+        }
+    }
+}
+
+/// Remove any cancelled/disconnected mid-prefill requests, immediately returning their slots to
+/// `free_slots` and returning `(slot, committed_prefix_tokens, oldest)` for optional bank sync.
+#[cfg(any(test, all(feature = "vulkan", target_os = "macos")))]
+fn prune_cancelled_glimmer_prefills(
+    prefilling: &mut Vec<MetalGlimmerPrefillItem>,
+    free_slots: &mut Vec<usize>,
+) -> Vec<(usize, Vec<u32>, usize)> {
+    let mut cancelled = Vec::new();
+    let mut live = Vec::with_capacity(prefilling.len());
+    for pf in std::mem::take(prefilling) {
+        if pf.req.tx.is_closed() || pf.req.cancel.load(std::sync::atomic::Ordering::Acquire) {
+            let off = pf.current_offset().min(pf.req.ids.len());
+            let oldest = pf.current_oldest();
+            let committed = pf.req.ids[..off].to_vec();
+            pf.req.log_done(&pf.seg);
+            free_slots.push(pf.slot);
+            cancelled.push((pf.slot, committed, oldest));
+        } else {
+            live.push(pf);
+        }
+    }
+    *prefilling = live;
+    cancelled
+}
+
+/// Reorder pending Metal Glimmer prefills in place using `interleave`'s shortest-remaining-first +
+/// anti-starvation overtake policy.
+#[cfg(any(test, all(feature = "vulkan", target_os = "macos")))]
+fn order_glimmer_prefills(
+    prefilling: &mut Vec<MetalGlimmerPrefillItem>,
+    interleave: &crate::interleave::InterleaveState,
+    chunk_rows: usize,
+) {
+    if prefilling.len() <= 1 {
+        return;
+    }
+    let views: Vec<_> = prefilling.iter().map(MetalGlimmerPrefillItem::lane_view).collect();
+    let order = interleave.order_prefill_lanes(&views, chunk_rows);
+    let mut slots: Vec<Option<MetalGlimmerPrefillItem>> =
+        std::mem::take(prefilling).into_iter().map(Some).collect();
+    for idx in order {
+        prefilling.push(slots[idx].take().expect("valid permutation index"));
+    }
+}
+
 #[cfg(any(test, all(feature = "vulkan", target_os = "macos")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GlimmerSlotStep {
@@ -6647,10 +6829,14 @@ enum GlimmerSlotStep {
 
 #[cfg(any(test, all(feature = "vulkan", target_os = "macos")))]
 struct MetalGlimmerSlot {
+    #[cfg_attr(not(all(feature = "vulkan", target_os = "macos")), allow(dead_code))]
     slot: usize,
     cur_tok: u32,
     pos: usize,
     emitted: usize,
+    kv_tokens: Vec<u32>,
+    kv_oldest: usize,
+    #[cfg_attr(not(all(feature = "vulkan", target_os = "macos")), allow(dead_code))]
     sample: Option<(model::sample::SampleCfg, model::sample::Rng)>,
     req: QueuedGenReq,
     seg: slice::Segment,
@@ -6658,6 +6844,30 @@ struct MetalGlimmerSlot {
 
 #[cfg(any(test, all(feature = "vulkan", target_os = "macos")))]
 impl MetalGlimmerSlot {
+    fn new_after_prefill(
+        slot: usize,
+        tok0: u32,
+        pos: usize,
+        kv_oldest: usize,
+        #[cfg_attr(not(all(feature = "vulkan", target_os = "macos")), allow(dead_code))]
+    sample: Option<(model::sample::SampleCfg, model::sample::Rng)>,
+        req: QueuedGenReq,
+        seg: slice::Segment,
+    ) -> Self {
+        let kv_tokens = req.ids.clone();
+        Self {
+            slot,
+            cur_tok: tok0,
+            pos,
+            emitted: 1,
+            kv_tokens,
+            kv_oldest,
+            sample,
+            req,
+            seg,
+        }
+    }
+
     fn accept_token(&mut self, tok: u32, slot_ctx_cap: usize, full_ctx: usize) -> GlimmerSlotStep {
         self.pos += 1;
         if self.req.stops.contains(&tok) {
@@ -6680,6 +6890,60 @@ impl MetalGlimmerSlot {
         } else {
             GlimmerSlotStep::Continue
         }
+    }
+
+    /// Record a plain 1-token batched decode step (`step_batched_slots`): `self.cur_tok` was
+    /// written into KV at `self.pos`, producing `next_tok`.
+    #[cfg(all(feature = "vulkan", target_os = "macos"))]
+    fn record_plain_step(
+        &mut self,
+        next_tok: u32,
+        swa_ring: usize,
+        slot_ctx_cap: usize,
+        full_ctx: usize,
+    ) -> GlimmerSlotStep {
+        let start = self.pos;
+        self.kv_tokens.push(self.cur_tok);
+        self.kv_oldest = self.kv_oldest.max((start + 1).saturating_sub(swa_ring));
+        self.accept_token(next_tok, slot_ctx_cap, full_ctx)
+    }
+
+    /// Record a batched DFlash-2 tree verify step (`step_batched_spec_slots_with_samples`):
+    /// the verify kernel wrote up to `start + tree_size` rows in SWA and compacted the accepted
+    /// path (`[prev_cur, toks[0], ..., toks[len - 2]]`) into `start .. start + toks.len()`.
+    fn record_spec_step(
+        &mut self,
+        toks: Vec<u32>,
+        tree_size: usize,
+        swa_ring: usize,
+        slot_ctx_cap: usize,
+        full_ctx: usize,
+    ) -> GlimmerSlotStep {
+        let start = self.pos;
+        self.kv_oldest = self.kv_oldest.max((start + tree_size).saturating_sub(swa_ring));
+        // `self.cur_tok` (emitted on the previous step) was committed at `start + 0`.
+        self.kv_tokens.push(self.cur_tok);
+
+        let n_toks = toks.len();
+        let mut outcome = GlimmerSlotStep::Continue;
+        for (ti, tok) in toks.into_iter().enumerate() {
+            if self.req.cancel.load(std::sync::atomic::Ordering::Acquire) {
+                outcome = GlimmerSlotStep::Done;
+                break;
+            }
+            let prev_emitted = self.emitted;
+            outcome = self.accept_token(tok, slot_ctx_cap, full_ctx);
+            let was_sent = self.emitted > prev_emitted;
+            // Every accepted token before the final produced token (`ti + 1 < n_toks`) was also
+            // compacted into KV at `start + 1 + ti`.
+            if was_sent && ti + 1 < n_toks {
+                self.kv_tokens.push(tok);
+            }
+            if outcome != GlimmerSlotStep::Continue {
+                break;
+            }
+        }
+        outcome
     }
 
     /// Convert a slot that reached `slot_ctx_cap` before `max_new` into a continuation request
@@ -7389,8 +7653,13 @@ pub fn drain_generation_queue(
             let ctx = eng.max_model_len as usize;
             // Lanes: step aside as soon as another request can run beside this one.
             let may_join = use_lanes && !item.alone && item.scores.is_none();
+            #[cfg(all(feature = "vulkan", target_os = "macos"))]
+            let glimmer_may_join =
+                glimmer_batch_cap.is_some_and(|cap| !metal_glimmer_needs_c1(&item, cap));
             let mut seg = slice::Segment::start();
             let mut stepped_aside = false;
+            #[cfg(all(feature = "vulkan", target_os = "macos"))]
+            let mut glimmer_stepped_aside = false;
             let first_seg_cached_out = if item.slice.is_none() {
                 item.cached_out.as_deref()
             } else {
@@ -7426,6 +7695,19 @@ pub fn drain_generation_queue(
                             stepped_aside = true;
                         }
                         stepped_aside |= may_join && lanes::single_steps_aside(&item, n, ctx, queue);
+                        if !stepped_aside && glimmer_may_join {
+                            if let Some(cap) = glimmer_batch_cap {
+                                if metal_glimmer_single_steps_aside(
+                                    &item,
+                                    n,
+                                    cap,
+                                    &queue.lock().unwrap(),
+                                ) {
+                                    stepped_aside = true;
+                                    glimmer_stepped_aside = true;
+                                }
+                            }
+                        }
                     }
                     !stepped_aside
                 },
@@ -7449,6 +7731,15 @@ pub fn drain_generation_queue(
                 if from_mem_alone {
                     item.step_aside(&seg, false);
                     lanes.return_mem_alone(item);
+                    continue;
+                }
+                #[cfg(all(feature = "vulkan", target_os = "macos"))]
+                if glimmer_stepped_aside {
+                    if item.slice.is_none() {
+                        publish_cached_out(item.cached_out.as_deref(), seg.cached);
+                    }
+                    item.step_aside(&seg, false);
+                    queue.lock().unwrap().push_front(item);
                     continue;
                 }
                 if use_lanes {
@@ -7497,14 +7788,55 @@ pub fn drain_generation_queue(
         if let Backend::Vulkan { gpu, graph: ModelGraph::Glimmer(gl), .. } = &mut eng.backend {
             if gl.num_slots() > 1 {
                 let slot_ctx_cap = gl.slot_ctx_cap();
+                let swa_ring = gl.swa_ring_len();
+                let max_wave_rows = gl.max_prefill_wave_rows();
                 let mut free_slots: Vec<usize> = (0..max_slots).rev().collect();
+                let mut prefilling: Vec<MetalGlimmerPrefillItem> = Vec::with_capacity(max_slots);
                 let mut active: Vec<MetalGlimmerSlot> = Vec::with_capacity(max_slots);
+                let mut interleave = crate::interleave::InterleaveState::new(
+                    crate::interleave::InterleaveConfig::from_env_glimmer(max_slots),
+                );
+                let mut next_order: u64 = 0;
                 let mut spec_cooldown: usize = 0;
                 let mut spec_low_streak: usize = 0;
                 let mut admitted_while_c1_waiting: usize = 0;
 
                 loop {
-                    let mut to_admit: Vec<(usize, QueuedGenReq)> = Vec::new();
+                    // 1. Prune cancelled/disconnected clients from both active decoders and
+                    //    in-flight prefills between EVERY chunk/decode step.
+                    let mut live_active = Vec::with_capacity(active.len());
+                    for st in active {
+                        if st.req.tx.is_closed()
+                            || st.req.cancel.load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            let _ = gl.sync_slot_to_bank(
+                                gpu,
+                                st.slot,
+                                &st.kv_tokens,
+                                st.kv_oldest,
+                                false,
+                            );
+                            st.req.log_done(&st.seg);
+                            let _ = gl.reset_seq_slot(st.slot);
+                            free_slots.push(st.slot);
+                        } else {
+                            live_active.push(st);
+                        }
+                    }
+                    active = live_active;
+
+                    for (sl, committed, oldest) in
+                        prune_cancelled_glimmer_prefills(&mut prefilling, &mut free_slots)
+                    {
+                        if committed.len() >= 256 {
+                            let _ = gl.sync_slot_to_bank(gpu, sl, &committed, oldest, false);
+                        }
+                        let _ = gl.reset_seq_slot(sl);
+                    }
+
+                    // 2. Admit newly arrived batch-eligible requests into free slots so warm/short
+                    //    turns pack into the very next wave.
+                    let mut newly_admitted: Vec<(usize, QueuedGenReq)> = Vec::new();
                     {
                         let mut q = queue.lock().unwrap();
                         for line in prune_gone_lines(&mut q, unix_ms()) {
@@ -7533,156 +7865,248 @@ pub fn drain_generation_queue(
                                 continue;
                             }
                             let sl = free_slots.pop().unwrap();
-                            to_admit.push((sl, req));
+                            newly_admitted.push((sl, req));
+                        }
+                    }
+                    for (sl, req) in newly_admitted {
+                        let t_admit = std::time::Instant::now();
+                        if let Err(e) = gl.reset_seq_slot(sl) {
+                            let msg = format!("{e:#}");
+                            eprintln!("glimmer reset_seq_slot({sl}) failed: {msg}");
+                            set_gen_error(&req.error_out, &msg);
+                            free_slots.push(sl);
+                            continue;
+                        }
+                        match gl.begin_prefill_slot(gpu, sl, &req.ids) {
+                            Ok(state) => {
+                                if req.slice.is_none() {
+                                    publish_batched_prefix(eng_tok.as_ref(), &req, state.cached_hit);
+                                }
+                                let seg = slice::Segment {
+                                    toks: Vec::new(),
+                                    cached: state.cached_hit,
+                                    started: t_admit,
+                                    first_ms: None,
+                                };
+                                let sample = req
+                                    .sample
+                                    .as_ref()
+                                    .map(|(c, s)| (c.clone(), model::sample::Rng::new(*s)));
+                                next_order += 1;
+                                prefilling.push(MetalGlimmerPrefillItem {
+                                    slot: sl,
+                                    order: next_order,
+                                    overtaken_ms: 0.0,
+                                    req,
+                                    seg,
+                                    sample,
+                                    state,
+                                });
+                            }
+                            Err(e) => {
+                                let msg = format!("{e:#}");
+                                eprintln!("glimmer begin_prefill_slot({sl}) failed: {msg}");
+                                exit_if_device_lost(&e);
+                                set_gen_error(&req.error_out, &msg);
+                                let _ = gl.reset_seq_slot(sl);
+                                free_slots.push(sl);
+                            }
                         }
                     }
 
-                    if !to_admit.is_empty() {
-                        let t_admit = std::time::Instant::now();
-                        let mut ok = true;
-                        for &(sl, _) in &to_admit {
-                            if let Err(e) = gl.reset_seq_slot(sl) {
-                                let msg = format!("{e:#}");
-                                eprintln!("glimmer reset_seq_slot({sl}) failed: {msg}");
-                                for (_, req) in &to_admit {
-                                    set_gen_error(&req.error_out, &msg);
-                                }
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if ok {
-                            let mut admit_rngs: Vec<Option<(model::sample::SampleCfg, model::sample::Rng)>> =
-                                to_admit
+                    if active.is_empty() && prefilling.is_empty() {
+                        break;
+                    }
+
+                    // 3. Decide next work unit via shared Splash-style debt/gap policy.
+                    interleave.clear_debt_if_no_decoders(!active.is_empty());
+                    let Some(work) =
+                        interleave.next_work(!prefilling.is_empty(), !active.is_empty())
+                    else {
+                        break;
+                    };
+
+                    if work == crate::interleave::WorkKind::Prefill {
+                        let contended = !active.is_empty();
+                        let chunk_rows = interleave.prefill_chunk_rows(max_wave_rows, contended);
+                        order_glimmer_prefills(&mut prefilling, &interleave, chunk_rows);
+                        let leader_view = prefilling[0].lane_view();
+                        let leader_is_overdue_long = interleave.is_overdue(leader_view, chunk_rows)
+                            && leader_view.remaining_rows > chunk_rows
+                            && prefilling[1..]
+                                .iter()
+                                .any(|p| p.remaining_rows() < leader_view.remaining_rows);
+                        let offsets_before: Vec<usize> =
+                            prefilling.iter().map(|p| p.state.offset).collect();
+
+                        let t_wave = std::time::Instant::now();
+                        let wave_res = {
+                            let mut pend: Vec<(
+                                &mut model::glimmer::GlimmerPrefillSlot,
+                                &[u32],
+                                Option<(&model::sample::SampleCfg, &mut model::sample::Rng)>,
+                            )> = prefilling
+                                .iter_mut()
+                                .map(|pf| {
+                                    (
+                                        &mut pf.state,
+                                        pf.req.ids.as_slice(),
+                                        pf.sample.as_mut().map(|(c, rng)| (&*c, rng)),
+                                    )
+                                })
+                                .collect();
+                            gl.advance_prefill_wave(gpu, &mut pend, chunk_rows)
+                        };
+                        let wave_ms = t_wave.elapsed().as_secs_f64() * 1e3;
+
+                        match wave_res {
+                            Ok(wave) => {
+                                interleave.record_prefill(wave.rows_processed, wave_ms, contended);
+                                let served_rows: Vec<usize> = prefilling
                                     .iter()
-                                    .map(|(_, r)| r.sample.as_ref().map(|(c, s)| (c.clone(), model::sample::Rng::new(*s))))
+                                    .zip(&offsets_before)
+                                    .map(|(p, &prev)| p.state.offset.saturating_sub(prev))
                                     .collect();
-                            let prefill_res = {
-                                let mut req_views: Vec<(usize, &[u32], Option<(&model::sample::SampleCfg, &mut model::sample::Rng)>)> =
-                                    to_admit
-                                        .iter()
-                                        .zip(admit_rngs.iter_mut())
-                                        .map(|((sl, r), sr)| (*sl, r.ids.as_slice(), sr.as_mut().map(|(c, rng)| (&*c, rng))))
-                                        .collect();
-                                gl.prefill_ragged_slots(gpu, &mut req_views)
-                            };
-                            match prefill_res {
-                                Ok((first_toks, cached_hits)) => {
-                                    if first_toks.len() != to_admit.len() || cached_hits.len() != to_admit.len() {
-                                        let msg = format!(
-                                            "glimmer prefill_ragged_slots returned {} token(s) for {} request(s)",
-                                            first_toks.len(),
-                                            to_admit.len()
-                                        );
-                                        for (sl, req) in &to_admit {
-                                            set_gen_error(&req.error_out, &msg);
-                                            let _ = gl.reset_seq_slot(*sl);
-                                            free_slots.push(*sl);
-                                        }
-                                    } else {
-                                        for (((sl, req), (tok0, hit)), samp_rng) in to_admit
-                                            .into_iter()
-                                            .zip(first_toks.into_iter().zip(cached_hits))
-                                            .zip(admit_rngs)
-                                        {
-                                            publish_batched_prefix(eng_tok.as_ref(), &req, hit);
-                                            let mut seg = slice::Segment {
-                                                toks: Vec::new(),
-                                                cached: hit,
-                                                started: t_admit,
-                                                first_ms: None,
-                                            };
-                                            if req.stops.contains(&tok0) {
-                                                req.log_done(&seg);
-                                                let _ = gl.reset_seq_slot(sl);
-                                                free_slots.push(sl);
-                                            } else if req.tx.send(tok0).is_err() {
+                                let mut views: Vec<_> = prefilling
+                                    .iter()
+                                    .map(MetalGlimmerPrefillItem::lane_view)
+                                    .collect();
+                                interleave.account_overtake(
+                                    &mut views,
+                                    &served_rows,
+                                    wave_ms,
+                                    chunk_rows,
+                                    leader_is_overdue_long,
+                                );
+                                for (pf, v) in prefilling.iter_mut().zip(views) {
+                                    pf.overtaken_ms = v.overtaken_ms;
+                                }
+
+                                if !wave.finished.is_empty() {
+                                    let mut fin_tok: Vec<Option<u32>> =
+                                        vec![None; prefilling.len()];
+                                    for (idx, tok0) in wave.finished {
+                                        fin_tok[idx] = Some(tok0);
+                                    }
+                                    let mut still_prefilling = Vec::with_capacity(prefilling.len());
+                                    for (pf, tok0_opt) in
+                                        std::mem::take(&mut prefilling).into_iter().zip(fin_tok)
+                                    {
+                                        let Some(tok0) = tok0_opt else {
+                                            still_prefilling.push(pf);
+                                            continue;
+                                        };
+                                        let MetalGlimmerPrefillItem {
+                                            slot: sl,
+                                            req,
+                                            mut seg,
+                                            sample,
+                                            state,
+                                            ..
+                                        } = pf;
+                                        // `advance_prefill_wave` already captured `prompt_anchor`
+                                        // and synced prompt KV into `bank_cache`.
+                                        if req.stops.contains(&tok0) {
+                                            req.log_done(&seg);
+                                            let _ = gl.reset_seq_slot(sl);
+                                            free_slots.push(sl);
+                                        } else if req.tx.send(tok0).is_err() {
+                                            req.cancel.store(
+                                                true,
+                                                std::sync::atomic::Ordering::Release,
+                                            );
+                                            req.log_done(&seg);
+                                            let _ = gl.reset_seq_slot(sl);
+                                            free_slots.push(sl);
+                                        } else {
+                                            seg.wrote(tok0);
+                                            if req.max_new <= 1 {
                                                 req.log_done(&seg);
                                                 let _ = gl.reset_seq_slot(sl);
                                                 free_slots.push(sl);
                                             } else {
-                                                seg.wrote(tok0);
-                                                if req.max_new <= 1 {
-                                                    req.log_done(&seg);
-                                                    let _ = gl.reset_seq_slot(sl);
-                                                    free_slots.push(sl);
-                                                } else {
-                                                    let pos = req.ids.len();
-                                                    active.push(MetalGlimmerSlot {
-                                                        slot: sl,
-                                                        cur_tok: tok0,
-                                                        pos,
-                                                        emitted: 1,
-                                                        sample: samp_rng,
-                                                        req,
-                                                        seg,
-                                                    });
-                                                }
+                                                let pos = req.ids.len();
+                                                active.push(MetalGlimmerSlot::new_after_prefill(
+                                                    sl,
+                                                    tok0,
+                                                    pos,
+                                                    state.oldest,
+                                                    sample,
+                                                    req,
+                                                    seg,
+                                                ));
                                             }
                                         }
                                     }
-                                }
-                                Err(e) => {
-                                    let msg = format!("{e:#}");
-                                    eprintln!("glimmer prefill_ragged_slots failed: {msg}");
-                                    exit_if_device_lost(&e);
-                                    for (_, req) in &to_admit {
-                                        set_gen_error(&req.error_out, &msg);
-                                    }
-                                    for (sl, _) in &to_admit {
-                                        let _ = gl.reset_seq_slot(*sl);
-                                        free_slots.push(*sl);
-                                    }
+                                    prefilling = still_prefilling;
                                 }
                             }
-                        } else {
-                            for (sl, _) in &to_admit {
-                                free_slots.push(*sl);
+                            Err(e) => {
+                                let msg = format!("{e:#}");
+                                eprintln!("glimmer advance_prefill_wave failed: {msg}");
+                                exit_if_device_lost(&e);
+                                for pf in prefilling.drain(..) {
+                                    set_gen_error(&pf.req.error_out, &msg);
+                                    let _ = gl.reset_seq_slot(pf.slot);
+                                    free_slots.push(pf.slot);
+                                }
+                                for st in active.drain(..) {
+                                    set_gen_error(&st.req.error_out, &msg);
+                                    let _ = gl.reset_seq_slot(st.slot);
+                                    free_slots.push(st.slot);
+                                }
+                                break;
                             }
                         }
+                        continue;
                     }
 
-                    // Drop any slots cancelled between steps.
-                    let mut live = Vec::with_capacity(active.len());
-                    for st in active {
-                        if st.req.tx.is_closed() || st.req.cancel.load(std::sync::atomic::Ordering::Acquire) {
-                            st.req.log_done(&st.seg);
-                            let _ = gl.reset_seq_slot(st.slot);
-                            free_slots.push(st.slot);
-                        } else {
-                            live.push(st);
-                        }
-                    }
-                    active = live;
-                    if active.is_empty() {
-                        break;
-                    }
-
+                    // Decode step across all active slots.
                     let b_slots: Vec<usize> = active.iter().map(|s| s.slot).collect();
                     let b_toks: Vec<u32> = active.iter().map(|s| s.cur_tok).collect();
                     let b_pos: Vec<usize> = active.iter().map(|s| s.pos).collect();
 
-                    if spec_cooldown == 0 && gl.can_batched_spec_with_samples(&b_slots, &b_pos, active.len()) {
+                    if spec_cooldown == 0
+                        && gl.can_batched_spec_with_samples(&b_slots, &b_pos, active.len())
+                    {
+                        let tree_size = gl.batch_spec_tree_size(b_slots.len());
+                        let t_dec = std::time::Instant::now();
                         let spec_res = {
-                            let mut b_samp: Vec<Option<(&model::sample::SampleCfg, &mut model::sample::Rng)>> = active
+                            let mut b_samp: Vec<
+                                Option<(&model::sample::SampleCfg, &mut model::sample::Rng)>,
+                            > = active
                                 .iter_mut()
                                 .map(|s| s.sample.as_mut().map(|(c, rng)| (&*c, rng)))
                                 .collect();
-                            gl.step_batched_spec_slots_with_samples(gpu, &b_slots, &b_toks, &b_pos, &mut b_samp)
+                            gl.step_batched_spec_slots_with_samples(
+                                gpu,
+                                &b_slots,
+                                &b_toks,
+                                &b_pos,
+                                &mut b_samp,
+                            )
                         };
+                        let dec_ms = t_dec.elapsed().as_secs_f64() * 1e3;
                         let multi_preds = match spec_res {
                             Ok(p) => p,
                             Err(e) => {
                                 let msg = format!("{e:#}");
-                                eprintln!("glimmer step_batched_spec_slots_with_samples failed: {msg}");
+                                eprintln!(
+                                    "glimmer step_batched_spec_slots_with_samples failed: {msg}"
+                                );
                                 exit_if_device_lost(&e);
                                 for st in &active {
                                     set_gen_error(&st.req.error_out, &msg);
                                     let _ = gl.reset_seq_slot(st.slot);
                                 }
+                                for pf in &prefilling {
+                                    set_gen_error(&pf.req.error_out, &msg);
+                                    let _ = gl.reset_seq_slot(pf.slot);
+                                }
                                 break;
                             }
                         };
+                        interleave.record_decode(dec_ms);
                         let tot_prod: usize = multi_preds.iter().map(|v| v.len()).sum();
                         if tot_prod * 20 < multi_preds.len() * 23 {
                             spec_low_streak += 1;
@@ -7696,25 +8120,30 @@ pub fn drain_generation_queue(
                         let mut next_active = Vec::with_capacity(active.len());
                         let mut handoffs: Vec<QueuedGenReq> = Vec::new();
                         for (mut st, toks) in active.into_iter().zip(multi_preds) {
-                            let mut outcome = GlimmerSlotStep::Continue;
-                            for tok in toks {
-                                if st.req.cancel.load(std::sync::atomic::Ordering::Acquire) {
-                                    outcome = GlimmerSlotStep::Done;
-                                    break;
-                                }
-                                outcome = st.accept_token(tok, slot_ctx_cap, full_ctx);
-                                if outcome != GlimmerSlotStep::Continue {
-                                    break;
-                                }
-                            }
+                            let outcome =
+                                st.record_spec_step(toks, tree_size, swa_ring, slot_ctx_cap, full_ctx);
                             match outcome {
                                 GlimmerSlotStep::Continue => next_active.push(st),
                                 GlimmerSlotStep::Done => {
+                                    let _ = gl.sync_slot_to_bank(
+                                        gpu,
+                                        st.slot,
+                                        &st.kv_tokens,
+                                        st.kv_oldest,
+                                        false,
+                                    );
                                     st.req.log_done(&st.seg);
                                     let _ = gl.reset_seq_slot(st.slot);
                                     free_slots.push(st.slot);
                                 }
                                 GlimmerSlotStep::Handoff => {
+                                    let _ = gl.sync_slot_to_bank(
+                                        gpu,
+                                        st.slot,
+                                        &st.kv_tokens,
+                                        st.kv_oldest,
+                                        false,
+                                    );
                                     let sl = st.slot;
                                     handoffs.push(st.into_handoff());
                                     let _ = gl.reset_seq_slot(sl);
@@ -7733,13 +8162,17 @@ pub fn drain_generation_queue(
                     }
 
                     spec_cooldown = spec_cooldown.saturating_sub(1);
+                    let t_dec = std::time::Instant::now();
                     let plain_res = {
-                        let mut b_samp: Vec<Option<(&model::sample::SampleCfg, &mut model::sample::Rng)>> = active
+                        let mut b_samp: Vec<
+                            Option<(&model::sample::SampleCfg, &mut model::sample::Rng)>,
+                        > = active
                             .iter_mut()
                             .map(|s| s.sample.as_mut().map(|(c, rng)| (&*c, rng)))
                             .collect();
                         gl.step_batched_slots(gpu, &b_slots, &b_toks, &b_pos, &mut b_samp)
                     };
+                    let dec_ms = t_dec.elapsed().as_secs_f64() * 1e3;
                     let preds = match plain_res {
                         Ok(p) => p,
                         Err(e) => {
@@ -7750,20 +8183,39 @@ pub fn drain_generation_queue(
                                 set_gen_error(&st.req.error_out, &msg);
                                 let _ = gl.reset_seq_slot(st.slot);
                             }
+                            for pf in &prefilling {
+                                set_gen_error(&pf.req.error_out, &msg);
+                                let _ = gl.reset_seq_slot(pf.slot);
+                            }
                             break;
                         }
                     };
+                    interleave.record_decode(dec_ms);
                     let mut next_active = Vec::with_capacity(active.len());
                     let mut handoffs: Vec<QueuedGenReq> = Vec::new();
                     for (mut st, tok) in active.into_iter().zip(preds) {
-                        match st.accept_token(tok, slot_ctx_cap, full_ctx) {
+                        match st.record_plain_step(tok, swa_ring, slot_ctx_cap, full_ctx) {
                             GlimmerSlotStep::Continue => next_active.push(st),
                             GlimmerSlotStep::Done => {
+                                let _ = gl.sync_slot_to_bank(
+                                    gpu,
+                                    st.slot,
+                                    &st.kv_tokens,
+                                    st.kv_oldest,
+                                    false,
+                                );
                                 st.req.log_done(&st.seg);
                                 let _ = gl.reset_seq_slot(st.slot);
                                 free_slots.push(st.slot);
                             }
                             GlimmerSlotStep::Handoff => {
+                                let _ = gl.sync_slot_to_bank(
+                                    gpu,
+                                    st.slot,
+                                    &st.kv_tokens,
+                                    st.kv_oldest,
+                                    false,
+                                );
                                 let sl = st.slot;
                                 handoffs.push(st.into_handoff());
                                 let _ = gl.reset_seq_slot(sl);
@@ -9044,15 +9496,7 @@ mod queue_order_tests {
         // Prefill emitted tok0 = 100 at pos = 14 (emitted = 1).
         r.tx.send(100).unwrap();
         seg.wrote(100);
-        let mut st = MetalGlimmerSlot {
-            slot: 1,
-            cur_tok: 100,
-            pos: 14,
-            emitted: 1,
-            sample: samp,
-            req: r,
-            seg,
-        };
+        let mut st = MetalGlimmerSlot::new_after_prefill(1, 100, 14, 0, samp, r, seg);
 
         // Decode step 1: pos 14 -> 15 (< SLOT_CAP), continues in batched slot.
         assert_eq!(st.accept_token(101, SLOT_CAP, FULL_CTX), GlimmerSlotStep::Continue);
@@ -9093,15 +9537,7 @@ mod queue_order_tests {
         let mut seg_full = crate::slice::Segment::start();
         r_full.tx.send(200).unwrap();
         seg_full.wrote(200);
-        let mut st_full = MetalGlimmerSlot {
-            slot: 0,
-            cur_tok: 200,
-            pos: 15,
-            emitted: 1,
-            sample: None,
-            req: r_full,
-            seg: seg_full,
-        };
+        let mut st_full = MetalGlimmerSlot::new_after_prefill(0, 200, 15, 0, None, r_full, seg_full);
         assert_eq!(st_full.accept_token(201, SLOT_CAP, SLOT_CAP), GlimmerSlotStep::Done);
 
         // Hitting max_new on the exact same token as slot_ctx_cap finishes Done (no spurious handoff).
@@ -9110,16 +9546,119 @@ mod queue_order_tests {
         let mut seg_exact = crate::slice::Segment::start();
         r_exact.tx.send(300).unwrap();
         seg_exact.wrote(300);
-        let mut st_exact = MetalGlimmerSlot {
-            slot: 0,
-            cur_tok: 300,
-            pos: 15,
-            emitted: 1,
-            sample: None,
-            req: r_exact,
-            seg: seg_exact,
-        };
+        let mut st_exact = MetalGlimmerSlot::new_after_prefill(0, 300, 15, 0, None, r_exact, seg_exact);
         assert_eq!(st_exact.accept_token(301, SLOT_CAP, FULL_CTX), GlimmerSlotStep::Done);
+    }
+
+    #[test]
+    fn metal_glimmer_mid_prefill_cancel_short_join_and_c1_step_aside() {
+        use super::{
+            metal_glimmer_single_steps_aside, order_glimmer_prefills,
+            prune_cancelled_glimmer_prefills, GlimmerSlotStep, MetalGlimmerPrefillItem,
+            MetalGlimmerSlot,
+        };
+        use crate::interleave::{InterleaveConfig, InterleaveState};
+        const SLOT_CAP: usize = 65_536;
+        const FULL_CTX: usize = 262_144;
+        const SWA_RING: usize = 3_072;
+
+        // 1. Mid-prefill cancellation frees slot immediately on the next chunk boundary and returns
+        //    its partial committed KV range for optional bank sync.
+        let (r_long, _rx_long) = req("cold-32k", 32_000);
+        let (r_cancel, _rx_cancel) = req("cancel-16k", 16_000);
+        r_cancel.cancel.store(true, std::sync::atomic::Ordering::Release);
+        let mut prefilling = vec![
+            MetalGlimmerPrefillItem::new_for_test(0, 1, 512, 0, r_long),
+            MetalGlimmerPrefillItem::new_for_test(1, 2, 1024, 0, r_cancel),
+        ];
+        let mut free_slots = vec![3, 2];
+        let cancelled = prune_cancelled_glimmer_prefills(&mut prefilling, &mut free_slots);
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0].0, 1);
+        assert_eq!(cancelled[0].1.len(), 1024);
+        assert_eq!(prefilling.len(), 1);
+        assert_eq!(prefilling[0].slot, 0);
+        assert!(free_slots.contains(&1), "cancelled prefill slot must return to free_slots immediately");
+
+        // 2. Newly arrived warm/short prompt joins into the freed slot and jumps ahead of the long
+        //    cold prefill in the very next wave.
+        let (r_short, _rx_short) = req("warm-short", 10_000);
+        let sl = free_slots.pop().unwrap();
+        // Simulated 9,800-token cache hit -> only 200 tokens remaining!
+        prefilling.push(MetalGlimmerPrefillItem::new_for_test(sl, 3, 9_800, 9_800 - SWA_RING, r_short));
+        let st_il = InterleaveState::new(InterleaveConfig::default());
+        order_glimmer_prefills(&mut prefilling, &st_il, 512);
+        assert_eq!(
+            prefilling[0].req.agent, "warm-short",
+            "newly arrived short/warm turn must lead ahead of long cold prefill"
+        );
+        assert_eq!(prefilling[1].req.agent, "cold-32k");
+
+        // 3. c=1 step-aside conditions:
+        //    - eligible solo item + eligible peer -> triggers step-aside!
+        let (mut solo, _rx_solo) = req("solo", 1_000);
+        solo.max_new = 500;
+        let (peer_ok, _rx_peer) = req("peer-ok", 2_000);
+        let q_ok = std::collections::VecDeque::from([peer_ok]);
+        assert!(metal_glimmer_single_steps_aside(&solo, 10, SLOT_CAP, &q_ok));
+
+        //    - c=1-only peer (prompt >= slot_ctx_cap) does NOT trigger step-aside.
+        let (peer_big, _rx_pb) = req("peer-big", SLOT_CAP);
+        let q_big = std::collections::VecDeque::from([peer_big]);
+        assert!(!metal_glimmer_single_steps_aside(&solo, 10, SLOT_CAP, &q_big));
+
+        //    - urgent c=1 continuation or multimodal peer does NOT trigger step-aside.
+        let (mut peer_mm, _rx_pmm) = req("peer-mm", 128);
+        peer_mm.mm = Some(("hi".to_string(), vec![]));
+        let (peer_ok2, _rx_p2) = req("peer-ok2", 256);
+        let q_mm = std::collections::VecDeque::from([peer_mm, peer_ok2]);
+        assert!(!metal_glimmer_single_steps_aside(&solo, 10, SLOT_CAP, &q_mm));
+
+        //    - solo item with too few tokens remaining (< 16) does NOT step aside.
+        solo.max_new = 20;
+        assert!(!metal_glimmer_single_steps_aside(&solo, 10, SLOT_CAP, &q_ok));
+        solo.max_new = 500;
+
+        //    - solo item near slot_ctx_cap (< 16 tokens headroom) does NOT step aside.
+        let (mut near_cap, _rx_nc) = req("near-cap", SLOT_CAP - 10);
+        near_cap.max_new = 500;
+        assert!(!metal_glimmer_single_steps_aside(&near_cap, 2, SLOT_CAP, &q_ok));
+
+        //    - c=1-only current item (e.g. alone or presence penalty) does NOT step aside.
+        let (mut solo_alone, _rx_sa) = req("solo-alone", 1_000);
+        solo_alone.max_new = 500;
+        solo_alone.alone = true;
+        assert!(!metal_glimmer_single_steps_aside(&solo_alone, 10, SLOT_CAP, &q_ok));
+
+        // 4. MetalGlimmerSlot exact kv_tokens and kv_oldest watermark tracking across spec tree
+        //    verify (start + tree_size > swa_ring) and partial stop-token termination.
+        let (mut r_spec, mut rx_spec) = req("spec-slot", SWA_RING - 4);
+        r_spec.max_new = 20;
+        r_spec.stops = vec![777];
+        let mut seg = crate::slice::Segment::start();
+        r_spec.tx.send(100).unwrap();
+        seg.wrote(100);
+        let mut slot = MetalGlimmerSlot::new_after_prefill(
+            1,
+            100,
+            SWA_RING - 4,
+            0,
+            None,
+            r_spec,
+            seg,
+        );
+        // Spec wave at start = 3068 with tree_size = 16 writes up to 3084 -> oldest >= 12!
+        // Produced tokens: [101, 777 (STOP), 102].
+        // Committed in KV: prompt (3068) + prev cur_tok (100 at 3068) + accepted 101 (at 3069).
+        // Stop token 777 terminates cleanly without pushing 777 or 102 into emitted/kv_tokens!
+        let outcome = slot.record_spec_step(vec![101, 777, 102], 16, SWA_RING, SLOT_CAP, FULL_CTX);
+        assert_eq!(outcome, GlimmerSlotStep::Done);
+        assert_eq!(slot.kv_oldest, 12, "tree verify watermark must reflect (start + tree_size) - swa_ring");
+        assert_eq!(slot.kv_tokens.len(), SWA_RING - 2);
+        assert_eq!(&slot.kv_tokens[SWA_RING - 4..], &[100, 101]);
+        assert_eq!(rx_spec.try_recv().unwrap(), 100);
+        assert_eq!(rx_spec.try_recv().unwrap(), 101);
+        assert!(rx_spec.try_recv().is_err());
     }
 }
 
