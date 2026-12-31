@@ -360,3 +360,45 @@ fn glm5_tp1_parity_and_graph_and_prefix() -> Result<()> {
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn glm5_tp2_matches_tp1() -> Result<()> {
+    if init().is_err() {
+        return Ok(());
+    }
+    let dir = std::env::temp_dir().join(format!("glm5_synth_tp2_{}", std::process::id()));
+    build_synthetic_glm5_dir(&dir, false)?;
+
+    let prompt: Vec<u32> = vec![1, 5, 12, 33, 7, 19, 42, 3, 21];
+    let mut e1 = cuda::Glm5Engine::open(&dir, 128, 8, CudaOpts::fast(false), 1, Some(&[0]))?;
+    let logits1 = e1.eval_logits(&prompt)?;
+    let mut toks1 = Vec::new();
+    e1.reset()?;
+    e1.generate_stream(&prompt, 16, CudaSampleCfg::default(), |t| {
+        toks1.push(t);
+        true
+    })?;
+
+    // TP=2 across two rank instances (using GPU 0 + GPU 0 so it runs on single-GPU GB10 too)
+    let mut e2 = cuda::Glm5Engine::open(&dir, 128, 8, CudaOpts::fast(false), 2, Some(&[0, 0]))?;
+    let logits2 = e2.eval_logits(&prompt)?;
+    assert_eq!(logits1.len(), logits2.len());
+    let max_diff = logits1
+        .iter()
+        .zip(logits2.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_diff < 5e-3, "TP=2 vs TP=1 logit max_diff {max_diff}");
+
+    let mut toks2 = Vec::new();
+    e2.reset()?;
+    e2.generate_stream(&prompt, 16, CudaSampleCfg::default(), |t| {
+        toks2.push(t);
+        true
+    })?;
+    assert_eq!(toks1, toks2, "TP=2 vs TP=1 greedy tokens diverged");
+    e2.shutdown_cluster();
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

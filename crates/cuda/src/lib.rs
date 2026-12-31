@@ -124,6 +124,8 @@ pub use glimmer::GlimmerCuda;
 #[cfg(feature = "cuda")]
 pub use glimmer_q4k::{GlimmerCudaConfig, GlimmerQ4kCuda};
 #[cfg(feature = "cuda")]
+pub use glm5_runner::Glm5Engine;
+#[cfg(feature = "cuda")]
 pub use hunyuan::{HunyuanCuda, HyCudaConfig};
 #[cfg(feature = "cuda")]
 pub use nemochonk_runner::NemoChonkCuda;

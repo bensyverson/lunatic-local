@@ -1,18 +1,28 @@
 //! Native CUDA inference runner for GLM-5.3-Flash (`glm5_next`) — `TP=1` and `TP=2` (local & 2-Spark RDMA).
 
+use crate::cluster::{
+    ClusterAck, ClusterCmd, ClusterConn, ClusterEngineKind, ClusterHandshake, ClusterMaster,
+    PeerSpec,
+};
+use crate::engine::resolve_cluster_path;
 use crate::glm5_config::{Glm5Config, Glm5LayerKind};
 use crate::glm5_weights::{Glm5FfnGpu, Glm5MixerGpu, Glm5TpShard, Glm5Weights};
 use crate::host::inkling_sample_seed;
 use crate::params::*;
 use crate::qsc_cuda::QscLinear;
+use crate::rdma_proxy::RdmaMailbox;
 use crate::runner::{env_flag, CudaOpts, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{
     copy_dtod_async, Context as CudaContext, Device, DeviceBuffer, Graph, GraphExec, Kernels,
     LaunchConfig, Sm, Stream,
 };
-use crate::tp::TpRankEndpoints;
-use anyhow::{ensure, Result};
+use crate::tp::{resolve_tp_devices, Tp2Comm, TpBulkMode, TpRankEndpoints};
+use anyhow::{anyhow, bail, ensure, Result};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
 
 struct KdaStateGpu {
     conv_state: DeviceBuffer, // [3 * qkv_local, 3] f32
@@ -1189,4 +1199,954 @@ pub(crate) fn sample_logits_cpu(logits: &[f32], cfg: &CudaSampleCfg, step: usize
         }
     }
     probs[0].0 as u32
+}
+
+// ============================================================================
+// Glm5Engine: TP=1 local, TP=2 local, and TP=2 RoCEv2 RDMA cluster (--peer)
+// ============================================================================
+
+#[derive(Clone, Serialize, Deserialize)]
+enum Glm5WireCmd {
+    Reset,
+    PrimePrefix {
+        prefix: Vec<u32>,
+    },
+    EvalLogits {
+        ids: Vec<u32>,
+    },
+    Generate {
+        prompt: Vec<u32>,
+        max_new: usize,
+        greedy: bool,
+        epoch: u64,
+    },
+    Shutdown,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Glm5WireAck {
+    Ok,
+    PrimePrefix(usize),
+    Logits(Vec<f32>),
+    Err(String),
+}
+
+enum Glm5LocalCmd {
+    Reset,
+    PrimePrefix(Vec<u32>),
+    EvalLogits(Vec<u32>),
+    Generate {
+        prompt: Vec<u32>,
+        max_new: usize,
+        greedy: bool,
+        step_tx: mpsc::Sender<LocalStepMsg>,
+        step_rx: mpsc::Receiver<LocalStepReply>,
+    },
+    Shutdown,
+}
+
+enum LocalStepMsg {
+    Argmax(f32, u32),
+    Logits(Vec<f32>),
+}
+
+struct LocalStepReply {
+    tok: u32,
+    keep_going: bool,
+}
+
+enum Glm5LocalAck {
+    Ok,
+    PrimePrefix(usize),
+    Logits(Vec<f32>),
+    Err(String),
+}
+
+enum Glm5PeerLink {
+    Local {
+        cmd_tx: mpsc::Sender<Glm5LocalCmd>,
+        ack_rx: mpsc::Receiver<Glm5LocalAck>,
+        handle: Option<JoinHandle<()>>,
+        _comm: Arc<Tp2Comm>,
+    },
+    Remote {
+        master: Mutex<ClusterMaster>,
+        mailbox: Arc<RdmaMailbox>,
+        next_epoch: AtomicU64,
+        _comm: Arc<Tp2Comm>,
+    },
+}
+
+pub struct Glm5Tp2 {
+    rank0: Glm5Runner,
+    peer: Glm5PeerLink,
+    is_cluster: bool,
+}
+
+impl Glm5Tp2 {
+    fn open_local(
+        dir: &Path,
+        ctx_len: usize,
+        chunk: usize,
+        opts: CudaOpts,
+        dev0: Device,
+        dev1: Device,
+    ) -> Result<Self> {
+        let cfg = Glm5Config::from_dir(dir)?;
+        let eff_chunk = chunk.clamp(1, ctx_len.max(1));
+        let syncs_per_step = (2 * cfg.num_hidden_layers) as i32;
+        let ctx0 = CudaContext::primary(&dev0)?;
+        let ctx1 = CudaContext::primary(&dev1)?;
+        let sm0 = Sm::from_cc(dev0.compute_capability()?);
+        let sm1 = Sm::from_cc(dev1.compute_capability()?);
+        let k0 = Kernels::load_auto(&ctx0, sm0)?;
+        let k1 = Kernels::load_auto(&ctx1, sm1)?;
+
+        let comm = if dev0.ordinal() == dev1.ordinal() {
+            Arc::new(Tp2Comm::open_host_for_test(
+                &ctx0,
+                &ctx1,
+                eff_chunk,
+                cfg.hidden_size,
+                syncs_per_step,
+                TpBulkMode::DirectPush,
+            )?)
+        } else {
+            Arc::new(Tp2Comm::open_auto(
+                &ctx0,
+                &ctx1,
+                &k0,
+                &k1,
+                eff_chunk,
+                cfg.hidden_size,
+                syncs_per_step,
+            )?)
+        };
+        let ep0 = comm.endpoints[0].clone();
+        let ep1 = comm.endpoints[1].clone();
+
+        let dir_owned = dir.to_path_buf();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<Glm5LocalCmd>();
+        let (ack_tx, ack_rx) = mpsc::channel::<Glm5LocalAck>();
+        let (init_tx, init_rx) = mpsc::channel::<Result<()>>();
+
+        let handle = std::thread::Builder::new()
+            .name("glm5-tp-rank1".into())
+            .spawn(move || {
+                let runner = Glm5Runner::open_rank(
+                    &dir_owned,
+                    ctx_len,
+                    eff_chunk,
+                    opts,
+                    dev1,
+                    Glm5TpShard { rank: 1, world: 2 },
+                    Some(ep1),
+                );
+                let mut r1 = match runner {
+                    Ok(r) => {
+                        let _ = init_tx.send(Ok(()));
+                        r
+                    }
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                        return;
+                    }
+                };
+                while let Ok(cmd) = cmd_rx.recv() {
+                    match cmd {
+                        Glm5LocalCmd::Reset => {
+                            let ack = match r1.reset() {
+                                Ok(()) => Glm5LocalAck::Ok,
+                                Err(e) => Glm5LocalAck::Err(e.to_string()),
+                            };
+                            let _ = ack_tx.send(ack);
+                        }
+                        Glm5LocalCmd::PrimePrefix(prefix) => {
+                            let ack = match r1.prime_prefix(&prefix) {
+                                Ok(n) => Glm5LocalAck::PrimePrefix(n),
+                                Err(e) => Glm5LocalAck::Err(e.to_string()),
+                            };
+                            let _ = ack_tx.send(ack);
+                        }
+                        Glm5LocalCmd::EvalLogits(ids) => {
+                            let ack = match r1.prefill_to_logits_local(&ids) {
+                                Ok(v) => Glm5LocalAck::Logits(v),
+                                Err(e) => Glm5LocalAck::Err(e.to_string()),
+                            };
+                            let _ = ack_tx.send(ack);
+                        }
+                        Glm5LocalCmd::Generate {
+                            prompt,
+                            max_new,
+                            greedy,
+                            step_tx,
+                            step_rx,
+                        } => {
+                            let res: Result<()> = (|| {
+                                if max_new == 0 {
+                                    return Ok(());
+                                }
+                                let l = r1.prefill_to_logits_local(&prompt)?;
+                                if greedy {
+                                    let (v, idx) = r1.read_local_argmax()?;
+                                    let _ = step_tx.send(LocalStepMsg::Argmax(v, idx));
+                                } else {
+                                    let _ = step_tx.send(LocalStepMsg::Logits(l));
+                                }
+                                let Ok(mut rep) = step_rx.recv() else { return Ok(()) };
+                                if !rep.keep_going {
+                                    return Ok(());
+                                }
+                                for _ in 1..max_new {
+                                    if r1.pos >= r1.ctx_len {
+                                        break;
+                                    }
+                                    let (v, idx) = r1.step_decode_local(rep.tok)?;
+                                    if greedy {
+                                        let _ = step_tx.send(LocalStepMsg::Argmax(v, idx));
+                                    } else {
+                                        let _ = step_tx.send(LocalStepMsg::Logits(r1.read_local_logits()?));
+                                    }
+                                    let Ok(next_rep) = step_rx.recv() else { break };
+                                    rep = next_rep;
+                                    if !rep.keep_going {
+                                        break;
+                                    }
+                                }
+                                Ok(())
+                            })();
+                            let ack = match res {
+                                Ok(()) => Glm5LocalAck::Ok,
+                                Err(e) => Glm5LocalAck::Err(e.to_string()),
+                            };
+                            let _ = ack_tx.send(ack);
+                        }
+                        Glm5LocalCmd::Shutdown => break,
+                    }
+                }
+            })?;
+
+        let rank0 = Glm5Runner::open_rank(
+            dir,
+            ctx_len,
+            eff_chunk,
+            opts,
+            dev0,
+            Glm5TpShard { rank: 0, world: 2 },
+            Some(ep0),
+        )?;
+        init_rx
+            .recv()
+            .map_err(|_| anyhow!("Glm5 TP rank 1 init channel closed"))??;
+
+        Ok(Self {
+            rank0,
+            peer: Glm5PeerLink::Local {
+                cmd_tx,
+                ack_rx,
+                handle: Some(handle),
+                _comm: comm,
+            },
+            is_cluster: false,
+        })
+    }
+
+    fn open_cluster(
+        dir: &Path,
+        ctx_len: usize,
+        chunk: usize,
+        opts: CudaOpts,
+        peer: &PeerSpec,
+    ) -> Result<Self> {
+        let cfg = Glm5Config::from_dir(dir)?;
+        let eff_chunk = chunk.clamp(1, ctx_len.max(1));
+        let syncs_per_step = (2 * cfg.num_hidden_layers) as i32;
+        let slot_stride_elems = (eff_chunk.max(16) * cfg.hidden_size.max(256)).next_multiple_of(128);
+        let devs = resolve_tp_devices(1, None)?;
+        let dev0 = devs[0];
+        let abs_dir = resolve_cluster_path(dir)?;
+
+        let hs = ClusterHandshake::new(
+            ClusterEngineKind::Glm5,
+            abs_dir.to_string_lossy(),
+            None,
+            None,
+            ctx_len,
+            eff_chunk,
+            0,
+            serde_json::json!({
+                "slot_stride_elems": slot_stride_elems,
+                "syncs_per_step": syncs_per_step,
+            })
+            .to_string(),
+        );
+        let mut master = ClusterMaster::connect_or_spawn(peer, &hs)?;
+        let ctx0 = CudaContext::primary(&dev0)?;
+        let peer_ip_hint: Option<std::net::Ipv4Addr> = peer
+            .peer_ip_hint()
+            .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok());
+        let (comm, mailbox) = Tp2Comm::open_rdma_with_peer_ip(
+            &ctx0,
+            0,
+            slot_stride_elems,
+            syncs_per_step,
+            peer_ip_hint,
+            |local_hs| master.exchange_rdma(local_hs),
+        )?;
+        let comm = Arc::new(comm);
+        let ep0 = comm.endpoints[0].clone();
+
+        let rank0 = Glm5Runner::open_rank(
+            dir,
+            ctx_len,
+            eff_chunk,
+            opts,
+            dev0,
+            Glm5TpShard { rank: 0, world: 2 },
+            Some(ep0),
+        )?;
+
+        Ok(Self {
+            rank0,
+            peer: Glm5PeerLink::Remote {
+                master: Mutex::new(master),
+                mailbox,
+                next_epoch: AtomicU64::new(1),
+                _comm: comm,
+            },
+            is_cluster: true,
+        })
+    }
+
+    fn send_remote(&self, cmd: &Glm5WireCmd) -> Result<()> {
+        let Glm5PeerLink::Remote { master, .. } = &self.peer else {
+            unreachable!()
+        };
+        let payload_json = serde_json::to_string(cmd)?;
+        let mut m = master.lock().map_err(|_| anyhow!("cluster master lock poisoned"))?;
+        m.conn_mut().send_frame(
+            &ClusterCmd::Rpc {
+                op: "glm5".to_string(),
+                payload_json,
+            },
+            &[],
+        )
+    }
+
+    fn recv_remote(&self) -> Result<Glm5WireAck> {
+        let Glm5PeerLink::Remote { master, .. } = &self.peer else {
+            unreachable!()
+        };
+        let mut m = master.lock().map_err(|_| anyhow!("cluster master lock poisoned"))?;
+        let (ack, _) = m.conn_mut().recv_frame::<ClusterAck>()?;
+        match ack {
+            ClusterAck::Ok { payload_json } => Ok(serde_json::from_str(&payload_json)?),
+            ClusterAck::Err { message } => bail!("Glm5 remote rank 1 error: {message}"),
+            other => bail!("unexpected Glm5 remote ack: {other:?}"),
+        }
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        match &self.peer {
+            Glm5PeerLink::Local { cmd_tx, ack_rx, .. } => {
+                cmd_tx.send(Glm5LocalCmd::Reset).map_err(|_| anyhow!("rank 1 closed"))?;
+                let r0 = self.rank0.reset();
+                let a1 = ack_rx.recv().map_err(|_| anyhow!("rank 1 closed"))?;
+                r0?;
+                if let Glm5LocalAck::Err(e) = a1 {
+                    bail!("rank 1 reset error: {e}");
+                }
+                Ok(())
+            }
+            Glm5PeerLink::Remote { .. } => {
+                self.send_remote(&Glm5WireCmd::Reset)?;
+                let r0 = self.rank0.reset();
+                let a1 = self.recv_remote()?;
+                r0?;
+                if let Glm5WireAck::Err(e) = a1 {
+                    bail!("remote rank 1 reset error: {e}");
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
+        match &self.peer {
+            Glm5PeerLink::Local { cmd_tx, ack_rx, .. } => {
+                cmd_tx
+                    .send(Glm5LocalCmd::PrimePrefix(prefix.to_vec()))
+                    .map_err(|_| anyhow!("rank 1 closed"))?;
+                let r0 = self.rank0.prime_prefix(prefix);
+                let a1 = ack_rx.recv().map_err(|_| anyhow!("rank 1 closed"))?;
+                let n = r0?;
+                match a1 {
+                    Glm5LocalAck::PrimePrefix(_) => Ok(n),
+                    Glm5LocalAck::Err(e) => bail!("rank 1 prime_prefix error: {e}"),
+                    _ => bail!("unexpected rank 1 ack"),
+                }
+            }
+            Glm5PeerLink::Remote { .. } => {
+                self.send_remote(&Glm5WireCmd::PrimePrefix {
+                    prefix: prefix.to_vec(),
+                })?;
+                let r0 = self.rank0.prime_prefix(prefix);
+                let a1 = self.recv_remote()?;
+                let n = r0?;
+                match a1 {
+                    Glm5WireAck::PrimePrefix(_) => Ok(n),
+                    Glm5WireAck::Err(e) => bail!("remote rank 1 prime_prefix error: {e}"),
+                    _ => bail!("unexpected remote ack"),
+                }
+            }
+        }
+    }
+
+    fn eval_logits(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
+        match &self.peer {
+            Glm5PeerLink::Local { cmd_tx, ack_rx, .. } => {
+                cmd_tx
+                    .send(Glm5LocalCmd::EvalLogits(ids.to_vec()))
+                    .map_err(|_| anyhow!("rank 1 closed"))?;
+                let mut l0 = self.rank0.prefill_to_logits_local(ids)?;
+                let a1 = ack_rx.recv().map_err(|_| anyhow!("rank 1 closed"))?;
+                match a1 {
+                    Glm5LocalAck::Logits(l1) => {
+                        l0.extend_from_slice(&l1);
+                        Ok(l0)
+                    }
+                    Glm5LocalAck::Err(e) => bail!("rank 1 eval_logits error: {e}"),
+                    _ => bail!("unexpected rank 1 ack"),
+                }
+            }
+            Glm5PeerLink::Remote { .. } => {
+                self.send_remote(&Glm5WireCmd::EvalLogits { ids: ids.to_vec() })?;
+                let mut l0 = self.rank0.prefill_to_logits_local(ids)?;
+                let a1 = self.recv_remote()?;
+                match a1 {
+                    Glm5WireAck::Logits(l1) => {
+                        l0.extend_from_slice(&l1);
+                        Ok(l0)
+                    }
+                    Glm5WireAck::Err(e) => bail!("remote rank 1 eval_logits error: {e}"),
+                    _ => bail!("unexpected remote ack"),
+                }
+            }
+        }
+    }
+
+    fn generate_stream<F>(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sample: CudaSampleCfg,
+        mut sink: F,
+    ) -> Result<CudaSpecStats>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        let mut stats = CudaSpecStats::default();
+        if max_new == 0 {
+            return Ok(stats);
+        }
+        let greedy = sample.is_greedy();
+
+        match &self.peer {
+            Glm5PeerLink::Local { cmd_tx, ack_rx, .. } => {
+                let (step_tx, step_rx_local) = mpsc::channel::<LocalStepMsg>();
+                let (rep_tx_local, step_rx) = mpsc::channel::<LocalStepReply>();
+                cmd_tx
+                    .send(Glm5LocalCmd::Generate {
+                        prompt: prompt.to_vec(),
+                        max_new,
+                        greedy,
+                        step_tx,
+                        step_rx,
+                    })
+                    .map_err(|_| anyhow!("rank 1 closed"))?;
+
+                let mut l0 = self.rank0.prefill_to_logits_local(prompt)?;
+                let mut tok = if greedy {
+                    let (v0, i0) = self.rank0.read_local_argmax()?;
+                    let LocalStepMsg::Argmax(v1, i1) = step_rx_local.recv().map_err(|_| anyhow!("rank 1 closed"))? else {
+                        bail!("expected argmax from rank 1");
+                    };
+                    pick_best_argmax(v0, i0, v1, i1)
+                } else {
+                    let LocalStepMsg::Logits(l1) = step_rx_local.recv().map_err(|_| anyhow!("rank 1 closed"))? else {
+                        bail!("expected logits from rank 1");
+                    };
+                    l0.extend_from_slice(&l1);
+                    sample_logits_cpu(&l0, &sample, self.rank0.pos)
+                };
+                let mut keep = sink(tok) && max_new > 1 && self.rank0.pos < self.rank0.ctx_len;
+                let _ = rep_tx_local.send(LocalStepReply { tok, keep_going: keep });
+
+                let mut emitted = 1usize;
+                while keep && emitted < max_new && self.rank0.pos < self.rank0.ctx_len {
+                    let (v0, i0) = self.rank0.step_decode_local(tok)?;
+                    tok = if greedy {
+                        let LocalStepMsg::Argmax(v1, i1) = step_rx_local.recv().map_err(|_| anyhow!("rank 1 closed"))? else {
+                            bail!("expected argmax from rank 1");
+                        };
+                        pick_best_argmax(v0, i0, v1, i1)
+                    } else {
+                        let mut full = self.rank0.read_local_logits()?;
+                        let LocalStepMsg::Logits(l1) = step_rx_local.recv().map_err(|_| anyhow!("rank 1 closed"))? else {
+                            bail!("expected logits from rank 1");
+                        };
+                        full.extend_from_slice(&l1);
+                        sample_logits_cpu(&full, &sample, self.rank0.pos)
+                    };
+                    stats.rounds += 1;
+                    emitted += 1;
+                    keep = sink(tok) && emitted < max_new && self.rank0.pos < self.rank0.ctx_len;
+                    let _ = rep_tx_local.send(LocalStepReply { tok, keep_going: keep });
+                }
+
+                let a1 = ack_rx.recv().map_err(|_| anyhow!("rank 1 closed"))?;
+                if let Glm5LocalAck::Err(e) = a1 {
+                    bail!("rank 1 generate error: {e}");
+                }
+                Ok(stats)
+            }
+            Glm5PeerLink::Remote {
+                mailbox, next_epoch, ..
+            } => {
+                let epoch = next_epoch.fetch_add(1, Ordering::AcqRel);
+                let mut seq = epoch << 24;
+                self.send_remote(&Glm5WireCmd::Generate {
+                    prompt: prompt.to_vec(),
+                    max_new,
+                    greedy,
+                    epoch,
+                })?;
+
+                let mut l0 = self.rank0.prefill_to_logits_local(prompt)?;
+                let mut tok = if greedy {
+                    let (v0, i0) = self.rank0.read_local_argmax()?;
+                    let raw = mailbox
+                        .recv_bytes(seq)
+                        .ok_or_else(|| anyhow!("RDMA mailbox closed waiting for rank 1 argmax"))?;
+                    seq += 1;
+                    let (v1, i1) = unpack_argmax(&raw)?;
+                    pick_best_argmax(v0, i0, v1, i1)
+                } else {
+                    let raw = mailbox
+                        .recv_bytes(seq)
+                        .ok_or_else(|| anyhow!("RDMA mailbox closed waiting for rank 1 logits"))?;
+                    seq += 1;
+                    let l1: &[f32] = bytemuck::cast_slice(&raw);
+                    l0.extend_from_slice(l1);
+                    sample_logits_cpu(&l0, &sample, self.rank0.pos)
+                };
+                let mut keep = sink(tok) && max_new > 1 && self.rank0.pos < self.rank0.ctx_len;
+                mailbox.send_bytes(seq, &pack_step_reply(tok, keep))?;
+                seq += 1;
+
+                let mut emitted = 1usize;
+                while keep && emitted < max_new && self.rank0.pos < self.rank0.ctx_len {
+                    let (v0, i0) = self.rank0.step_decode_local(tok)?;
+                    tok = if greedy {
+                        let raw = mailbox
+                            .recv_bytes(seq)
+                            .ok_or_else(|| anyhow!("RDMA mailbox closed during decode"))?;
+                        seq += 1;
+                        let (v1, i1) = unpack_argmax(&raw)?;
+                        pick_best_argmax(v0, i0, v1, i1)
+                    } else {
+                        let mut full = self.rank0.read_local_logits()?;
+                        let raw = mailbox
+                            .recv_bytes(seq)
+                            .ok_or_else(|| anyhow!("RDMA mailbox closed during decode"))?;
+                        seq += 1;
+                        full.extend_from_slice(bytemuck::cast_slice(&raw));
+                        sample_logits_cpu(&full, &sample, self.rank0.pos)
+                    };
+                    stats.rounds += 1;
+                    emitted += 1;
+                    keep = sink(tok) && emitted < max_new && self.rank0.pos < self.rank0.ctx_len;
+                    mailbox.send_bytes(seq, &pack_step_reply(tok, keep))?;
+                    seq += 1;
+                }
+
+                let a1 = self.recv_remote()?;
+                if let Glm5WireAck::Err(e) = a1 {
+                    bail!("remote rank 1 generate error: {e}");
+                }
+                Ok(stats)
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        match &mut self.peer {
+            Glm5PeerLink::Local { cmd_tx, handle, .. } => {
+                let _ = cmd_tx.send(Glm5LocalCmd::Shutdown);
+                if let Some(h) = handle.take() {
+                    let _ = h.join();
+                }
+            }
+            Glm5PeerLink::Remote { master, mailbox, .. } => {
+                if let Ok(mut m) = master.lock() {
+                    if let Ok(payload_json) = serde_json::to_string(&Glm5WireCmd::Shutdown) {
+                        let _ = m.conn_mut().send_frame(
+                            &ClusterCmd::Rpc {
+                                op: "glm5".to_string(),
+                                payload_json,
+                            },
+                            &[],
+                        );
+                    }
+                    mailbox.abort();
+                    m.shutdown_sync(std::time::Duration::from_secs(5));
+                } else {
+                    mailbox.abort();
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Glm5Tp2 {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn pick_best_argmax(v0: f32, i0: u32, v1: f32, i1: u32) -> u32 {
+    if v1 > v0 || (v1 == v0 && i1 < i0) {
+        i1
+    } else {
+        i0
+    }
+}
+
+fn pack_argmax(v: f32, idx: u32) -> [u8; 8] {
+    let mut b = [0u8; 8];
+    b[..4].copy_from_slice(&v.to_le_bytes());
+    b[4..8].copy_from_slice(&idx.to_le_bytes());
+    b
+}
+
+fn unpack_argmax(raw: &[u8]) -> Result<(f32, u32)> {
+    ensure!(raw.len() == 8, "bad argmax payload len {}", raw.len());
+    let v = f32::from_le_bytes(raw[..4].try_into().unwrap());
+    let idx = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+    Ok((v, idx))
+}
+
+fn pack_step_reply(tok: u32, keep: bool) -> [u8; 8] {
+    let mut b = [0u8; 8];
+    b[..4].copy_from_slice(&tok.to_le_bytes());
+    b[4..8].copy_from_slice(&(u32::from(keep)).to_le_bytes());
+    b
+}
+
+fn unpack_step_reply(raw: &[u8]) -> Result<(u32, bool)> {
+    ensure!(raw.len() == 8, "bad step reply payload len {}", raw.len());
+    let tok = u32::from_le_bytes(raw[..4].try_into().unwrap());
+    let keep = u32::from_le_bytes(raw[4..8].try_into().unwrap()) != 0;
+    Ok((tok, keep))
+}
+
+pub enum Glm5Engine {
+    Single(Box<Glm5Runner>),
+    Tp2(Box<Glm5Tp2>),
+}
+
+impl Glm5Engine {
+    pub fn open(
+        dir: &Path,
+        ctx_len: usize,
+        chunk: usize,
+        opts: CudaOpts,
+        tp_size: usize,
+        devices: Option<&[i32]>,
+    ) -> Result<Self> {
+        ensure!(
+            matches!(tp_size, 1 | 2),
+            "Glm5Engine supports TP=1 or TP=2, got --tp {tp_size}"
+        );
+        if tp_size == 1 {
+            let dev0 = match devices {
+                Some(ds) if !ds.is_empty() => Device::get(ds[0] as usize)?,
+                _ => resolve_tp_devices(1, None)?[0],
+            };
+            let r = Glm5Runner::open_rank(
+                dir,
+                ctx_len,
+                chunk,
+                opts,
+                dev0,
+                Glm5TpShard::single(),
+                None,
+            )?;
+            Ok(Self::Single(Box::new(r)))
+        } else {
+            let (d0, d1) = match devices {
+                Some(ds) if ds.len() == 2 => {
+                    (Device::get(ds[0] as usize)?, Device::get(ds[1] as usize)?)
+                }
+                _ => {
+                    let devs = resolve_tp_devices(2, None)?;
+                    (devs[0], devs[1])
+                }
+            };
+            Ok(Self::Tp2(Box::new(Glm5Tp2::open_local(
+                dir, ctx_len, chunk, opts, d0, d1,
+            )?)))
+        }
+    }
+
+    pub fn open_cluster(
+        dir: &Path,
+        ctx_len: usize,
+        chunk: usize,
+        opts: CudaOpts,
+        peer: &PeerSpec,
+    ) -> Result<Self> {
+        Ok(Self::Tp2(Box::new(Glm5Tp2::open_cluster(
+            dir, ctx_len, chunk, opts, peer,
+        )?)))
+    }
+
+    pub fn cfg(&self) -> &Glm5Config {
+        match self {
+            Self::Single(r) => r.cfg(),
+            Self::Tp2(t) => t.rank0.cfg(),
+        }
+    }
+
+    pub fn reset(&mut self) -> Result<()> {
+        match self {
+            Self::Single(r) => r.reset(),
+            Self::Tp2(t) => t.reset(),
+        }
+    }
+
+    pub fn shutdown_cluster(&mut self) {
+        if let Self::Tp2(t) = self {
+            t.shutdown();
+        }
+    }
+
+    pub fn has_draft(&self) -> bool {
+        false
+    }
+
+    pub fn kv_fp8(&self) -> bool {
+        false
+    }
+
+    pub fn num_slots(&self) -> usize {
+        1
+    }
+
+    pub fn slot_ctx_cap(&self) -> usize {
+        match self {
+            Self::Single(r) => r.ctx_len(),
+            Self::Tp2(t) => t.rank0.ctx_len(),
+        }
+    }
+
+    pub fn backend_summary(&self) -> String {
+        match self {
+            Self::Single(_) => "cuda (glm5_next TP=1)".to_string(),
+            Self::Tp2(t) if t.is_cluster => "cuda (glm5_next TP=2 RDMA)".to_string(),
+            Self::Tp2(_) => "cuda (glm5_next TP=2)".to_string(),
+        }
+    }
+
+    pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
+        match self {
+            Self::Single(r) => r.prime_prefix(prefix),
+            Self::Tp2(t) => t.prime_prefix(prefix),
+        }
+    }
+
+    pub fn last_prefix_hit(&self) -> usize {
+        match self {
+            Self::Single(r) => r.last_prefix_hit(),
+            Self::Tp2(t) => t.rank0.last_prefix_hit(),
+        }
+    }
+
+    pub fn eval_logits(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
+        match self {
+            Self::Single(r) => r.eval_logits(ids),
+            Self::Tp2(t) => t.eval_logits(ids),
+        }
+    }
+
+    pub fn generate_stream<F>(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        sample: CudaSampleCfg,
+        sink: F,
+    ) -> Result<CudaSpecStats>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        match self {
+            Self::Single(r) => r.generate_stream(prompt, max_new, sample, sink),
+            Self::Tp2(t) => t.generate_stream(prompt, max_new, sample, sink),
+        }
+    }
+}
+
+pub fn run_glm5_worker(
+    hs: ClusterHandshake,
+    conn: &mut ClusterConn,
+    device: usize,
+) -> Result<()> {
+    let dev = Device::get(device)?;
+    let ctx = CudaContext::primary(&dev)?;
+    let extra: serde_json::Value = serde_json::from_str(&hs.opts_json)?;
+    let slot_stride_elems = extra["slot_stride_elems"].as_u64().unwrap_or(16 * 4096) as usize;
+    let syncs_per_step = extra["syncs_per_step"].as_i64().unwrap_or(90) as i32;
+
+    let peer_ip_hint: Option<std::net::Ipv4Addr> = conn.peer_addr().ok().and_then(|sa| match sa.ip() {
+        std::net::IpAddr::V4(v4) => Some(v4),
+        std::net::IpAddr::V6(_) => None,
+    });
+    let (comm, mailbox) = Tp2Comm::open_rdma_with_peer_ip(
+        &ctx,
+        1,
+        slot_stride_elems,
+        syncs_per_step,
+        peer_ip_hint,
+        |local_hs| {
+            let (cmd, _): (ClusterCmd, Vec<u8>) = conn.recv_frame()?;
+            match cmd {
+                ClusterCmd::RdmaExchange(peer_hs) => {
+                    conn.send_frame(&ClusterAck::RdmaExchange(local_hs), &[])?;
+                    Ok(peer_hs)
+                }
+                ClusterCmd::Shutdown => {
+                    let _ = conn.send_frame(&ClusterAck::ShutdownAck, &[]);
+                    bail!("cluster peer requested shutdown before RDMA exchange");
+                }
+                other => {
+                    let msg = format!("expected RdmaExchange, got {other:?}");
+                    let _ = conn.send_frame(&ClusterAck::Err { message: msg.clone() }, &[]);
+                    bail!("{msg}");
+                }
+            }
+        },
+    )?;
+    let ep1 = comm.endpoints[1].clone();
+
+    let mut r1 = Glm5Runner::open_rank(
+        Path::new(&hs.model_path),
+        hs.ctx_len,
+        hs.chunk,
+        CudaOpts::fast(false),
+        dev,
+        Glm5TpShard { rank: 1, world: 2 },
+        Some(ep1),
+    )?;
+
+    loop {
+        let (cmd, _) = match conn.recv_frame::<ClusterCmd>() {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        let ClusterCmd::Rpc { op, payload_json } = cmd else {
+            break;
+        };
+        if op != "glm5" {
+            let _ = conn.send_frame(
+                &ClusterAck::Err {
+                    message: format!("unknown glm5 op {op}"),
+                },
+                &[],
+            );
+            continue;
+        }
+        let wire: Glm5WireCmd = serde_json::from_str(&payload_json)?;
+        let ack = match wire {
+            Glm5WireCmd::Reset => match r1.reset() {
+                Ok(()) => Glm5WireAck::Ok,
+                Err(e) => Glm5WireAck::Err(e.to_string()),
+            },
+            Glm5WireCmd::PrimePrefix { prefix } => match r1.prime_prefix(&prefix) {
+                Ok(n) => Glm5WireAck::PrimePrefix(n),
+                Err(e) => Glm5WireAck::Err(e.to_string()),
+            },
+            Glm5WireCmd::EvalLogits { ids } => match r1.prefill_to_logits_local(&ids) {
+                Ok(l) => Glm5WireAck::Logits(l),
+                Err(e) => Glm5WireAck::Err(e.to_string()),
+            },
+            Glm5WireCmd::Generate {
+                prompt,
+                max_new,
+                greedy,
+                epoch,
+            } => {
+                let res: Result<()> = (|| {
+                    if max_new == 0 {
+                        return Ok(());
+                    }
+                    let mut seq = epoch << 24;
+                    let l = r1.prefill_to_logits_local(&prompt)?;
+                    if greedy {
+                        let (v, idx) = r1.read_local_argmax()?;
+                        mailbox.send_bytes(seq, &pack_argmax(v, idx))?;
+                    } else {
+                        mailbox.send_bytes(seq, bytemuck::cast_slice(&l))?;
+                    }
+                    seq += 1;
+
+                    let raw = mailbox
+                        .recv_bytes(seq)
+                        .ok_or_else(|| anyhow!("RDMA mailbox closed waiting for step reply"))?;
+                    seq += 1;
+                    let (mut tok, mut keep) = unpack_step_reply(&raw)?;
+                    let mut emitted = 1usize;
+                    while keep && emitted < max_new && r1.pos < r1.ctx_len {
+                        let (v, idx) = r1.step_decode_local(tok)?;
+                        if greedy {
+                            mailbox.send_bytes(seq, &pack_argmax(v, idx))?;
+                        } else {
+                            let l = r1.read_local_logits()?;
+                            mailbox.send_bytes(seq, bytemuck::cast_slice(&l))?;
+                        }
+                        seq += 1;
+                        let raw = mailbox
+                            .recv_bytes(seq)
+                            .ok_or_else(|| anyhow!("RDMA mailbox closed during decode"))?;
+                        seq += 1;
+                        let (nt, nk) = unpack_step_reply(&raw)?;
+                        tok = nt;
+                        keep = nk;
+                        emitted += 1;
+                    }
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => Glm5WireAck::Ok,
+                    Err(e) => Glm5WireAck::Err(e.to_string()),
+                }
+            }
+            Glm5WireCmd::Shutdown => {
+                let _ = conn.send_frame(
+                    &ClusterAck::Ok {
+                        payload_json: serde_json::to_string(&Glm5WireAck::Ok)?,
+                    },
+                    &[],
+                );
+                break;
+            }
+        };
+        conn.send_frame(
+            &ClusterAck::Ok {
+                payload_json: serde_json::to_string(&ack)?,
+            },
+            &[],
+        )?;
+    }
+    mailbox.abort();
+    Ok(())
 }
