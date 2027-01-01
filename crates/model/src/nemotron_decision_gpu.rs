@@ -17,7 +17,8 @@ use anyhow::{bail, Context, Result};
 use gguf::Gguf;
 use kernels::inkling::{pipe_gemm_decider_i8_128, pipe_gemm_kq, PcGemm};
 use kernels::nemotron_decision::{
-    attn_br, attn_long_context, nd_op_push, pipe_nd_attn_with, pipe_nd_op, PcNdAttn, ND_OP_GATHER_NORM_F16,
+    attn_br, attn_long_context, nd_op_push, pipe_nd_attn_paired, pipe_nd_attn_with, pipe_nd_op, PcNdAttn,
+    ND_ATTN_PAIRED_BR, ND_OP_GATHER_NORM_F16,
     ND_OP_QUANT_Q8_128, ND_OP_RES_ADD_RMSNORM_F16, ND_OP_RMSNORM_F16, ND_OP_ROPE_QK_F16, ND_OP_SWIGLU_F16,
 };
 use kernels::qwen4::{canonical_mm_fmt, pipe_q4_mm_acc_grid, q4_op_push, PcQ4Mm};
@@ -593,15 +594,42 @@ enum OpTemplate {
         gy_mode: GyMode,
         bar: bool,
     },
+    /// `pair`: the pipe covers two heads a threadgroup (see [`decision_paired_attention`]), so the
+    /// dispatch has half as many head groups. The long-context override is never paired.
     Attn {
         pi: usize,
         bar: bool,
+        pair: bool,
     },
     /// Flat-workspace per-layer K/V transfer. Tiled workspaces emit these copies directly in
     /// `tile_items` after all projection tiles/RoPE.
     KvCopy {
         layer: usize,
     },
+}
+
+/// Whether the decision attention runs the paired-head tile: opt-in with `LUNATIC_DECISION_PAIRED=1`
+/// on a Metal device without the M5 matrix path, for a model whose head dimension is 128 (the
+/// 32-row stock tile) and whose heads pair up inside a key-value head (an even number of query
+/// heads per key-value head). One threadgroup then covers two heads that share a key-value head
+/// and stages the keys and values once for both: 24 rows of each head, 384 threads, 31,680 bytes
+/// of threadgroup memory. Measured on an M2 Ultra: 21 percent less kernel time at 4,096 tokens,
+/// 8 percent of a 9,507-token forward with one question and 20 percent of a 28,197-token request
+/// with eight, with identical outputs.
+pub fn decision_paired_attention(gpu: &vk::Gpu, cfg: &NemotronDecisionConfig) -> bool {
+    if !cfg!(target_os = "macos")
+        || std::env::var("LUNATIC_DECISION_PAIRED").as_deref() != Ok("1")
+        || gpu.has_nax()
+    {
+        return false;
+    }
+    paired_head_geometry(cfg.head_dim, cfg.n_head, cfg.n_kv)
+}
+
+/// The heads a paired-head tile needs: the stock 32-row tile (`head_dim == 128`) and an even number
+/// of query heads per key-value head, so that heads `2k` and `2k + 1` read the same key-value head.
+pub fn paired_head_geometry(head_dim: u32, n_head: u32, n_kv: u32) -> bool {
+    head_dim == 128 && n_kv > 0 && n_head > 0 && n_head % n_kv == 0 && (n_head / n_kv) % 2 == 0
 }
 
 #[derive(Clone, Copy)]
@@ -814,9 +842,10 @@ impl OpTemplate {
                     pipe: *pi, push: NdPush::Fixed(push), x: *gx, y, z: 1, barrier: *bar || ordered,
                 });
             }
-            Self::Attn { pi, bar } => items.push(NdItem::Dispatch {
+            Self::Attn { pi, bar, pair } => items.push(NdItem::Dispatch {
                 pipe: attn_override.unwrap_or(*pi), push: NdPush::Attention(attention), x: max_q_tiles.max(1),
-                y: attention.n_head, z: attention.n_segs, barrier: *bar || ordered,
+                y: if *pair && attn_override.is_none() { attention.n_head / 2 } else { attention.n_head },
+                z: attention.n_segs, barrier: *bar || ordered,
             }),
             Self::KvCopy { .. } => unreachable!("KvCopy is expanded by the flat item builder"),
         }
@@ -842,6 +871,8 @@ struct NdWorkspace {
     pipes: Vec<Pipe>,
     /// The attention pipe on the Neural Accelerators (`LUNATIC_DEC_ATTN=1`), if one was built.
     attn_long: Option<usize>,
+    /// The tile attention pipe covers two heads a threadgroup (see [`decision_paired_attention`]).
+    pair_attn: bool,
     steps: Vec<OpTemplate>,
     schedule: Vec<NdLayerSchedule>,
     kv_mode: NdKvMode,
@@ -1024,6 +1055,7 @@ impl NdWorkspace {
         let nkv = cfg.n_kv;
         let hd = cfg.head_dim;
         let rope_pairs = cfg.rope_dims / 2;
+        let pair_attn = decision_paired_attention(gpu, cfg);
         // One shared Neural-Accelerator attention pipe across all layers (binds only workspace buffers),
         // used for states within the measured length when LUNATIC_DEC_ATTN=1 selects it.
         let attn_long = if attn_long_context(gpu, hd) {
@@ -1152,20 +1184,27 @@ impl NdWorkspace {
             {
                 // The tile pipe, whatever LUNATIC_DEC_ATTN says: it is the default and it serves
                 // every state longer than the measured length.
-                let p = pipe_nd_attn_with(
-                    gpu,
-                    hd,
-                    &bufs[q.full],
-                    &bufs[k.full],
-                    &bufs[v.full],
-                    &bufs[attn.full],
-                    &bufs[i_segs],
-                    false,
-                )?;
+                // On a device without the accelerator matrix it may instead cover two heads a
+                // threadgroup (`LUNATIC_DECISION_PAIRED=1`).
+                let p = if pair_attn {
+                    pipe_nd_attn_paired(gpu, &bufs[q.full], &bufs[k.full], &bufs[v.full], &bufs[attn.full], &bufs[i_segs])?
+                } else {
+                    pipe_nd_attn_with(
+                        gpu,
+                        hd,
+                        &bufs[q.full],
+                        &bufs[k.full],
+                        &bufs[v.full],
+                        &bufs[attn.full],
+                        &bufs[i_segs],
+                        false,
+                    )?
+                };
                 pipes.push(p);
                 steps.push(OpTemplate::Attn {
                     pi: pipes.len() - 1,
                     bar: true,
+                    pair: pair_attn,
                 });
             }
 
@@ -1333,6 +1372,7 @@ impl NdWorkspace {
             i_ro_f32,
             pipes,
             attn_long,
+            pair_attn,
             steps,
             schedule,
             kv_mode,
@@ -2047,7 +2087,7 @@ impl NemotronDecisionGpu {
         gpu.write_buf(&ws.bufs[ws.i_segs], bytemuck::cast_slice(segments))?;
         gpu.write_buf(&ws.bufs[ws.i_ro_pos], bytemuck::cast_slice(readout_positions))?;
 
-        let br = attn_br();
+        let br = if ws.pair_attn { ND_ATTN_PAIRED_BR } else { attn_br() };
         let max_q_tiles = segments
             .iter()
             .map(|s| s.q_end.saturating_sub(s.q_start).div_ceil(br))
